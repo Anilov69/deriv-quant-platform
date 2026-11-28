@@ -239,7 +239,52 @@ function csvCell(value: string | number): string {
 }
 
 function contractLabel(contract: LegRequest["contract"], barrier: string): string {
+  if (contract === "ONETOUCH") return "ONETOUCH" + (barrier ? " (" + barrier + ")" : "");
   return (contract === "DIGITOVER" ? "Over " : "Under ") + barrier;
+}
+
+function quotesAtr15(quotes: readonly number[]): number {
+  if (quotes.length < 2) return 0;
+  const changes: number[] = [];
+  for (let index = 1; index < quotes.length; index += 1) changes.push(Math.abs(quotes[index] - quotes[index - 1]));
+  const tail = changes.slice(-15);
+  return tail.length ? tail.reduce((sum, value) => sum + value, 0) / tail.length : 0;
+}
+
+function crossMomentumTarget(symbols: readonly string[], cards: Record<string, CardState>, cache: Record<string, number[]>, fallback: string): { symbol: string; atr15: number; direction: 1 | -1; offset: number; decimals: number } {
+  let bestSymbol = fallback;
+  let bestRatio = 0;
+  let bestAtr15 = 0;
+  let bestDirection: 1 | -1 = 1;
+  for (const symbol of symbols) {
+    const quotes = cache[symbol] ?? [];
+    if (quotes.length < 4) continue;
+    const atr15 = quotesAtr15(quotes);
+    const spot = quotes[quotes.length - 1];
+    const spot3Ago = quotes[quotes.length - 4];
+    const impulse = spot - spot3Ago;
+    let path = 0;
+    for (let index = quotes.length - 3; index < quotes.length; index += 1) path += Math.abs(quotes[index] - quotes[index - 1]);
+    const efficiency = path > 0 ? Math.abs(impulse) / path : 0;
+    const ratio = atr15 > 0 ? Math.abs(impulse) / atr15 : 0;
+    if (Math.abs(impulse) >= atr15 * 1.35 && efficiency >= 0.62 && ratio > bestRatio) {
+      bestSymbol = symbol;
+      bestRatio = ratio;
+      bestAtr15 = atr15;
+      bestDirection = impulse >= 0 ? 1 : -1;
+    }
+  }
+  const card = cards[bestSymbol];
+  const decimals = card?.decimals ?? 2;
+  const pipSize = Number((10 ** -decimals).toFixed(decimals));
+  const atr15 = bestAtr15 > 0 ? bestAtr15 : Math.max(pipSize * 20, quotesAtr15(cache[bestSymbol] ?? []));
+  const offset = Math.max(pipSize * 20, atr15 * 1.8);
+  return { symbol: bestSymbol, atr15, direction: bestDirection, offset, decimals };
+}
+
+function formatBarrierOffset(offset: number, decimals: number, direction: 1 | -1): string {
+  const clean = Math.max(0, offset);
+  return (direction > 0 ? "+" : "-") + clean.toFixed(Math.max(2, Math.min(4, decimals)));
 }
 
 export default function ParoliSniperPage(props: Props): ReactElement {
@@ -258,7 +303,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const [steps, setSteps] = useState(2);
   const [reinvestPct, setReinvestPct] = useState(PAROLI_DEFAULT_REINVEST_PCT);
   const [direction, setDirection] = useState<ParoliDirection>("both");
-  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("widening_funnel");
+  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("cross_physics_smash");
   const [radarHopping, setRadarHopping] = useState(true);
   const [clusterThreshold, setClusterThreshold] = useState(PAROLI_DEFAULT_CLUSTER);
   const [centerThreshold, setCenterThreshold] = useState(PAROLI_DEFAULT_CENTER);
@@ -319,6 +364,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const step2TriggerRef = useRef<((trigger: Step2Trigger | null) => void) | null>(null);
   const buyInFlightRef = useRef(false);
   const burstSeqRef = useRef(0);
+  const crossQuoteCacheRef = useRef<Record<string, number[]>>({});
 
   useEffect(() => {
     aliveRef.current = true;
@@ -452,7 +498,11 @@ export default function ParoliSniperPage(props: Props): ReactElement {
 
   const finalizeBurst = useCallback(
     (current: ActiveBurst, outcome: ParoliOutcome) => {
-      const net = round2(current.legs.reduce((sum, leg) => sum + leg.profit, 0));
+      let net = round2(current.legs.reduce((sum, leg) => sum + leg.profit, 0));
+      if (current.mode === "cross_physics_smash") {
+        const step2Legs = current.legs.filter((leg) => leg.step === 2);
+        net = round2(step2Legs.reduce((sum, leg) => sum + leg.payout - leg.stake, 0) - current.baseStake);
+      }
       const stepResults: StepResult[] = ["-", "-", "-"];
       for (let step = 1; step <= 3; step += 1) {
         const stepLegs = current.legs.filter((leg) => leg.step === step);
@@ -594,14 +644,33 @@ export default function ParoliSniperPage(props: Props): ReactElement {
 
       const quotes: Array<{ request: LegRequest; id: string; ask: number; payout: number }> = [];
       for (const request of requests) {
-        const quote = await session.quote({
+        const payload: Record<string, unknown> = {
           symbol,
           contract: request.contract,
-          barrier: request.barrier,
-          duration: 1,
+          duration: request.contract === "ONETOUCH" ? 5 : 1,
+          durationUnit: "t",
           stake: request.stake,
-          currency: currencyRef.current,
-        });
+          currency: "USD",
+        };
+        if (request.contract === "DIGITOVER" || request.contract === "DIGITUNDER") payload.barrier = request.barrier;
+        if (request.contract === "ONETOUCH" && request.barrier.trim()) payload.barrier = request.barrier;
+        delete payload.barrier2;
+        let quote;
+        try {
+          quote = await session.quote(payload as never);
+        } catch (error) {
+          if (request.contract === "ONETOUCH" && /away from the spot/i.test(errorText(error)) && typeof payload.barrier === "string") {
+            const parsed = Number.parseFloat(payload.barrier);
+            if (Number.isFinite(parsed)) {
+              payload.barrier = formatBarrierOffset(Math.abs(parsed) * 2.5, request.contract === "ONETOUCH" ? (payload.symbol ? (cardsRef.current[String(payload.symbol)]?.decimals ?? 2) : 2) : 2, parsed >= 0 ? 1 : -1);
+              quote = await session.quote(payload as never);
+            } else {
+              throw error;
+            }
+          } else {
+            throw error;
+          }
+        }
         if (!aliveRef.current) throw new Error("Unmounted");
         quotes.push({ request, id: quote.id, ask: quote.ask, payout: round2(quote.payout) });
       }
@@ -713,7 +782,15 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         }
 
         let target: Step2Trigger;
-        if (current.radarHopping) {
+        if (current.mode === "cross_physics_smash") {
+          const momentum = crossMomentumTarget(HZ_SYMBOLS, cardsRef.current, crossQuoteCacheRef.current, current.symbol);
+          target = { symbol: momentum.symbol, kind: momentum.direction > 0 ? "over" : "under", metric: momentum.atr15 };
+          current = { ...current, step: 2, armedStep2: false, step2Symbol: target.symbol, step2Kind: target.kind, step2Metric: target.metric };
+        } else if (current.mode === "tri_cushion") {
+          const momentum = crossMomentumTarget(HZ_SYMBOLS, cardsRef.current, crossQuoteCacheRef.current, current.symbol);
+          target = { symbol: momentum.symbol, kind: momentum.direction > 0 ? "over" : "under", metric: momentum.atr15 };
+          current = { ...current, step: 2, armedStep2: false, step2Symbol: target.symbol, step2Kind: target.kind, step2Metric: target.metric };
+        } else if (current.radarHopping) {
           current = { ...current, step: 2, armedStep2: true };
           burstRef.current = current;
           setBurst(current);
@@ -744,15 +821,47 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         setBurst(current);
 
         const step2Tail: ParoliTail = target.kind === "under" ? "under" : "over";
+        let step2RequestsForMode = step2Requests(current.mode, step2Tail, current.stepPayout, current.baseStake, current.reinvestPct);
+        if (current.mode === "cross_physics_smash") {
+          const card = cardsRef.current[target.symbol];
+          const decimals = card?.decimals ?? 2;
+          const pipSize = Number((10 ** -decimals).toFixed(decimals));
+          const cache = crossQuoteCacheRef.current[target.symbol] ?? [];
+          const atr15 = quotesAtr15(cache);
+          const baseTouch = Math.max(pipSize * 20, atr15 * 1.8);
+          const direction = target.kind === "over" ? 1 : -1;
+          step2RequestsForMode = step2RequestsForMode.map((request) =>
+            request.contract === "ONETOUCH"
+              ? { ...request, barrier: formatBarrierOffset(baseTouch, decimals, direction) }
+              : request,
+          );
+        }
         const step2 = await placeStep(
           current,
           2,
           target.symbol,
-          step2Requests(current.mode, step2Tail, current.stepPayout, current.baseStake, current.reinvestPct),
+          step2RequestsForMode,
         );
         current = step2.current;
         if (!aliveRef.current) return;
 
+        if (current.mode === "cross_physics_smash") {
+          const digitWon = step2.legStatuses[0] ?? false;
+          const touchWon = step2.legStatuses[1] ?? false;
+          if (digitWon && touchWon) finalizeBurst(current, "CROSS_PHYSICS_DOUBLE_SMASH");
+          else if (!digitWon && touchWon) finalizeBurst(current, "BARRIER_RESCUE_WIN");
+          else if (digitWon && !touchWon) finalizeBurst(current, "DIGIT_CUSHION_WIN");
+          else finalizeBurst(current, "STEP_2_CROSS_MISS");
+          return;
+        }
+        if (current.mode === "tri_cushion") {
+          const wins = step2.legStatuses.filter(Boolean).length;
+          if (wins === 3) finalizeBurst(current, "TRI_CUSHION_TRIPLE_CROWN");
+          else if (wins === 2) finalizeBurst(current, "TRI_CUSHION_DOUBLE_LOCK");
+          else if (wins === 1) finalizeBurst(current, "TRI_CUSHION_FLOOR_WIN");
+          else finalizeBurst(current, "STEP_2_BREAK");
+          return;
+        }
         if (current.mode === "paroli_cushion") {
           finalizeBurst(current, step2.legStatuses.every(Boolean) ? "CUSHION_DOUBLE_JACKPOT" : "CUSHION_LOCK_WIN");
           return;
@@ -972,6 +1081,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       const current = existing ?? emptyCard(symbol, info?.name ?? symbol, decimals);
       const advanced = advanceDrought(current, digit);
       const cluster = advanceCluster(current, digit);
+      crossQuoteCacheRef.current[symbol] = [...(crossQuoteCacheRef.current[symbol] ?? []).slice(-119), tick.quote];
       const next: CardState = { ...current, ...advanced, ...cluster, quote: tick.quote, digit, decimals, ready: true, streaming: true, error: null };
       commitCards({ ...cardsRef.current, [symbol]: next });
       scanRef.current();
@@ -1716,6 +1826,17 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                   ))}
                 </div>
                 <p className="mt-1 text-[9px] leading-relaxed text-muted">{PROGRESSION_HINT[progressionMode]}</p>
+                <p className="mt-1 rounded border border-line bg-ink/50 px-2 py-1.5 font-mono text-[9px] text-slate-300">
+                  {(() => {
+                    const step1Payout = round2((preview?.multiple ?? PAROLI_FALLBACK_MULTIPLE) * baseStake);
+                    const touchStake = Math.max(0.35, round2(step1Payout * 0.3125));
+                    const digitStake = Math.max(0.35, round2(step1Payout - touchStake));
+                    const triLegStake = Math.max(0.35, Math.floor((step1Payout / 3) * 100) / 100);
+                    if (progressionMode === "cross_physics_smash") return "Step 2 Split: $" + digitStake.toFixed(2) + " Over 3 (1t) + $" + touchStake.toFixed(2) + " ONETOUCH (5t)";
+                    if (progressionMode === "tri_cushion") return "Step 2 Split: 3 × $" + triLegStake.toFixed(2) + " (Over 2 + Under 7 + Over 4)";
+                    return "Step 2 uses the existing " + PROGRESSION_LABEL[progressionMode] + " ladder.";
+                  })()}
+                </p>
               </div>
               <div className="mt-2">
                 <p className="text-[9px] uppercase tracking-widest text-muted">Direction</p>

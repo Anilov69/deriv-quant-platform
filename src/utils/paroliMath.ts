@@ -17,7 +17,14 @@ export type ParoliOutcome =
   | "STEP_2_BREAK"
   | "STEP_3_BREAK"
   | "STEP_1_MISS"
-  | "ROLL_ABORTED";
+  | "ROLL_ABORTED"
+  | "CROSS_PHYSICS_DOUBLE_SMASH"
+  | "BARRIER_RESCUE_WIN"
+  | "DIGIT_CUSHION_WIN"
+  | "STEP_2_CROSS_MISS"
+  | "TRI_CUSHION_TRIPLE_CROWN"
+  | "TRI_CUSHION_DOUBLE_LOCK"
+  | "TRI_CUSHION_FLOOR_WIN";
 
 export interface DroughtState {
   high: number;
@@ -275,6 +282,13 @@ export const OUTCOME_LABEL: Record<ParoliOutcome, string> = {
   STEP_3_BREAK: "STEP 3 BREAK",
   STEP_1_MISS: "STEP 1 MISS",
   ROLL_ABORTED: "ROLL ABORTED",
+  CROSS_PHYSICS_DOUBLE_SMASH: "CROSS-PHYSICS DOUBLE SMASH",
+  BARRIER_RESCUE_WIN: "BARRIER RESCUE WIN",
+  DIGIT_CUSHION_WIN: "DIGIT CUSHION WIN",
+  STEP_2_CROSS_MISS: "STEP 2 CROSS MISS",
+  TRI_CUSHION_TRIPLE_CROWN: "TRI-CUSHION TRIPLE CROWN",
+  TRI_CUSHION_DOUBLE_LOCK: "TRI-CUSHION DOUBLE LOCK",
+  TRI_CUSHION_FLOOR_WIN: "TRI-CUSHION FLOOR WIN",
 };
 
 export function isBreakOutcome(outcome: ParoliOutcome): boolean {
@@ -285,10 +299,12 @@ export function isBreakOutcome(outcome: ParoliOutcome): boolean {
 /* Progression modes, contract ladders and step-2 radar hopping        */
 /* ------------------------------------------------------------------ */
 
-export type ProgressionMode = "widening_funnel" | "paroli_cushion" | "classic_tail" | "parachute_skim";
-export type DigitContract = "DIGITOVER" | "DIGITUNDER";
+export type ProgressionMode = "cross_physics_smash" | "tri_cushion" | "widening_funnel" | "paroli_cushion" | "classic_tail" | "parachute_skim";
+export type DigitContract = "DIGITOVER" | "DIGITUNDER" | "ONETOUCH";
 
 export const PROGRESSION_MODES: readonly ProgressionMode[] = [
+  "cross_physics_smash",
+  "tri_cushion",
   "widening_funnel",
   "paroli_cushion",
   "classic_tail",
@@ -296,6 +312,8 @@ export const PROGRESSION_MODES: readonly ProgressionMode[] = [
 ];
 
 export const PROGRESSION_LABEL: Record<ProgressionMode, string> = {
+  cross_physics_smash: "Cross-Physics Smash",
+  tri_cushion: "3-Leg Tri-Cushion",
   widening_funnel: "Widening Funnel",
   paroli_cushion: "Paroli x Cushion",
   classic_tail: "Classic Tail Sniper",
@@ -303,6 +321,8 @@ export const PROGRESSION_LABEL: Record<ProgressionMode, string> = {
 };
 
 export const PROGRESSION_HINT: Record<ProgressionMode, string> = {
+  cross_physics_smash: "Step 1 digit win splits house payout across Over 3 + ONETOUCH.",
+  tri_cushion: "Step 1 payout funds Over 2 + Under 7 + Over 4 on one tick.",
   widening_funnel: "30% -> 50%: Step 2 widens to a half-board single contract.",
   paroli_cushion: "100% guaranteed after Step 1: simultaneous Over 3 + Under 6 lock.",
   classic_tail: "30% -> 30%: every step repeats Over 6 or Under 3.",
@@ -331,7 +351,7 @@ export function clampCenter(value: number): number {
 }
 
 export function modeSteps(mode: ProgressionMode, steps: number): number {
-  if (mode === "paroli_cushion" || mode === "parachute_skim") return 2;
+  if (mode === "cross_physics_smash" || mode === "tri_cushion" || mode === "paroli_cushion" || mode === "parachute_skim") return 2;
   return clampSteps(steps);
 }
 
@@ -428,6 +448,23 @@ export function halfLegRequest(tail: ParoliTail, stake: number): LegRequest {
     : { contract: "DIGITUNDER", barrier: "5", stake: round2(stake), label: "Under 5" };
 }
 
+export function crossPhysicsStakeSplit(step1Payout: number): { touchStake: number; digitStake: number } {
+  const touchStake = round2(Math.max(PAROLI_MIN_STAKE, Number((step1Payout * 0.3125).toFixed(2))));
+  const digitStake = round2(Math.max(PAROLI_MIN_STAKE, Number((step1Payout - touchStake).toFixed(2))));
+  return { touchStake, digitStake };
+}
+
+export function triCushionStakeSplit(step1Payout: number): { triLegStake: number; unspent: number; usable: boolean } {
+  if (step1Payout < 1.05) return { triLegStake: 0.35, unspent: 0, usable: false };
+  const triLegStake = round2(Math.floor((step1Payout / 3) * 100) / 100);
+  const safeLeg = Math.max(PAROLI_MIN_STAKE, triLegStake);
+  return {
+    triLegStake: safeLeg,
+    unspent: round2(Math.max(0, step1Payout - safeLeg * 3)),
+    usable: true,
+  };
+}
+
 export function step2Requests(
   mode: ProgressionMode,
   tail: ParoliTail,
@@ -436,6 +473,27 @@ export function step2Requests(
   reinvestPct: number,
 ): LegRequest[] {
   const pct = clampReinvestPct(reinvestPct);
+  if (mode === "cross_physics_smash") {
+    const split = crossPhysicsStakeSplit(step1Payout);
+    return [
+      { contract: "DIGITOVER", barrier: "3", stake: split.digitStake, label: "Over 3" },
+      { contract: "ONETOUCH", barrier: "", stake: split.touchStake, label: "ONETOUCH" },
+    ];
+  }
+  if (mode === "tri_cushion") {
+    const split = triCushionStakeSplit(step1Payout);
+    if (!split.usable) {
+      return [
+        { contract: "DIGITOVER", barrier: "3", stake: Math.max(PAROLI_MIN_STAKE, round2(step1Payout / 2)), label: "Over 3" },
+        { contract: "DIGITUNDER", barrier: "6", stake: Math.max(PAROLI_MIN_STAKE, round2(step1Payout / 2)), label: "Under 6" },
+      ];
+    }
+    return [
+      { contract: "DIGITOVER", barrier: "2", stake: split.triLegStake, label: "Over 2" },
+      { contract: "DIGITUNDER", barrier: "7", stake: split.triLegStake, label: "Under 7" },
+      { contract: "DIGITOVER", barrier: "4", stake: split.triLegStake, label: "Over 4" },
+    ];
+  }
   if (mode === "paroli_cushion") {
     const budget = round2(step1Payout * (pct / 100));
     const legA = Math.max(PAROLI_MIN_STAKE, round2(budget / 2));

@@ -12,6 +12,8 @@ import {
   manualTail,
   seedDroughts,
   stepStakeFor,
+  crossPhysicsStakeSplit,
+  triCushionStakeSplit,
 } from "@/utils/paroliMath";
 import type { RadarDrought } from "@/utils/paroliMath";
 
@@ -94,6 +96,20 @@ describe("radar trigger priority", () => {
     expect(manualTail("both", 4, 9)).toBe("under");
     expect(manualTail("both", 9, 4)).toBe("over");
     expect(manualTail("under", 20, 0)).toBe("under");
+  });
+});
+
+describe("Cross-Physics and Tri-Cushion split maths", () => {
+  it("splits a 1.12 Step-1 payout into 0.77 digit and 0.35 touch stakes", () => {
+    expect(crossPhysicsStakeSplit(1.12)).toEqual({ touchStake: 0.35, digitStake: 0.77 });
+  });
+
+  it("locks 0.01 remainder across three 0.37 Tri-Cushion legs", () => {
+    expect(triCushionStakeSplit(1.12)).toEqual({ triLegStake: 0.37, unspent: 0.01, usable: true });
+  });
+
+  it("falls back cleanly when the Step-1 payout is below 1.05", () => {
+    expect(triCushionStakeSplit(1.02).usable).toBe(false);
   });
 });
 
