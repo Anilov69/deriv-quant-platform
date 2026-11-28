@@ -4,7 +4,8 @@
  * Structural invariants:
  * 1. Strictly Bounded Cash Risk: Never risk more than baseStake of principal on any burst.
  * 2. Zero Martingale: Never increase Step-1 stake after a loss.
- * 3. House-Money Asymmetric Compounding: Step 2+ deploys only Step 1's settled payout.
+ * 3. House-Money Asymmetric Compounding: Step 2+ deploys only Step 1's settled payout
+ *    so higher-frequency Step-1 entries (40% / 50%) still clear 3x-8x losses per full win.
  */
 
 export type ParoliTail = "over" | "under";
@@ -56,12 +57,17 @@ export interface RadarDrought {
   overAvailable: boolean;
   underAvailable: boolean;
   order: number;
+  /** Optional rolling digit quality metrics for Step-1 smart selection. */
+  entropy?: number;
+  repeatRate?: number;
+  sampleCount?: number;
 }
 
 export interface TriggerCandidate {
   symbol: string;
   tail: ParoliTail;
   drought: number;
+  edgeScore?: number;
 }
 
 export interface ParoliPlanStep {
@@ -91,7 +97,7 @@ export const PAROLI_MIN_STAKE = 0.35;
 export const PAROLI_TIER50_MIN_STAKE = 0.36;
 export const PAROLI_DEFAULT_STAKE = 0.35;
 export const PAROLI_FALLBACK_MULTIPLE = 2.92;
-export const PAROLI_DEFAULT_STEPS = 2;
+export const PAROLI_DEFAULT_STEPS = 3;
 export const PAROLI_MAX_STEPS = 3;
 export const PAROLI_DEFAULT_REINVEST_PCT = 100;
 export const PAROLI_MIN_REINVEST_PCT = 75;
@@ -160,8 +166,13 @@ export function clampStake(value: number): number {
   return round2(clamp(value, PAROLI_MIN_STAKE, 100));
 }
 
-export function clampStakeForTier(value: number, tier: Step1Tier): number {
-  const floor = TIER_MIN_STAKE[tier] ?? PAROLI_MIN_STAKE;
+/**
+ * In 2-step 50% Cushion mode, two $0.35 legs require $0.70 from Step 1 ($0.36 * 1.95 = $0.70).
+ * In 3-step Asymmetric Funnel mode, Step 2 is a single accelerator leg ($0.35 * 1.95 = $0.68 -> $1.33),
+ * so even $0.35 works; we enforce $0.36 only when 50% tier runs a 2-step dual-leg split.
+ */
+export function clampStakeForTier(value: number, tier: Step1Tier, steps = 2): number {
+  const floor = tier === "50" && steps <= 2 ? PAROLI_TIER50_MIN_STAKE : PAROLI_MIN_STAKE;
   return round2(clamp(value, floor, 100));
 }
 
@@ -268,11 +279,50 @@ export function droughtForTier(
 }
 
 /**
+ * Computes rolling Shannon digit entropy (max ~3.322 bits) and adjacent self-repeat rate
+ * so Step 1 avoids sticky step-resonance traps and favors high-dispersion feeds.
+ */
+export function digitStreamQuality(digits: readonly number[]): {
+  entropy: number;
+  repeatRate: number;
+  sampleCount: number;
+  cleanDispersion: boolean;
+} {
+  const window = digits.slice(-60);
+  const n = window.length;
+  if (n < 8) {
+    return { entropy: 3.25, repeatRate: 0.1, sampleCount: n, cleanDispersion: true };
+  }
+  const counts = new Array<number>(10).fill(0);
+  let repeats = 0;
+  for (let i = 0; i < n; i += 1) {
+    const d = window[i];
+    if (d >= 0 && d <= 9) counts[d] += 1;
+    if (i > 0 && window[i] === window[i - 1]) repeats += 1;
+  }
+  let entropy = 0;
+  for (let d = 0; d < 10; d += 1) {
+    if (counts[d] > 0) {
+      const p = counts[d] / n;
+      entropy -= p * Math.log2(p);
+    }
+  }
+  const repeatRate = repeats / (n - 1);
+  const cleanDispersion = entropy >= 2.75 && repeatRate <= 0.26;
+  return {
+    entropy: round2(entropy),
+    repeatRate: round2(repeatRate),
+    sampleCount: n,
+    cleanDispersion,
+  };
+}
+
+/**
  * Two-Stage Frequency-to-Velocity State Machine:
- * - While sessionPnl < +2x baseStake (+$0.70 at $0.35 base), operates in high-frequency
- *   40% (or user-selected 50%) Cushion Builder to accumulate house-money buffer smoothly.
- * - Once sessionPnl >= +2x baseStake is banked, shifts into 30% House-Money Velocity
- *   ($0.35 -> $1.12 fuel) to amplify Cross-Physics / Cushion compounding on house profit.
+ * - Stage 1 (sessionPnl < +2x baseStake, e.g. < +$0.70): High-frequency 40% (or 50%) Step-1
+ *   door-opener to capture frequent Step-1 entries and compound into 3x-6.7x asymmetric wins.
+ * - Stage 2 (sessionPnl >= +2x baseStake): Unlocks 30% High-Octane Velocity ($0.35 -> $1.12)
+ *   funded by banked house cushion for 5x-9x multi-loss-clearing bursts.
  */
 export function resolveActiveTier(
   selectedTier: Step1Tier,
@@ -310,8 +360,10 @@ export function manualTail(direction: ParoliDirection, high: number, low: number
 }
 
 /**
- * The card that reached the threshold with the longest drought wins. Ties
- * follow the visible pool order, then Over side for a same-tick tie.
+ * Step-1 Trigger Selection with Microstructure Dispersion Scoring:
+ * - Preserves deterministic drought-depth ordering when entropy/repeatRate are omitted.
+ * - When live digit quality metrics are provided, penalizes sticky repeat-traps (repeatRate > 0.26
+ *   unless drought exceeds threshold + 2) and rewards high Shannon digit dispersion.
  */
 export function findTrigger(
   cards: readonly RadarDrought[],
@@ -319,17 +371,28 @@ export function findTrigger(
   direction: ParoliDirection,
 ): TriggerCandidate | null {
   const limit = clampThreshold(threshold);
-  const candidates: TriggerCandidate[] = [];
+  const candidates: Array<TriggerCandidate & { score: number }> = [];
   for (const card of cards) {
     if (!card.enabled || !card.ready) continue;
-    if (directionAllows(direction, "over") && card.overAvailable && card.high >= limit) {
-      candidates.push({ symbol: card.symbol, tail: "over", drought: card.high });
+    const hasQuality = card.entropy !== undefined && card.repeatRate !== undefined && (card.sampleCount ?? 0) >= 20;
+    const stickyTrap = hasQuality && ((card.repeatRate ?? 0) > 0.28 || (card.entropy ?? 3.2) < 2.65);
+    const effectiveLimit = stickyTrap ? limit + 2 : limit;
+
+    const qualityBonus = hasQuality
+      ? Math.max(0, (card.entropy ?? 3.0) - 2.85) * 1.6 - Math.max(0, (card.repeatRate ?? 0.1) - 0.14) * 5.0
+      : 0;
+
+    if (directionAllows(direction, "over") && card.overAvailable && card.high >= effectiveLimit) {
+      const score = card.high + qualityBonus;
+      candidates.push({ symbol: card.symbol, tail: "over", drought: card.high, edgeScore: round2(score), score });
     }
-    if (directionAllows(direction, "under") && card.underAvailable && card.low >= limit) {
-      candidates.push({ symbol: card.symbol, tail: "under", drought: card.low });
+    if (directionAllows(direction, "under") && card.underAvailable && card.low >= effectiveLimit) {
+      const score = card.low + qualityBonus;
+      candidates.push({ symbol: card.symbol, tail: "under", drought: card.low, edgeScore: round2(score), score });
     }
   }
   candidates.sort((a, b) => {
+    if (Math.abs(b.score - a.score) > 1e-6) return b.score - a.score;
     if (b.drought !== a.drought) return b.drought - a.drought;
     const cardA = cards.find((card) => card.symbol === a.symbol);
     const cardB = cards.find((card) => card.symbol === b.symbol);
@@ -337,7 +400,12 @@ export function findTrigger(
     if (order !== 0) return order;
     return a.tail === b.tail ? 0 : a.tail === "over" ? -1 : 1;
   });
-  return candidates[0] ?? null;
+  const winner = candidates[0];
+  if (!winner) return null;
+  if (cards.every((c) => c.entropy === undefined)) {
+    return { symbol: winner.symbol, tail: winner.tail, drought: winner.drought };
+  }
+  return { symbol: winner.symbol, tail: winner.tail, drought: winner.drought, edgeScore: winner.edgeScore };
 }
 
 export function stepStakeFor(payout: number, reinvestPct: number): number {
@@ -438,7 +506,7 @@ export function outcomeTone(outcome: ParoliOutcome): "win" | "neutral" | "loss" 
 }
 
 /* ------------------------------------------------------------------ */
-/* Progression modes, contract ladders and step-2 regime routing       */
+/* Progression modes, asymmetric compounding & step-2/step-3 ladders   */
 /* ------------------------------------------------------------------ */
 
 export type ProgressionMode =
@@ -476,13 +544,13 @@ export const PROGRESSION_LABEL: Record<ProgressionMode, string> = {
 
 export const PROGRESSION_HINT: Record<ProgressionMode, string> = {
   adaptive_regime:
-    "Flagship: Multi-tier Step 1 (40%->30% vault) + auto-routes Step 2 into Cross-Physics Smash on 3-tick momentum or 10-Digit Cushion in chop.",
+    "Flagship Asymmetric Funnel: 40%/50% Step-1 door-opener -> Momentum Cross-Physics Smash OR 50% Cluster Accelerator -> Step-3 10-Digit Cushion (1 win clears 3x-7x losses).",
   paroli_cushion: "100% digit coverage after Step 1: simultaneous Over 3 + Under 6 lock.",
   cross_physics_smash: "Step 1 digit win splits house payout across Over 3 + 5-tick ONETOUCH.",
   tri_cushion: "Step 1 payout funds Over 2 + Under 7 + Over 4 on one tick.",
   widening_funnel: "Step 1 win widens Step 2 to a half-board single contract (Over 4 / Under 5).",
   classic_tail: "Every step repeats the Step-1 tail contract at compounded house money.",
-  parachute_skim: "Zero-risk Step 2: principal is locked and only banked Step-1 profit rolls.",
+  parachute_skim: "Zero-risk Step 2: principal is locked immediately after Step 1 and only banked profit rolls.",
 };
 
 /** Live-calibrated Deriv payouts for 3-digit, 4-digit, 5-digit, 6-digit cushion, 7-digit, and 5t ONETOUCH. */
@@ -510,7 +578,6 @@ export function clampCenter(value: number): number {
 
 export function modeSteps(mode: ProgressionMode, steps: number): number {
   if (
-    mode === "adaptive_regime" ||
     mode === "cross_physics_smash" ||
     mode === "tri_cushion" ||
     mode === "paroli_cushion" ||
@@ -522,7 +589,7 @@ export function modeSteps(mode: ProgressionMode, steps: number): number {
 }
 
 export function modeAllowsThirdStep(mode: ProgressionMode): boolean {
-  return mode === "widening_funnel" || mode === "classic_tail";
+  return mode === "adaptive_regime" || mode === "widening_funnel" || mode === "classic_tail";
 }
 
 /** Consecutive cluster counters used by the Step-2 radar scan. */
@@ -582,12 +649,16 @@ export interface ModePlan {
   mode: ProgressionMode;
   tier: Step1Tier;
   regime: Step2Regime;
+  parachuteShield: boolean;
   baseStake: number;
   steps: ModeStep[];
   totalSteps: number;
   netProfit: number;
   /** Cushion floor or single-leg rescue payout minus initial base stake. */
   guaranteedNet: number;
+  /** How many full baseStake losses 1 winning burst clears (guaranteed floor vs peak overlap). */
+  floorLossesCleared: number;
+  peakLossesCleared: number;
   maxRisk: number;
   step2MissPnL: number;
   step2MissLabel: string;
@@ -694,32 +765,32 @@ export function crossPhysicsStakeSplit(
 }
 
 /**
- * Splits settled Step-1 payout across DIGITOVER 3 + DIGITUNDER 6 (100% digit coverage):
- * - $0.85 -> $0.43 Over 3 + $0.42 Under 6 (+$0.34 floor on 8 digits, +$1.03 on {4,5})
- * - $0.70 -> $0.35 Over 3 + $0.35 Under 6 (+$0.21 floor on 8 digits, +$0.78 on {4,5})
- * - $1.12 -> $0.56 Over 3 + $0.56 Under 6 (+$0.56 floor on 8 digits, +$1.48 on {4,5})
+ * Splits house-money payout across DIGITOVER 3 + DIGITUNDER 6 (100% digit coverage):
+ * - $0.85 -> $0.43 Over 3 + $0.42 Under 6 (+$0.33/+$0.35 floor, +$1.03 overlap)
+ * - $0.70 -> $0.35 Over 3 + $0.35 Under 6 (+$0.21 floor, +$0.78 overlap)
+ * - $1.66 (Step 3 of 40%->50% Funnel) -> $0.83 Over 3 + $0.83 Under 6 (+$1.00 guaranteed floor, +$2.35 overlap!)
  */
 export function cushionStakeSplit(
-  step1Payout: number,
+  housePayout: number,
   reinvestPct = 100,
 ): { over3Stake: number; under6Stake: number; unspent: number; dualLeg: boolean } {
   const pct = clampReinvestPct(reinvestPct);
-  if (step1Payout < PAROLI_MIN_STAKE * 2 - 1e-9) {
-    const single = round2(Math.max(PAROLI_MIN_STAKE, step1Payout));
+  if (housePayout < PAROLI_MIN_STAKE * 2 - 1e-9) {
+    const single = round2(Math.max(PAROLI_MIN_STAKE, housePayout));
     return {
       over3Stake: single,
       under6Stake: 0,
-      unspent: round2(Math.max(0, step1Payout - single)),
+      unspent: round2(Math.max(0, housePayout - single)),
       dualLeg: false,
     };
   }
-  const budget = round2(clamp(round2(step1Payout * (pct / 100)), PAROLI_MIN_STAKE * 2, step1Payout));
+  const budget = round2(clamp(round2(housePayout * (pct / 100)), PAROLI_MIN_STAKE * 2, housePayout));
   const over3Stake = round2(Math.ceil((budget / 2 - 1e-9) * 100) / 100);
   const under6Stake = round2(Math.max(PAROLI_MIN_STAKE, budget - over3Stake));
   return {
     over3Stake,
     under6Stake,
-    unspent: round2(Math.max(0, step1Payout - over3Stake - under6Stake)),
+    unspent: round2(Math.max(0, housePayout - over3Stake - under6Stake)),
     dualLeg: true,
   };
 }
@@ -735,6 +806,23 @@ export function triCushionStakeSplit(step1Payout: number): { triLegStake: number
   };
 }
 
+/**
+ * Computes deployable Step-2 house-money budget when Principal Parachute Shield is enabled:
+ * If Step 1 paid >= baseStake + $0.35 (e.g. $0.85 on $0.35 base -> $0.50 pure profit),
+ * locks the entire $0.35 baseStake immediately so Step 2 risks $0.00 of principal!
+ */
+export function parachuteRollBudget(step1Payout: number, baseStake: number, parachuteShield: boolean): {
+  deployable: number;
+  lockedPrincipal: number;
+} {
+  if (!parachuteShield) return { deployable: round2(step1Payout), lockedPrincipal: 0 };
+  const pureProfit = round2(step1Payout - baseStake);
+  if (pureProfit >= PAROLI_MIN_STAKE - 1e-9) {
+    return { deployable: pureProfit, lockedPrincipal: round2(baseStake) };
+  }
+  return { deployable: round2(step1Payout), lockedPrincipal: 0 };
+}
+
 export function step2Requests(
   mode: ProgressionMode,
   tail: ParoliTail,
@@ -742,26 +830,32 @@ export function step2Requests(
   baseStake: number,
   reinvestPct: number,
   regime: Step2Regime = "chop",
+  totalSteps = 2,
+  parachuteShield = false,
 ): LegRequest[] {
   const pct = clampReinvestPct(reinvestPct);
   if (mode === "adaptive_regime") {
-    if (regime === "momentum") {
-      const split = crossPhysicsStakeSplit(step1Payout, pct);
-      if (!split.dualLeg) {
-        return [{ contract: "DIGITOVER", barrier: "3", stake: split.digitStake, label: "Over 3" }];
-      }
+    const { deployable } = parachuteRollBudget(step1Payout, baseStake, parachuteShield);
+    if (regime === "momentum" && deployable >= PAROLI_MIN_STAKE * 2 - 1e-9) {
+      const split = crossPhysicsStakeSplit(deployable, pct);
       return [
         { contract: "DIGITOVER", barrier: "3", stake: split.digitStake, label: "Over 3" },
         { contract: "ONETOUCH", barrier: "", stake: split.touchStake, label: "ONETOUCH" },
       ];
     }
-    const split = cushionStakeSplit(step1Payout, pct);
+    // 3-Step Asymmetric Funnel in Chop (or Parachute Shield roll):
+    // Step 2 accelerates house money via a 40% (under Parachute $0.50 -> $1.22) or 50% ($0.85 -> $1.66) leg
+    // so Step 3 deploys $1.22-$1.66 into a 100%-guaranteed 10-Digit Cushion (clearing 3x-6.7x losses!).
+    if (totalSteps >= 3) {
+      const stake = round2(Math.min(deployable, Math.max(PAROLI_MIN_STAKE, deployable * (pct / 100))));
+      if (parachuteShield && deployable < PAROLI_MIN_STAKE * 2) {
+        return [step1LegRequest("40", tail, stake)];
+      }
+      return [halfLegRequest(tail, stake)];
+    }
+    const split = cushionStakeSplit(deployable, pct);
     if (!split.dualLeg) {
-      return [
-        tail === "under"
-          ? { contract: "DIGITUNDER", barrier: "6", stake: split.over3Stake, label: "Under 6" }
-          : { contract: "DIGITOVER", barrier: "3", stake: split.over3Stake, label: "Over 3" },
-      ];
+      return [halfLegRequest(tail, split.over3Stake)];
     }
     return [
       { contract: "DIGITOVER", barrier: "3", stake: split.over3Stake, label: "Over 3" },
@@ -822,7 +916,18 @@ export function step3Requests(
   reinvestPct: number,
   tier: Step1Tier = "30",
 ): LegRequest[] {
-  void mode;
+  if (mode === "adaptive_regime") {
+    // Step 3 locks accumulated house money across the 10-Digit Cushion (Over 3 + Under 6)
+    // so 100% of digits 0-9 finish green with 3x-7x base-loss-clearing asymmetry!
+    const split = cushionStakeSplit(step2Payout, reinvestPct);
+    if (split.dualLeg) {
+      return [
+        { contract: "DIGITOVER", barrier: "3", stake: split.over3Stake, label: "Over 3" },
+        { contract: "DIGITUNDER", barrier: "6", stake: split.under6Stake, label: "Under 6" },
+      ];
+    }
+    return [halfLegRequest(tail, split.over3Stake)];
+  }
   return [step1LegRequest(tier, tail, Math.min(step2Payout, stepStakeFor(step2Payout, reinvestPct)))];
 }
 
@@ -839,12 +944,14 @@ export function buildModePlan(
   tail: ParoliTail = "over",
   tier: Step1Tier = "30",
   regime: Step2Regime = "chop",
+  parachuteShield = false,
 ): ModePlan {
-  const safeBase = clampStakeForTier(baseStake, tier);
-  const pct = clampReinvestPct(reinvestPct);
   const totalSteps = modeSteps(mode, steps);
+  const safeBase = clampStakeForTier(baseStake, tier, totalSteps);
+  const pct = clampReinvestPct(reinvestPct);
   const effectiveRegime: Step2Regime =
     mode === "cross_physics_smash" ? "momentum" : mode === "adaptive_regime" ? regime : "chop";
+  const useParachute = mode === "adaptive_regime" && parachuteShield;
   const planSteps: ModeStep[] = [];
   let cumulativeStake = 0;
   let cumulativePayout = 0;
@@ -871,46 +978,63 @@ export function buildModePlan(
 
   pushStep(1, [step1LegRequest(tier, tail, safeBase)]);
   const step1 = planSteps[0];
-  pushStep(2, step2Requests(mode, tail, step1.payout, safeBase, pct, effectiveRegime));
+  pushStep(2, step2Requests(mode, tail, step1.payout, safeBase, pct, effectiveRegime, totalSteps, useParachute));
   const step2 = planSteps[1];
-  if (totalSteps >= 3) pushStep(3, step3Requests(mode, tail, step2.payout, pct, tier));
+  if (totalSteps >= 3) {
+    pushStep(3, step3Requests(mode, tail, step2.payout, pct, tier));
+  }
+  const finalStep = planSteps[planSteps.length - 1];
 
-  const isCushionStep2 =
-    (mode === "paroli_cushion" || (mode === "adaptive_regime" && effectiveRegime === "chop")) &&
-    step2.legs.length === 2;
   const unspentStep1 = round2(Math.max(0, step1.payout - step2.stake));
-  const maxStep2Payout = step2.payout;
+  const unspentStep2 = totalSteps >= 3 ? round2(Math.max(0, step2.payout - (planSteps[2]?.stake ?? 0))) : 0;
+
+  const finalIsDualCushion =
+    finalStep.legs.length === 2 &&
+    finalStep.legs.every((leg) => leg.contract === "DIGITOVER" || leg.contract === "DIGITUNDER");
+
   const netProfit =
     totalSteps >= 3
-      ? round2((planSteps[2]?.payout ?? 0) + round2(Math.max(0, step2.payout - (planSteps[2]?.stake ?? 0))) + unspentStep1 - safeBase)
-      : round2(maxStep2Payout + unspentStep1 - safeBase);
+      ? round2(finalStep.payout + unspentStep2 + unspentStep1 - safeBase)
+      : round2(step2.payout + unspentStep1 - safeBase);
 
-  const guaranteedNet = isCushionStep2
-    ? round2(Math.min(...step2.legs.map((leg) => leg.payout)) + unspentStep1 - safeBase)
+  const guaranteedNet = finalIsDualCushion
+    ? round2(
+        Math.min(...finalStep.legs.map((leg) => leg.payout)) +
+          (totalSteps >= 3 ? unspentStep2 : 0) +
+          unspentStep1 -
+          safeBase,
+      )
     : netProfit;
 
-  const step2MissPnL = isCushionStep2 ? guaranteedNet : round2(unspentStep1 - safeBase);
-  const step2MissLabel = isCushionStep2
+  const isStep2DualCushion = totalSteps === 2 && finalIsDualCushion;
+  const step2MissPnL = isStep2DualCushion ? guaranteedNet : round2(unspentStep1 - safeBase);
+  const step2MissLabel = isStep2DualCushion
     ? "+$" + Math.abs(guaranteedNet).toFixed(2) + " 10-digit lock"
     : Math.abs(step2MissPnL) < 0.005
-      ? "$0.00 break-even"
+      ? "$0.00 free-shot"
       : (step2MissPnL > 0 ? "+$" : "-$") + Math.abs(step2MissPnL).toFixed(2);
+
+  const floorLossesCleared = safeBase > 0 ? round2(Math.max(0, guaranteedNet) / safeBase) : 0;
+  const peakLossesCleared = safeBase > 0 ? round2(Math.max(0, netProfit) / safeBase) : 0;
 
   return {
     mode,
     tier,
     regime: effectiveRegime,
+    parachuteShield: useParachute,
     baseStake: safeBase,
     steps: planSteps,
     totalSteps,
     netProfit,
     guaranteedNet,
+    floorLossesCleared,
+    peakLossesCleared,
     maxRisk: safeBase,
     step2MissPnL,
     step2MissLabel,
     roiPct: safeBase > 0 ? round2((netProfit / safeBase) * 100) : 0,
     autoStopLoss: autoStopLoss(safeBase),
-    autoTakeProfit: modeAutoTakeProfit(isCushionStep2 ? guaranteedNet : netProfit),
+    autoTakeProfit: modeAutoTakeProfit(finalIsDualCushion ? round2(0.8 * guaranteedNet + 0.2 * netProfit) : netProfit),
   };
 }
 
@@ -1000,8 +1124,7 @@ export interface AdaptiveRegimeRoute {
  * Inspects all 5 live 1HZ tick buffers:
  * - Routes into "momentum" (Cross-Physics Smash) if any live symbol exhibits
  *   Math.abs(spot - spot3TicksAgo) >= atr15 * 1.50 and efficiencyRatio3 >= 0.65.
- * - Otherwise routes into "chop" (10-Digit Cushion: Over 3 + Under 6) on the feed
- *   with the deepest centerDrought so 100% of digits 0-9 finish green.
+ * - Otherwise routes into "chop" (Asymmetric Funnel / 10-Digit Cushion) on the optimal feed.
  */
 export function evaluateMomentumRegime(
   hzSymbols: readonly string[],
@@ -1062,7 +1185,7 @@ export interface SettledLegSummary {
 /**
  * Computes exact netBurstPnl strictly from actual settled contract payouts:
  *   sumOfSettledStep2Collected + unspentStep1 - initialStep1Stake
- * (and telescopes identically when a 3rd step is executed).
+ * (and telescopes identically across Step 3 when executed).
  */
 export function computeSettledBurstPnl(
   legs: readonly SettledLegSummary[],
@@ -1152,7 +1275,7 @@ export function pickStep2Trigger(
   const eligible = cards.filter((card) => card.enabled && card.ready).sort((a, b) => a.order - b.order);
   if (eligible.length === 0) return null;
 
-  if (mode === "paroli_cushion" || mode === "adaptive_regime") {
+  if (mode === "paroli_cushion") {
     const limit = requireThreshold ? clampCenter(options.centerThreshold) : 0;
     let best: Step2RadarCard | null = null;
     for (const card of eligible) {

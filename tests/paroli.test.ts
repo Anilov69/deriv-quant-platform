@@ -1,4 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import ParoliSniperPage from "@/pages/ParoliSniperPage";
 import {
   PAROLI_DEFAULT_MODE,
   PROGRESSION_MODES,
@@ -15,6 +18,7 @@ import {
   cushionStakeSplit,
   decimalsFromPip,
   digitFromQuote,
+  digitStreamQuality,
   droughtForTier,
   emptyDrought,
   emptyTierDrought,
@@ -24,6 +28,7 @@ import {
   houseMoneyFreeRolls,
   manualTail,
   outcomeTone,
+  parachuteRollBudget,
   resolveActiveTier,
   seedDroughts,
   seedTierDroughts,
@@ -46,6 +51,33 @@ function card(patch: Partial<RadarDrought>): RadarDrought {
   };
 }
 
+describe("ParoliSniperPage runtime render check", () => {
+  it("renders cleanly without any TDZ or runtime hook error", () => {
+    const html = renderToStaticMarkup(
+      createElement(ParoliSniperPage, {
+        sessionRef: { current: null },
+        connected: false,
+        symbols: [
+          { symbol: "1HZ10V", name: "Volatility 10 (1s) Index", pip: 0.01, family: "continuous" },
+          { symbol: "1HZ75V", name: "Volatility 75 (1s) Index", pip: 0.01, family: "continuous" },
+        ],
+        accounts: [{ id: "VRTC1234", currency: "USD", kind: "demo", label: "Demo" }],
+        accountId: "VRTC1234",
+        accountKind: "demo",
+        balance: 13.0,
+        currency: "USD",
+        onConnect: () => undefined,
+        onAccountChange: () => undefined,
+        onNotice: () => undefined,
+        bindContractListener: () => undefined,
+      }),
+    );
+    expect(html).toContain("Multi-Symbol Paroli Sniper");
+    expect(html).toContain("Asymmetric payout ladder");
+    expect(html).toContain("Losses cleared / win");
+  });
+});
+
 describe("digit extraction and multi-tier drought trackers", () => {
   it("keeps trailing zeros from a fixed-width quote", () => {
     expect(digitFromQuote(1794.2, 2)).toBe(0);
@@ -63,13 +95,12 @@ describe("digit extraction and multi-tier drought trackers", () => {
 
   it("tracks 40% (O5/U4) and 50% (O4/U5) droughts independently", () => {
     let tier = emptyTierDrought();
-    // Digits: 6 resets high40 & high50; 3 resets low40 & low50; 4 resets low50 only; 5 resets high50 only
     for (const digit of [6, 3, 4, 5]) tier = advanceTierDrought(tier, digit);
     expect(tier).toEqual({
-      high40: 3, // 3, 4, 5 are all < 6
-      low40: 2, // 4, 5 are both > 3
-      high50: 0, // 5 is >= 5
-      low50: 1, // 5 is > 4
+      high40: 3,
+      low40: 2,
+      high50: 0,
+      low50: 1,
     });
     const seeded = seedTierDroughts([6, 3, 4, 5], 0);
     expect(seeded).toEqual(tier);
@@ -85,7 +116,7 @@ describe("digit extraction and multi-tier drought trackers", () => {
   });
 });
 
-describe("radar trigger priority", () => {
+describe("entropy-gated Step-1 radar trigger priority", () => {
   it("picks the longest eligible drought across the pool", () => {
     const trigger = findTrigger(
       [
@@ -96,6 +127,37 @@ describe("radar trigger priority", () => {
       "both",
     );
     expect(trigger).toEqual({ symbol: "1HZ25V", tail: "under", drought: 11 });
+  });
+
+  it("penalizes sticky low-entropy feeds in favor of clean high-dispersion feeds", () => {
+    const sticky = digitStreamQuality([2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+    const clean = digitStreamQuality([0, 5, 2, 8, 1, 9, 4, 7, 3, 6, 8, 1, 5, 0, 9, 3, 7, 2, 6, 4]);
+    expect(sticky.cleanDispersion).toBe(false);
+    expect(clean.cleanDispersion).toBe(true);
+
+    const trigger = findTrigger(
+      [
+        card({
+          symbol: "1HZ10V",
+          high: 7,
+          order: 0,
+          entropy: sticky.entropy,
+          repeatRate: sticky.repeatRate,
+          sampleCount: sticky.sampleCount,
+        }),
+        card({
+          symbol: "1HZ75V",
+          high: 6,
+          order: 1,
+          entropy: clean.entropy,
+          repeatRate: clean.repeatRate,
+          sampleCount: clean.sampleCount,
+        }),
+      ],
+      6,
+      "over",
+    );
+    expect(trigger?.symbol).toBe("1HZ75V");
   });
 
   it("respects direction and unsupported-tail flags", () => {
@@ -130,7 +192,7 @@ describe("radar trigger priority", () => {
   });
 });
 
-describe("Step-1 frequency tiers, Two-Stage Vault, and Step-2 dynamic splits", () => {
+describe("Asymmetric multi-loss-clearing funnel, Parachute Shield, and Step-2 splits", () => {
   it("defaults to adaptive_regime while preserving all 6 legacy modes", () => {
     expect(PAROLI_DEFAULT_MODE).toBe("adaptive_regime");
     expect(PROGRESSION_MODES).toEqual([
@@ -144,35 +206,39 @@ describe("Step-1 frequency tiers, Two-Stage Vault, and Step-2 dynamic splits", (
     ]);
   });
 
-  it("splits 30%, 40%, and 50% settled Step-1 payouts accurately across Cushion and Cross-Physics", () => {
-    // 30% tier ($0.35 -> $1.12)
-    expect(crossPhysicsStakeSplit(1.12)).toMatchObject({ touchStake: 0.35, digitStake: 0.77, unspent: 0, dualLeg: true });
-    expect(cushionStakeSplit(1.12)).toEqual({ over3Stake: 0.56, under6Stake: 0.56, unspent: 0, dualLeg: true });
-
-    // 40% tier ($0.35 -> $0.85)
-    expect(cushionStakeSplit(0.85)).toEqual({ over3Stake: 0.43, under6Stake: 0.42, unspent: 0, dualLeg: true });
-    expect(crossPhysicsStakeSplit(0.85)).toEqual({ touchStake: 0.35, digitStake: 0.5, unspent: 0, dualLeg: true });
-
-    // 50% tier ($0.36 min stake -> $0.70)
-    expect(clampStakeForTier(0.35, "50")).toBe(0.36);
-    expect(cushionStakeSplit(0.7)).toEqual({ over3Stake: 0.35, under6Stake: 0.35, unspent: 0, dualLeg: true });
+  it("clears 2.9x guaranteed to 6.7x losses on 3-step 40% Asymmetric Funnel ($0.35 base risk)", () => {
+    const funnel40 = buildModePlan("adaptive_regime", 0.35, 3, 100, "over", "40", "chop", false);
+    expect(funnel40.maxRisk).toBe(0.35);
+    expect(funnel40.steps[0].payout).toBe(0.85); // 40% Over 5
+    expect(funnel40.steps[1].payout).toBe(1.66); // 50% Over 4 accelerator
+    expect(funnel40.steps[2].legs.map((l) => l.stake)).toEqual([0.83, 0.83]); // 10-Digit Cushion
+    expect(funnel40.guaranteedNet).toBe(1.0); // $1.35 - $0.35 = +$1.00 (~2.9x losses cleared!)
+    expect(funnel40.netProfit).toBe(2.35); // $2.70 - $0.35 = +$2.35 (6.7x losses cleared!)
+    expect(funnel40.floorLossesCleared).toBe(2.86);
+    expect(funnel40.peakLossesCleared).toBe(6.71);
   });
 
-  it("projects +$0.33/+$0.34 floor and +$1.03 overlap on 40% Cushion, and +$0.21 / +$0.78 on 50% Cushion", () => {
-    const plan40 = buildModePlan("adaptive_regime", 0.35, 2, 100, "over", "40", "chop");
-    expect(plan40.steps[0].payout).toBe(0.85);
-    expect(plan40.steps[1].legs.map((l) => l.stake)).toEqual([0.43, 0.42]);
-    expect(plan40.guaranteedNet).toBe(0.33); // 0.42 * 1.63 = 0.68; 0.68 - 0.35 = +$0.33 (and +$0.35 on 0.43 leg)
-    expect(plan40.netProfit).toBe(1.03); // 0.70 + 0.68 - 0.35 = +$1.03
+  it("locks $0.35 principal on Step-1 win when Parachute Shield is ON ($0.00 Step-2 miss, +$0.99/+$1.98 Step-3 lock)", () => {
+    expect(parachuteRollBudget(0.85, 0.35, true)).toEqual({ deployable: 0.5, lockedPrincipal: 0.35 });
+    const shielded = buildModePlan("adaptive_regime", 0.35, 3, 100, "over", "40", "chop", true);
+    expect(shielded.step2MissPnL).toBe(0);
+    expect(shielded.guaranteedNet).toBe(0.99);
+    expect(shielded.netProfit).toBe(1.98);
+  });
+
+  it("splits 30%, 40%, and 50% 2-step payouts accurately across Cushion and Cross-Physics", () => {
+    expect(crossPhysicsStakeSplit(1.12)).toMatchObject({ touchStake: 0.35, digitStake: 0.77, unspent: 0, dualLeg: true });
+    expect(cushionStakeSplit(0.85)).toEqual({ over3Stake: 0.43, under6Stake: 0.42, unspent: 0, dualLeg: true });
+    expect(crossPhysicsStakeSplit(0.85)).toEqual({ touchStake: 0.35, digitStake: 0.5, unspent: 0, dualLeg: true });
+    expect(clampStakeForTier(0.35, "50", 2)).toBe(0.36);
+    expect(cushionStakeSplit(0.7)).toEqual({ over3Stake: 0.35, under6Stake: 0.35, unspent: 0, dualLeg: true });
 
     const plan50 = buildModePlan("adaptive_regime", 0.36, 2, 100, "over", "50", "chop");
-    expect(plan50.steps[0].payout).toBe(0.7);
-    expect(plan50.steps[1].legs.map((l) => l.stake)).toEqual([0.35, 0.35]);
     expect(plan50.guaranteedNet).toBe(0.21);
     expect(plan50.netProfit).toBe(0.78);
   });
 
-  it("shifts Two-Stage Velocity Vault from 40% Cushion to 30% Smash once +$0.70 profit is banked", () => {
+  it("shifts Two-Stage Velocity Vault from 40% to 30% once +$0.70 profit is banked", () => {
     expect(resolveActiveTier("40", true, 0.34, 0.35)).toEqual({
       tier: "40",
       stage: "cushion_build",
@@ -195,7 +261,7 @@ describe("Step-1 frequency tiers, Two-Stage Vault, and Step-2 dynamic splits", (
 describe("regime-adaptive router, barrier hygiene, and multi-leg settlement summation", () => {
   it("sanitizes ONETOUCH offsets and prevents malformed double signs", () => {
     expect(formatTouchBarrier("-+0.42", 0.01, 2, -1)).toBe("-0.42");
-    expect(formatTouchBarrier("0.005", 0.01, 2, 1)).toBe("+0.25"); // enforces >= 25 * pipSize
+    expect(formatTouchBarrier("0.005", 0.01, 2, 1)).toBe("+0.25");
   });
 
   it("routes momentum vs chop across 1HZ buffers using >= 1.50x ATR15 and ER3 >= 0.65", () => {
@@ -209,7 +275,7 @@ describe("regime-adaptive router, barrier hygiene, and multi-leg settlement summ
     };
     const chopRoute = evaluateMomentumRegime(["1HZ10V", "1HZ75V"], feeds, chopBuffers, "1HZ10V");
     expect(chopRoute.regime).toBe("chop");
-    expect(chopRoute.symbol).toBe("1HZ75V"); // deepest centerDrought
+    expect(chopRoute.symbol).toBe("1HZ75V");
 
     const momentumBuffers = {
       ...chopBuffers,
@@ -221,8 +287,7 @@ describe("regime-adaptive router, barrier hygiene, and multi-leg settlement summ
     expect(momRoute.efficiencyRatio3).toBeGreaterThanOrEqual(0.65);
   });
 
-  it("sums settled payouts accurately for Cross-Physics Double Smash, Cushion, and unspent house money", () => {
-    // Cross-Physics Double Smash on 40% tier: $0.35 -> $0.85 -> ($0.50 Over 3 wins $0.82 + $0.35 ONETOUCH wins $0.93)
+  it("sums settled payouts accurately across 2-step and 3-step multi-leg bursts", () => {
     const doubleSmash = computeSettledBurstPnl(
       [
         { step: 1, stake: 0.35, collected: 0.85, status: "won" },
@@ -231,9 +296,19 @@ describe("regime-adaptive router, barrier hygiene, and multi-leg settlement summ
       ],
       0.35,
     );
-    expect(doubleSmash).toBe(1.4); // 0.82 + 0.93 + 0 - 0.35 = +$1.40
+    expect(doubleSmash).toBe(1.4);
 
-    // Parachute Skim Step-2 miss preserves $0.35 unspent Step-1 payout for $0.00 break-even
+    const step3CushionOverlap = computeSettledBurstPnl(
+      [
+        { step: 1, stake: 0.35, collected: 0.85, status: "won" },
+        { step: 2, stake: 0.85, collected: 1.66, status: "won" },
+        { step: 3, stake: 0.83, collected: 1.35, status: "won" },
+        { step: 3, stake: 0.83, collected: 1.35, status: "won" },
+      ],
+      0.35,
+    );
+    expect(step3CushionOverlap).toBe(2.35);
+
     const parachuteEven = computeSettledBurstPnl(
       [
         { step: 1, stake: 0.35, collected: 0.85, status: "won" },

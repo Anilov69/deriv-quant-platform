@@ -14,6 +14,8 @@ export interface RadarCardView {
   lowStreak: number;
   highStreak: number;
   centerDrought: number;
+  entropy?: number;
+  cleanDispersion?: boolean;
   impulseRatio?: number;
   efficiencyRatio3?: number;
   momentumReady?: boolean;
@@ -140,7 +142,7 @@ function MiniMeter({
 function BurstBanner({ burst }: { burst: BurstView }): ReactElement {
   const stepLabel = "STEP " + burst.step + " OF " + burst.totalSteps;
   const moneyLabel = burst.step > 1 ? "HOUSE MONEY" : "BASE RISK";
-  const activeTier = burst.tier ?? "30";
+  const activeTier = burst.tier ?? "40";
   return (
     <div className="rounded-lg border border-emerald-400/50 bg-emerald-400/10 p-2.5 sm:p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -195,7 +197,8 @@ export default function MultiSymbolRadarGrid({
         <div className="min-w-0">
           <h2 className="text-sm font-semibold tracking-tight">Multi-Symbol Sniper Radar</h2>
           <p className="text-[10px] text-muted">
-            Five 1HZ feeds plus optional Jump indices · active Step-1 tier: <span className="font-mono text-slate-200">{tier}%</span> ({overLabel} / {underLabel}).
+            Entropy-gated Step-1 scanner across 5 1HZ feeds · active tier:{" "}
+            <span className="font-mono text-slate-200">{tier}%</span> ({overLabel} / {underLabel}).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -209,7 +212,7 @@ export default function MultiSymbolRadarGrid({
                 (step2.armed ? "border-emerald-400/60 bg-emerald-400/15 text-emerald-200 animate-pulse" : "border-line text-muted")
               }
             >
-              {step2.armed ? "step 2 armed · hopping" : step2.mode === "adaptive_regime" ? "adaptive step-2 router" : "step 2 hopping"}
+              {step2.armed ? "step 2 armed · hopping" : step2.mode === "adaptive_regime" ? "adaptive router" : "step 2 hopping"}
             </span>
           ) : null}
           <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-muted">trigger {threshold}t</span>
@@ -261,16 +264,18 @@ export default function MultiSymbolRadarGrid({
               {step2?.mode === "adaptive_regime" ? (
                 <div className="mt-2 rounded border border-line/70 bg-ink/40 p-1.5">
                   <div className="flex items-center justify-between gap-1 text-[8px]">
-                    <span className="font-bold uppercase tracking-widest text-muted">Step-2 regime</span>
+                    <span className="truncate font-mono text-muted">
+                      H:{(card.entropy ?? 3.2).toFixed(2)}b {card.cleanDispersion === false ? "· sticky" : "· clean"}
+                    </span>
                     <span
                       className={
-                        "rounded px-1.5 py-0.5 font-mono font-semibold " +
+                        "shrink-0 rounded px-1.5 py-0.5 font-mono font-semibold " +
                         (card.momentumReady ? "bg-amber-400/15 text-amber-300" : "bg-emerald-400/10 text-emerald-300")
                       }
                     >
                       {card.momentumReady
                         ? "MOMENTUM " + (card.impulseRatio ?? 0).toFixed(2) + "x"
-                        : "CHOP · CUSHION (" + card.centerDrought + "t)"}
+                        : "FUNNEL · CUSHION (" + card.centerDrought + "t)"}
                     </span>
                   </div>
                 </div>

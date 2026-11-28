@@ -14,6 +14,7 @@ import {
   PAROLI_DEFAULT_MODE,
   PAROLI_DEFAULT_REINVEST_PCT,
   PAROLI_DEFAULT_STAKE,
+  PAROLI_DEFAULT_STEPS,
   PAROLI_DEFAULT_TIER,
   PAROLI_MAX_CENTER,
   PAROLI_MAX_CLUSTER,
@@ -30,7 +31,6 @@ import {
   PROGRESSION_MODES,
   STEP1_TIERS,
   TIER_DEFAULT_THRESHOLD,
-  TIER_MIN_STAKE,
   TIER_MULTIPLE,
   TIER_VIG_PCT,
   advanceCluster,
@@ -48,6 +48,7 @@ import {
   cushionStakeSplit,
   decimalsFromPip,
   digitFromQuote,
+  digitStreamQuality,
   droughtForTier,
   emptyCluster,
   emptyDrought,
@@ -61,6 +62,7 @@ import {
   modeAllowsThirdStep,
   modeSteps,
   outcomeTone,
+  parachuteRollBudget,
   pickStep2Trigger,
   quotesAtr15,
   resolveActiveTier,
@@ -123,6 +125,10 @@ interface CardState extends DroughtState, TierDroughtState, ClusterState {
   quote: number | null;
   digit: number | null;
   decimals: number;
+  entropy: number;
+  repeatRate: number;
+  sampleCount: number;
+  cleanDispersion: boolean;
   ready: boolean;
   streaming: boolean;
   overAvailable: boolean;
@@ -156,6 +162,7 @@ interface ActiveBurst {
   mode: ProgressionMode;
   tier: Step1Tier;
   step2Regime: Step2Regime;
+  parachuteShield: boolean;
   radarHopping: boolean;
   symbol: string;
   tail: ParoliTail;
@@ -169,7 +176,6 @@ interface ActiveBurst {
   stepStake: number;
   stepPayout: number;
   legs: BurstLeg[];
-  /** True while the house-money Step 2 waits for a cross-symbol trigger in manual-hopping modes. */
   armedStep2: boolean;
   step2Symbol: string | null;
   step2Kind: Step2Trigger["kind"] | null;
@@ -248,6 +254,10 @@ function emptyCard(_symbol: string, _name: string, decimals: number): CardState 
     quote: null,
     digit: null,
     decimals,
+    entropy: 3.25,
+    repeatRate: 0.1,
+    sampleCount: 0,
+    cleanDispersion: true,
     ready: false,
     streaming: false,
     overAvailable: true,
@@ -334,6 +344,59 @@ function crossMomentumTarget(
 export default function ParoliSniperPage(props: Props): ReactElement {
   const { sessionRef, connected, symbols, accounts, accountId, accountKind, balance, currency, onConnect, onAccountChange, onNotice, bindContractListener } = props;
 
+  // All refs declared upfront before any state/useMemo/useCallback to eliminate any Temporal Dead Zone risk.
+  const aliveRef = useRef(true);
+  const cardsRef = useRef<Record<string, CardState>>({});
+  const crossQuoteCacheRef = useRef<Record<string, number[]>>({});
+  const digitWindowRef = useRef<Record<string, number[]>>({});
+  const enabledRef = useRef<Set<string>>(new Set(HZ_SYMBOLS));
+  const jumpRef = useRef(false);
+  const symbolsRef = useRef<SymbolInfo[]>(symbols);
+  const connectedRef = useRef(connected);
+  const accountIdRef = useRef(accountId);
+  const selectedTierRef = useRef<Step1Tier>(PAROLI_DEFAULT_TIER);
+  const autoVaultRef = useRef(true);
+  const parachuteShieldRef = useRef(false);
+  const activeTierRef = useRef<Step1Tier>(PAROLI_DEFAULT_TIER);
+  const baseRef = useRef(PAROLI_DEFAULT_STAKE);
+  const stepsRef = useRef(PAROLI_DEFAULT_STEPS);
+  const reinvestRef = useRef(PAROLI_DEFAULT_REINVEST_PCT);
+  const thresholdRef = useRef(TIER_DEFAULT_THRESHOLD[PAROLI_DEFAULT_TIER]);
+  const thresholdManualRef = useRef(false);
+  const directionRef = useRef<ParoliDirection>("both");
+  const modeRef = useRef<ProgressionMode>(PAROLI_DEFAULT_MODE);
+  const hoppingRef = useRef(true);
+  const clusterRef = useRef(PAROLI_DEFAULT_CLUSTER);
+  const centerRef = useRef(PAROLI_DEFAULT_CENTER);
+  const multipleRef = useRef(TIER_MULTIPLE[PAROLI_DEFAULT_TIER]);
+  const slRef = useRef(2.8);
+  const tpRef = useRef(2.5);
+  const realOkRef = useRef(false);
+  const currencyRef = useRef(currency);
+  const armedRef = useRef(false);
+  const execRef = useRef(false);
+  const coolingRef = useRef(false);
+  const pnlRef = useRef(0);
+  const step1WinsRef = useRef(0);
+  const step1MissesRef = useRef(0);
+  const peakStepRef = useRef(0);
+  const burstRef = useRef<ActiveBurst | null>(null);
+  const activeIdsRef = useRef<Set<number>>(new Set<number>());
+  const settlementWaitersRef = useRef<Map<number, SettlementWaiter>>(new Map<number, SettlementWaiter>());
+  const radarSubsRef = useRef<Map<string, string>>(new Map<string, string>());
+  const pendingSubsRef = useRef<Map<string, number>>(new Map<string, number>());
+  const seedBuffersRef = useRef<Map<string, SeedBuffer>>(new Map<string, SeedBuffer>());
+  const staggerTimersRef = useRef<number[]>([]);
+  const subscriptionSeqRef = useRef(0);
+  const radarGenerationRef = useRef(0);
+  const cooldownTimerRef = useRef<number | undefined>(undefined);
+  const scanRef = useRef<() => void>(() => undefined);
+  const step2ScanRef = useRef<() => void>(() => undefined);
+  const step2TriggerRef = useRef<((trigger: Step2Trigger | null) => void) | null>(null);
+  const buyInFlightRef = useRef(false);
+  const burstSeqRef = useRef(0);
+  const previousAccountRef = useRef(accountId);
+
   const [enabled, setEnabled] = useState<Set<string>>(() => new Set(HZ_SYMBOLS));
   const [jumpEnabled, setJumpEnabled] = useState(false);
   const [cards, setCards] = useState<Record<string, CardState>>({});
@@ -344,10 +407,11 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const [phase, setPhase] = useState("Connect to Deriv to open the radar pool.");
   const [step1Tier, setStep1Tier] = useState<Step1Tier>(PAROLI_DEFAULT_TIER);
   const [autoVaultShift, setAutoVaultShift] = useState(true);
+  const [parachuteShield, setParachuteShield] = useState(false);
   const [baseStake, setBaseStake] = useState(PAROLI_DEFAULT_STAKE);
   const [threshold, setThreshold] = useState(TIER_DEFAULT_THRESHOLD[PAROLI_DEFAULT_TIER]);
   const [isThresholdManual, setIsThresholdManual] = useState(false);
-  const [steps, setSteps] = useState(2);
+  const [steps, setSteps] = useState(PAROLI_DEFAULT_STEPS);
   const [reinvestPct, setReinvestPct] = useState(PAROLI_DEFAULT_REINVEST_PCT);
   const [direction, setDirection] = useState<ParoliDirection>("both");
   const [progressionMode, setProgressionMode] = useState<ProgressionMode>(PAROLI_DEFAULT_MODE);
@@ -360,7 +424,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const [step1Misses, setStep1Misses] = useState(0);
   const [peakStep, setPeakStep] = useState(0);
   const [stopLoss, setStopLoss] = useState(2.8);
-  const [takeProfit, setTakeProfit] = useState(1.0);
+  const [takeProfit, setTakeProfit] = useState(2.5);
   const [isSlManual, setIsSlManual] = useState(false);
   const [isTpManual, setIsTpManual] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -388,55 +452,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     }
     return evaluateMomentumRegime(HZ_SYMBOLS, feedMap, crossQuoteCacheRef.current, HZ_SYMBOLS[0]);
   }, [cards, enabled]);
-
-  const aliveRef = useRef(true);
-  const cardsRef = useRef<Record<string, CardState>>({});
-  const enabledRef = useRef(enabled);
-  const jumpRef = useRef(jumpEnabled);
-  const symbolsRef = useRef<SymbolInfo[]>(symbols);
-  const connectedRef = useRef(connected);
-  const accountIdRef = useRef(accountId);
-  const selectedTierRef = useRef<Step1Tier>(step1Tier);
-  const autoVaultRef = useRef(autoVaultShift);
-  const activeTierRef = useRef<Step1Tier>(activeTier);
-  const baseRef = useRef(baseStake);
-  const stepsRef = useRef(steps);
-  const reinvestRef = useRef(reinvestPct);
-  const thresholdRef = useRef(threshold);
-  const thresholdManualRef = useRef(isThresholdManual);
-  const directionRef = useRef(direction);
-  const modeRef = useRef<ProgressionMode>(progressionMode);
-  const hoppingRef = useRef(radarHopping);
-  const clusterRef = useRef(clusterThreshold);
-  const centerRef = useRef(centerThreshold);
-  const multipleRef = useRef(TIER_MULTIPLE[PAROLI_DEFAULT_TIER]);
-  const slRef = useRef(stopLoss);
-  const tpRef = useRef(takeProfit);
-  const realOkRef = useRef(realOk);
-  const currencyRef = useRef(currency);
-  const armedRef = useRef(false);
-  const execRef = useRef(false);
-  const coolingRef = useRef(false);
-  const pnlRef = useRef(0);
-  const step1WinsRef = useRef(0);
-  const step1MissesRef = useRef(0);
-  const peakStepRef = useRef(0);
-  const burstRef = useRef<ActiveBurst | null>(null);
-  const activeIdsRef = useRef<Set<number>>(new Set<number>());
-  const settlementWaitersRef = useRef<Map<number, SettlementWaiter>>(new Map<number, SettlementWaiter>());
-  const radarSubsRef = useRef<Map<string, string>>(new Map<string, string>());
-  const pendingSubsRef = useRef<Map<string, number>>(new Map<string, number>());
-  const seedBuffersRef = useRef<Map<string, SeedBuffer>>(new Map<string, SeedBuffer>());
-  const staggerTimersRef = useRef<number[]>([]);
-  const subscriptionSeqRef = useRef(0);
-  const radarGenerationRef = useRef(0);
-  const cooldownTimerRef = useRef<number | undefined>(undefined);
-  const scanRef = useRef<() => void>(() => undefined);
-  const step2ScanRef = useRef<() => void>(() => undefined);
-  const step2TriggerRef = useRef<((trigger: Step2Trigger | null) => void) | null>(null);
-  const buyInFlightRef = useRef(false);
-  const burstSeqRef = useRef(0);
-  const crossQuoteCacheRef = useRef<Record<string, number[]>>({});
 
   useEffect(() => {
     aliveRef.current = true;
@@ -467,6 +482,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     jumpRef.current = jumpEnabled;
     selectedTierRef.current = step1Tier;
     autoVaultRef.current = autoVaultShift;
+    parachuteShieldRef.current = parachuteShield;
     activeTierRef.current = activeTier;
     baseRef.current = baseStake;
     stepsRef.current = steps;
@@ -495,6 +511,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     enabled,
     isThresholdManual,
     jumpEnabled,
+    parachuteShield,
     progressionMode,
     radarHopping,
     realOk,
@@ -522,8 +539,11 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     multipleRef.current = multiple;
   }, [multiple]);
 
-  const effectiveBaseStake = useMemo(() => clampStakeForTier(baseStake, activeTier), [activeTier, baseStake]);
   const maxStepsForMode = useMemo(() => modeSteps(progressionMode, steps), [progressionMode, steps]);
+  const effectiveBaseStake = useMemo(
+    () => clampStakeForTier(baseStake, activeTier, maxStepsForMode),
+    [activeTier, baseStake, maxStepsForMode],
+  );
 
   const plan = useMemo(
     () =>
@@ -535,8 +555,9 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         direction === "under" ? "under" : "over",
         activeTier,
         liveRegimeRoute.regime,
+        parachuteShield,
       ),
-    [activeTier, direction, effectiveBaseStake, liveRegimeRoute.regime, progressionMode, reinvestPct, steps],
+    [activeTier, direction, effectiveBaseStake, liveRegimeRoute.regime, parachuteShield, progressionMode, reinvestPct, steps],
   );
 
   const commitCards = useCallback((next: Record<string, CardState>) => {
@@ -627,7 +648,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
 
   const finalizeBurst = useCallback(
     (current: ActiveBurst, outcome: ParoliOutcome) => {
-      // Invariant: never finalize until every bought leg is settled (status !== "open").
       if (current.legs.some((leg) => leg.status === "open") || activeIdsRef.current.size > 0) return;
 
       const net = computeSettledBurstPnl(current.legs, current.baseStake);
@@ -670,6 +690,8 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       }
 
       const step2Legs = current.legs.filter((leg) => leg.step === 2);
+      const step3Legs = current.legs.filter((leg) => leg.step === 3);
+      const summaryLegs = step3Legs.length > 0 ? [...step2Legs, ...step3Legs] : step2Legs;
       const initialStep1Stake = first ? first.stake : current.baseStake;
       const row: BurstRow = {
         id: current.id,
@@ -682,7 +704,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         triggerDrought: current.triggerDrought,
         step2Symbol: current.step2Symbol ?? step2Legs[0]?.symbol ?? null,
         step2Contract:
-          step2Legs.length > 0 ? step2Legs.map((leg) => contractLabel(leg.contract, leg.barrier)).join(" + ") : null,
+          summaryLegs.length > 0 ? summaryLegs.map((leg) => contractLabel(leg.contract, leg.barrier)).join(" + ") : null,
         stepResults,
         outcome,
         maxRisk: initialStep1Stake,
@@ -910,7 +932,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       setPhase("BURST LOCKED ON " + symbol + " · STEP " + step + " OF " + current.totalSteps + " - buying");
 
       buyInFlightRef.current = true;
-      // Multi-leg steps fire simultaneously in one Promise.all so both legs enter together.
       const contractIds = await Promise.all(quotes.map((item) => session.buy(item.id, item.ask)));
       buyInFlightRef.current = false;
       if (!aliveRef.current) throw new Error("Unmounted");
@@ -937,7 +958,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       burstRef.current = current;
       setBurst(current);
 
-      // Register settlement waiters before watch() so an immediate sold frame is never missed.
       for (const entry of pending) {
         let watchId = "";
         try {
@@ -964,7 +984,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         throw new Error("Unmounted");
       }
 
-      // Block until EVERY contract ID in this step confirms is_sold === 1.
       const payloads = await Promise.all(pending.map((entry) => entry.settlement));
       if (!aliveRef.current) throw new Error("Unmounted");
 
@@ -1027,6 +1046,45 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     [cancelWait, quoteOneTouchWithHygiene, sessionRef, waitForSettlement],
   );
 
+  const pickBestCenterFeed = useCallback((fallbackSymbol: string): string => {
+    if (!hoppingRef.current) return fallbackSymbol;
+    let bestSym = fallbackSymbol;
+    let bestCenter = cardsRef.current[fallbackSymbol]?.centerDrought ?? -1;
+    for (const sym of enabledRef.current) {
+      const c = cardsRef.current[sym];
+      if (c?.ready && c.streaming && c.overAvailable && c.underAvailable && c.centerDrought > bestCenter) {
+        bestCenter = c.centerDrought;
+        bestSym = sym;
+      }
+    }
+    return bestSym;
+  }, []);
+
+  const pickBestClusterFeed = useCallback(
+    (fallbackSymbol: string, fallbackTail: ParoliTail): { symbol: string; tail: ParoliTail; streak: number } => {
+      if (!hoppingRef.current) return { symbol: fallbackSymbol, tail: fallbackTail, streak: 0 };
+      let bestSym = fallbackSymbol;
+      let bestTail: ParoliTail = fallbackTail;
+      let bestStreak = -1;
+      for (const sym of enabledRef.current) {
+        const c = cardsRef.current[sym];
+        if (!c || !c.ready || !c.streaming) continue;
+        if (directionRef.current !== "under" && c.overAvailable && c.lowStreak > bestStreak) {
+          bestStreak = c.lowStreak;
+          bestSym = sym;
+          bestTail = "over";
+        }
+        if (directionRef.current !== "over" && c.underAvailable && c.highStreak > bestStreak) {
+          bestStreak = c.highStreak;
+          bestSym = sym;
+          bestTail = "under";
+        }
+      }
+      return { symbol: bestSym, tail: bestTail, streak: Math.max(0, bestStreak) };
+    },
+    [],
+  );
+
   const executeBurst = useCallback(
     async (initial: ActiveBurst): Promise<void> => {
       const session = sessionRef.current;
@@ -1043,7 +1101,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
           return;
         }
 
-        // Dynamic Step-2 sizing strictly from actual settled Step-1 payout (Number(step1Contract.payout)).
         const settledStep1Payout = step1.settledPayout;
 
         if (current.mode === "adaptive_regime") {
@@ -1058,10 +1115,17 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             };
           }
           const route = evaluateMomentumRegime(HZ_SYMBOLS, feedMap, crossQuoteCacheRef.current, current.symbol);
-          const crossSplit = crossPhysicsStakeSplit(settledStep1Payout, current.reinvestPct);
+          const { deployable, lockedPrincipal } = parachuteRollBudget(
+            settledStep1Payout,
+            current.baseStake,
+            current.parachuteShield,
+          );
+          const crossSplit = crossPhysicsStakeSplit(deployable, current.reinvestPct);
+
           let preQuotedTouch: { quote: Quote; barrier: string } | undefined;
           let resolvedRegime: Step2Regime = "chop";
-          let targetSymbol = route.symbol;
+          let step2Symbol = route.symbol;
+          let step2Tail: ParoliTail = current.tail;
 
           if (route.regime === "momentum" && crossSplit.dualLeg) {
             try {
@@ -1074,29 +1138,21 @@ export default function ParoliSniperPage(props: Props): ReactElement {
               if (touchCandidate.multiple >= PAROLI_TOUCH_MIN_MULTIPLE) {
                 resolvedRegime = "momentum";
                 preQuotedTouch = { quote: touchCandidate.quote, barrier: touchCandidate.barrier };
-                targetSymbol = route.symbol;
+                step2Symbol = route.symbol;
+                step2Tail = route.direction > 0 ? "over" : "under";
               }
             } catch {
-              // If ONETOUCH fails or rejects, seamlessly fall back to 10-Digit Cushion.
               resolvedRegime = "chop";
             }
           }
 
           if (resolvedRegime === "chop") {
-            // Pick active ready feed with deepest centerDrought (or Step-1 symbol if hopping is off).
-            if (current.radarHopping) {
-              let bestSym = current.symbol;
-              let bestCenter = cardsRef.current[current.symbol]?.centerDrought ?? -1;
-              for (const sym of enabledRef.current) {
-                const c = cardsRef.current[sym];
-                if (c?.ready && c.streaming && c.overAvailable && c.underAvailable && c.centerDrought > bestCenter) {
-                  bestCenter = c.centerDrought;
-                  bestSym = sym;
-                }
-              }
-              targetSymbol = bestSym;
+            if (current.totalSteps >= 3) {
+              const clusterTarget = pickBestClusterFeed(current.symbol, current.tail);
+              step2Symbol = clusterTarget.symbol;
+              step2Tail = clusterTarget.tail;
             } else {
-              targetSymbol = current.symbol;
+              step2Symbol = pickBestCenterFeed(current.symbol);
             }
           }
 
@@ -1105,48 +1161,92 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             step: 2,
             step2Regime: resolvedRegime,
             armedStep2: false,
-            step2Symbol: targetSymbol,
-            step2Kind: resolvedRegime === "momentum" ? (route.direction > 0 ? "over" : "under") : "cushion",
-            step2Metric: resolvedRegime === "momentum" ? route.impulseRatio : (cardsRef.current[targetSymbol]?.centerDrought ?? 0),
+            step2Symbol,
+            step2Kind: resolvedRegime === "momentum" ? step2Tail : current.totalSteps >= 3 ? step2Tail : "cushion",
+            step2Metric: resolvedRegime === "momentum" ? route.impulseRatio : (cardsRef.current[step2Symbol]?.centerDrought ?? 0),
           };
           burstRef.current = current;
           setBurst(current);
 
-          let adaptiveRequests = step2Requests(
+          let adaptiveStep2Reqs = step2Requests(
             "adaptive_regime",
-            current.tail,
+            step2Tail,
             settledStep1Payout,
             current.baseStake,
             current.reinvestPct,
             resolvedRegime,
+            current.totalSteps,
+            current.parachuteShield,
           );
           if (resolvedRegime === "momentum" && preQuotedTouch) {
-            adaptiveRequests = adaptiveRequests.map((req) =>
+            adaptiveStep2Reqs = adaptiveStep2Reqs.map((req) =>
               req.contract === "ONETOUCH" ? { ...req, barrier: preQuotedTouch.barrier } : req,
             );
           }
 
-          const step2 = await placeStep(current, 2, targetSymbol, adaptiveRequests, preQuotedTouch);
+          const step2 = await placeStep(current, 2, step2Symbol, adaptiveStep2Reqs, preQuotedTouch);
           current = step2.current;
           if (!aliveRef.current) return;
 
-          if (resolvedRegime === "momentum" && adaptiveRequests.length === 2) {
+          // If Step 2 was Momentum Cross-Physics Smash (2-leg):
+          if (resolvedRegime === "momentum" && adaptiveStep2Reqs.length === 2) {
             const step2Legs = current.legs.filter((leg) => leg.step === 2);
             const digitWon = step2Legs[0]?.status === "won";
             const touchWon = step2Legs[1]?.status === "won";
-            if (digitWon && touchWon) finalizeBurst(current, "CROSS_PHYSICS_DOUBLE_SMASH");
-            else if (!digitWon && touchWon) finalizeBurst(current, "BARRIER_RESCUE_WIN");
-            else if (digitWon && !touchWon) finalizeBurst(current, "DIGIT_CUSHION_WIN");
-            else finalizeBurst(current, "STEP_2_CROSS_MISS");
+            if (!digitWon && !touchWon) {
+              finalizeBurst(current, lockedPrincipal > 0 ? "PARACHUTE_BREAK_EVEN" : "STEP_2_CROSS_MISS");
+              return;
+            }
+            if (current.totalSteps < 3 || step2.settledPayout < PAROLI_MIN_STAKE * 2) {
+              if (digitWon && touchWon) finalizeBurst(current, "CROSS_PHYSICS_DOUBLE_SMASH");
+              else if (!digitWon && touchWon) finalizeBurst(current, "BARRIER_RESCUE_WIN");
+              else finalizeBurst(current, "DIGIT_CUSHION_WIN");
+              return;
+            }
+            // In 3-step mode, lock the Step-2 smash winnings across the 10-Digit Cushion on Step 3!
+            const step3Sym = pickBestCenterFeed(step2Symbol);
+            const step3Reqs = step3Requests("adaptive_regime", step2Tail, step2.settledPayout, current.reinvestPct, current.tier);
+            const step3 = await placeStep(current, 3, step3Sym, step3Reqs);
+            current = step3.current;
+            if (!aliveRef.current) return;
+            if (step3.legStatuses.every(Boolean) && step3Reqs.length === 2) {
+              finalizeBurst(current, "STEP3_MEGA_JACKPOT");
+            } else if (step3.legStatuses.some(Boolean)) {
+              finalizeBurst(current, digitWon && touchWon ? "CROSS_PHYSICS_DOUBLE_SMASH" : "CUSHION_LOCK_WIN");
+            } else {
+              finalizeBurst(current, lockedPrincipal > 0 ? "PARACHUTE_BREAK_EVEN" : "STEP_3_BREAK");
+            }
             return;
           }
 
-          if (step2.legStatuses.every(Boolean) && adaptiveRequests.length === 2) {
-            finalizeBurst(current, "CUSHION_DOUBLE_JACKPOT");
-          } else if (step2.legStatuses.some(Boolean)) {
+          // Chop 2-Step Cushion:
+          if (current.totalSteps < 3) {
+            if (step2.legStatuses.every(Boolean) && adaptiveStep2Reqs.length === 2) {
+              finalizeBurst(current, "CUSHION_DOUBLE_JACKPOT");
+            } else if (step2.legStatuses.some(Boolean)) {
+              finalizeBurst(current, "CUSHION_LOCK_WIN");
+            } else {
+              finalizeBurst(current, lockedPrincipal > 0 ? "PARACHUTE_BREAK_EVEN" : "STEP_2_BREAK");
+            }
+            return;
+          }
+
+          // Chop 3-Step Asymmetric Funnel: Step 2 (50% / 40% accelerator) -> Step 3 (100% 10-Digit Cushion Lock)
+          if (!step2.won) {
+            finalizeBurst(current, lockedPrincipal > 0 ? "PARACHUTE_BREAK_EVEN" : "STEP_2_BREAK");
+            return;
+          }
+          const step3Symbol = pickBestCenterFeed(step2Symbol);
+          const step3Reqs = step3Requests("adaptive_regime", step2Tail, step2.settledPayout, current.reinvestPct, current.tier);
+          const step3 = await placeStep(current, 3, step3Symbol, step3Reqs);
+          current = step3.current;
+          if (!aliveRef.current) return;
+          if (step3.legStatuses.every(Boolean) && step3Reqs.length === 2) {
+            finalizeBurst(current, "STEP3_MEGA_JACKPOT");
+          } else if (step3.legStatuses.some(Boolean)) {
             finalizeBurst(current, "CUSHION_LOCK_WIN");
           } else {
-            finalizeBurst(current, "STEP_2_BREAK");
+            finalizeBurst(current, lockedPrincipal > 0 ? "PARACHUTE_BREAK_EVEN" : "STEP_3_BREAK");
           }
           return;
         }
@@ -1314,7 +1414,17 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         }
       }
     },
-    [finalizeBurst, onNotice, placeStep, quoteOneTouchWithHygiene, releaseAborted, sessionRef, waitForStep2Trigger],
+    [
+      finalizeBurst,
+      onNotice,
+      pickBestCenterFeed,
+      pickBestClusterFeed,
+      placeStep,
+      quoteOneTouchWithHygiene,
+      releaseAborted,
+      sessionRef,
+      waitForStep2Trigger,
+    ],
   );
 
   const fireBurst = useCallback(
@@ -1332,6 +1442,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       if (tail === "under" && !card.underAvailable) return;
 
       const progression = modeRef.current;
+      const totalSteps = modeSteps(progression, stepsRef.current);
       const resolved = resolveActiveTier(
         selectedTierRef.current,
         autoVaultRef.current && progression === "adaptive_regime",
@@ -1339,7 +1450,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         baseRef.current,
       );
       const tier = resolved.tier;
-      const base = clampStakeForTier(baseRef.current, tier);
+      const base = clampStakeForTier(baseRef.current, tier, totalSteps);
 
       if (pnlRef.current >= tpRef.current) {
         showAdvisor("TP_HIT");
@@ -1356,11 +1467,12 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         mode: progression,
         tier,
         step2Regime: progression === "cross_physics_smash" ? "momentum" : "chop",
+        parachuteShield: progression === "adaptive_regime" && parachuteShieldRef.current,
         radarHopping: hoppingRef.current,
         symbol,
         tail,
         triggerDrought,
-        totalSteps: modeSteps(progression, stepsRef.current),
+        totalSteps,
         reinvestPct: reinvestRef.current,
         baseStake: base,
         multiple: multipleRef.current,
@@ -1421,6 +1533,9 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         overAvailable: card.overAvailable,
         underAvailable: card.underAvailable,
         order: order++,
+        entropy: card.entropy,
+        repeatRate: card.repeatRate,
+        sampleCount: card.sampleCount,
       });
     }
     const trigger = findTrigger(candidates, activeThreshold, directionRef.current);
@@ -1521,11 +1636,15 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       const advancedTiers = advanceTierDrought(current, digit);
       const cluster = advanceCluster(current, digit);
       crossQuoteCacheRef.current[symbol] = [...(crossQuoteCacheRef.current[symbol] ?? []).slice(-119), tick.quote];
+      const nextDigits = [...(digitWindowRef.current[symbol] ?? []).slice(-59), digit];
+      digitWindowRef.current[symbol] = nextDigits;
+      const quality = digitStreamQuality(nextDigits);
       const next: CardState = {
         ...current,
         ...advanced,
         ...advancedTiers,
         ...cluster,
+        ...quality,
         quote: tick.quote,
         digit,
         decimals,
@@ -1545,7 +1664,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       const session = sessionRef.current;
       if (!session) return;
       try {
-        // Clean contracts_for call: sends { contracts_for: symbol, req_id } only.
         const offers = await session.contractsFor(symbol);
         if (!aliveRef.current || generation !== radarGenerationRef.current || !enabledRef.current.has(symbol)) return;
         const types = new Set(offers.map((offer) => offer.contractType.toUpperCase()));
@@ -1596,11 +1714,12 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         const live = cardsRef.current[symbol] ?? emptyCard(symbol, info?.name ?? symbol, decimals);
         let next: CardState;
         if (seedError) {
-          // RateLimit or history hiccup: fall back immediately to { ticks: symbol, subscribe: 1 }.
           next = { ...live, error: /rate[\s-]?limit/i.test(seedError) ? null : seedError || live.error };
           const cachedQuotes = [...(crossQuoteCacheRef.current[symbol] ?? [])];
+          const cachedDigits = [...(digitWindowRef.current[symbol] ?? [])];
           for (const tick of bufferedTicks) {
             cachedQuotes.push(tick.quote);
+            cachedDigits.push(tick.digit);
             next = {
               ...next,
               ...advanceDrought(next, tick.digit),
@@ -1613,8 +1732,11 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             };
           }
           crossQuoteCacheRef.current[symbol] = cachedQuotes.slice(-120);
+          digitWindowRef.current[symbol] = cachedDigits.slice(-60);
+          next = { ...next, ...digitStreamQuality(digitWindowRef.current[symbol]) };
         } else {
           const quotes = historyTicks.map((tick) => tick.quote);
+          const seededDigits = quotes.map((q) => digitFromQuote(q, decimals)).filter((d): d is number => d !== null);
           const seed = seedDroughts(quotes, decimals);
           const tierSeed = seedTierDroughts(quotes, decimals);
           const cluster = seedClusters(quotes, decimals);
@@ -1632,10 +1754,12 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             error: null,
           };
           const mergedQuotes = [...quotes];
+          const mergedDigits = [...seededDigits];
           const lastEpoch = historyTicks.length > 0 ? historyTicks[historyTicks.length - 1].epoch : 0;
           for (const tick of bufferedTicks) {
             if (lastEpoch > 0 && tick.epoch > 0 && tick.epoch <= lastEpoch) continue;
             mergedQuotes.push(tick.quote);
+            mergedDigits.push(tick.digit);
             next = {
               ...next,
               ...advanceDrought(next, tick.digit),
@@ -1648,6 +1772,8 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             };
           }
           crossQuoteCacheRef.current[symbol] = mergedQuotes.slice(-120);
+          digitWindowRef.current[symbol] = mergedDigits.slice(-60);
+          next = { ...next, ...digitStreamQuality(digitWindowRef.current[symbol]) };
         }
         commitCards({ ...cardsRef.current, [symbol]: next });
         scanRef.current();
@@ -1857,11 +1983,10 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const applyMode = useCallback((mode: ProgressionMode) => {
     modeRef.current = mode;
     setProgressionMode(mode);
-    const cap = modeSteps(mode, stepsRef.current);
-    if (!modeAllowsThirdStep(mode) && stepsRef.current !== 2) {
-      stepsRef.current = 2;
-      setSteps(2);
-    }
+    const desiredSteps = mode === "adaptive_regime" ? 3 : modeAllowsThirdStep(mode) ? stepsRef.current : 2;
+    stepsRef.current = desiredSteps;
+    setSteps(desiredSteps);
+    const cap = modeSteps(mode, desiredSteps);
     if (peakStepRef.current > cap) {
       peakStepRef.current = cap;
       setPeakStep(cap);
@@ -1871,7 +1996,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
   const applyTier = useCallback((tier: Step1Tier) => {
     selectedTierRef.current = tier;
     setStep1Tier(tier);
-    const minStake = TIER_MIN_STAKE[tier];
+    const minStake = clampStakeForTier(baseRef.current, tier, modeSteps(modeRef.current, stepsRef.current));
     if (baseRef.current < minStake) {
       baseRef.current = minStake;
       setBaseStake(minStake);
@@ -1906,6 +2031,8 @@ export default function ParoliSniperPage(props: Props): ReactElement {
           lowStreak: state?.lowStreak ?? 0,
           highStreak: state?.highStreak ?? 0,
           centerDrought: state?.centerDrought ?? 0,
+          entropy: state?.entropy ?? 3.25,
+          cleanDispersion: state?.cleanDispersion ?? true,
           impulseRatio: round2(impulse.impulseRatio),
           efficiencyRatio3: round2(impulse.efficiencyRatio3),
           momentumReady: impulse.qualifiesMomentum,
@@ -1941,28 +2068,32 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     };
   }, [burst]);
 
-  // Live quantitative optimization telemetry derived from settled bursts
   const telemetry = useMemo(() => {
     const totalBursts = bursts.length;
     const winningBursts = bursts.filter((row) => row.profit > 0);
     const losingBursts = bursts.filter((row) => row.profit < 0);
-    const burstWinRatePct = totalBursts > 0 ? round2((winningBursts.length / totalBursts) * 100) : Number(activeTier);
+    const step1Total = step1Wins + step1Misses;
+    const step1WinRatePct = step1Total > 0 ? round2((step1Wins / step1Total) * 100) : Number(activeTier);
+    const burstWinRatePct = totalBursts > 0 ? round2((winningBursts.length / totalBursts) * 100) : step1WinRatePct;
 
     const step2Entered = bursts.filter((row) => row.stepResults[0] === "WIN" && row.stepResults[1] !== "-" && row.stepResults[1] !== "ABORT");
-    const step2Converted = step2Entered.filter((row) => row.profit > 0);
+    const step2NonLosing = step2Entered.filter((row) => row.profit >= 0);
     const step2ConversionPct =
       step2Entered.length > 0
-        ? round2((step2Converted.length / step2Entered.length) * 100)
-        : progressionMode === "adaptive_regime" || progressionMode === "paroli_cushion"
+        ? round2((step2NonLosing.length / step2Entered.length) * 100)
+        : progressionMode === "paroli_cushion" || (progressionMode === "adaptive_regime" && (maxStepsForMode === 2 || parachuteShield))
           ? 100
-          : 74.8;
+          : 50;
+
+    const expectedWinPayoff =
+      plan.guaranteedNet !== plan.netProfit
+        ? round2(0.8 * plan.guaranteedNet + 0.2 * plan.netProfit)
+        : plan.netProfit;
 
     const avgWin =
       winningBursts.length > 0
         ? winningBursts.reduce((sum, row) => sum + row.profit, 0) / winningBursts.length
-        : plan.guaranteedNet > 0
-          ? round2(0.8 * plan.guaranteedNet + 0.2 * plan.netProfit)
-          : plan.netProfit;
+        : expectedWinPayoff;
     const avgLoss =
       losingBursts.length > 0
         ? Math.abs(losingBursts.reduce((sum, row) => sum + row.profit, 0) / losingBursts.length)
@@ -1973,21 +2104,22 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     return {
       totalBursts,
       winningCount: winningBursts.length,
+      step1WinRatePct,
       burstWinRatePct,
-      step2EnteredCount: step2Entered.length,
       step2ConversionPct,
       avgWin: round2(avgWin),
       avgLoss: round2(avgLoss),
       winLossRatio,
       freeRolls,
     };
-  }, [activeTier, bursts, effectiveBaseStake, plan.guaranteedNet, plan.netProfit, pnl, progressionMode]);
+  }, [activeTier, bursts, effectiveBaseStake, maxStepsForMode, parachuteShield, plan.guaranteedNet, plan.netProfit, pnl, progressionMode, step1Misses, step1Wins]);
 
   const busy = executing || burst !== null;
   const snipeDisabled = !connected || busy || cooling;
   const activeRadarCount = cardsView.filter((card) => card.enabled && card.ready).length;
   const sourceLabel = preview ? "live proposal" : "calibrated multiple";
   const clampedPeakStep = Math.min(maxStepsForMode, peakStep);
+  const minStakeInput = activeTier === "50" && maxStepsForMode <= 2 ? 0.36 : PAROLI_MIN_STAKE;
 
   useEffect(() => {
     document.title = "Multi-Symbol Paroli Sniper | Deriv Quant Platform";
@@ -2012,7 +2144,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     radarGenerationRef.current += 1;
     for (const timer of staggerTimersRef.current) window.clearTimeout(timer);
     staggerTimersRef.current = [];
-    // Stagger ticks_history + subscribe calls by 370ms (350ms-400ms invariant).
     scheduleStaggeredStarts(Array.from(enabledRef.current));
     return () => {
       if (session.onTickAny === handler) session.onTickAny = null;
@@ -2028,7 +2159,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     };
   }, [accountId, connected, handleTick, scheduleStaggeredStarts, sessionRef]);
 
-  const previousAccountRef = useRef(accountId);
   useEffect(() => {
     if (previousAccountRef.current === accountId) return;
     previousAccountRef.current = accountId;
@@ -2072,7 +2202,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     const next = plan.autoTakeProfit;
     tpRef.current = next;
     setTakeProfit(next);
-  }, [isTpManual, plan.autoTakeProfit, progressionMode, effectiveBaseStake, reinvestPct, steps]);
+  }, [isTpManual, plan.autoTakeProfit, progressionMode, effectiveBaseStake, reinvestPct, steps, parachuteShield]);
 
   useEffect(() => {
     if (!connected) return;
@@ -2096,7 +2226,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       const tail: ParoliTail =
         direction === "under" ? "under" : direction === "over" ? "over" : previewCard?.overAvailable ? "over" : "under";
       const barriers = tierBarriers(activeTier);
-      const stakeToQuote = clampStakeForTier(baseStake, activeTier);
+      const stakeToQuote = clampStakeForTier(baseStake, activeTier, maxStepsForMode);
       try {
         const quote = await session.quote({
           symbol,
@@ -2110,7 +2240,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         const next = round2(clamp(quote.payout / Math.max(PAROLI_MIN_STAKE, stakeToQuote), 1.01, 10));
         if (Number.isFinite(next) && next > 1) setPreview({ multiple: next });
       } catch {
-        // Keep the previous multiple; proposals are advisory only.
+        // Proposals are advisory only.
       }
     };
     void refresh();
@@ -2121,7 +2251,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [accountId, activeTier, baseStake, connected, currency, direction, enabledKey, sessionRef]);
+  }, [accountId, activeTier, baseStake, connected, currency, direction, enabledKey, maxStepsForMode, sessionRef]);
 
   useEffect(() => {
     if (!burst) return;
@@ -2133,8 +2263,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
     return () => window.removeEventListener("beforeunload", guard);
   }, [burst]);
 
-  // Exact 13-column CSV schema required by Section 4.4:
-  // (Timestamp,Mode,Step 2 Symbol,Step 2 Contract,Symbol,Tail,Trigger Drought,Step 1 Result,Step 2 Result,Step 3 Result,Outcome,Max Risk,Net Burst P&L)
   const downloadCsv = useCallback(() => {
     const header = [
       "Timestamp",
@@ -2184,23 +2312,27 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <span className="rounded-full border border-emerald-400/40 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-bold uppercase tracking-widest text-emerald-300">
-                  Page 4 · Adaptive Sniper
+                  Page 4 · Asymmetric Funnel
                 </span>
                 <span className="rounded-full border border-line px-2 py-0.5 text-[9px] font-semibold uppercase tracking-widest text-muted">
                   {activeTier}% Step-1 ({TIER_VIG_PCT[activeTier].toFixed(1)}% vig)
                 </span>
                 <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-widest text-sky-300">
-                  House-money roll
+                  1 win clears {plan.floorLossesCleared.toFixed(1)}x–{plan.peakLossesCleared.toFixed(1)}x losses
                 </span>
               </div>
               <h1 className="mt-2 text-lg font-semibold tracking-tight text-slate-100 sm:text-2xl">
                 Multi-Symbol Paroli Sniper
               </h1>
               <p className="mt-1 max-w-2xl text-xs leading-relaxed text-muted">
-                Five staggered 1HZ feeds track 30% / 40% / 50% digit droughts in parallel. Step 1 caps cash risk at{" "}
-                <span className="font-mono text-slate-200">${effectiveBaseStake.toFixed(2)}</span>; Step 2 deploys only settled
-                house money (<span className="font-mono text-slate-300">is_sold = 1</span>) into a 10-Digit Cushion in chop or
-                Cross-Physics Smash during 3-tick momentum impulses.
+                Entropy-gated Step-1 entries ({activeTier}% door-opener) cap principal risk at{" "}
+                <span className="font-mono text-slate-200">${effectiveBaseStake.toFixed(2)}</span>, then compound settled
+                house money (<span className="font-mono text-slate-300">is_sold = 1</span>) into a 10-Digit Cushion or
+                Cross-Physics Smash so a single full win wipes out{" "}
+                <span className="font-mono text-emerald-300">
+                  {plan.floorLossesCleared.toFixed(1)}–{plan.peakLossesCleared.toFixed(1)} losses
+                </span>
+                .
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -2277,28 +2409,26 @@ export default function ParoliSniperPage(props: Props): ReactElement {
               <div className="mt-1 flex flex-wrap items-baseline justify-between gap-1">
                 <span className="font-mono text-sm font-semibold text-emerald-300">{telemetry.burstWinRatePct.toFixed(1)}%</span>
                 <span className="rounded border border-emerald-400/40 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[9px] text-emerald-200">
-                  {activeTier}% TIER
+                  {activeTier}% S1 ({telemetry.step1WinRatePct.toFixed(0)}%)
                 </span>
               </div>
               <p className="mt-0.5 truncate text-[9px] text-muted">
                 {telemetry.totalBursts > 0
-                  ? telemetry.winningCount + "W / " + telemetry.totalBursts + " settled"
+                  ? telemetry.winningCount + "W / " + telemetry.totalBursts + " bursts · entropy-gated"
                   : vaultResolution.stage === "house_velocity"
                     ? "Stage 2 Velocity (30%)"
-                    : vaultResolution.stage === "cushion_build"
-                      ? "Stage 1 Cushion (" + activeTier + "%)"
-                      : "Locked " + activeTier + "% door-opener"}
+                    : "Entropy-gated " + activeTier + "% door-opener"}
               </p>
             </div>
 
             <div className="min-w-0 rounded border border-line bg-ink/60 px-2.5 py-2">
-              <p className="truncate text-[8px] font-bold uppercase tracking-widest text-muted">Step-2 Conv · Win/Loss</p>
+              <p className="truncate text-[8px] font-bold uppercase tracking-widest text-muted">Losses Cleared · Step-2 Conv</p>
               <div className="mt-1 flex flex-wrap items-baseline justify-between gap-1">
-                <span className="font-mono text-sm font-semibold text-sky-300">{telemetry.step2ConversionPct.toFixed(1)}%</span>
-                <span className="font-mono text-[10px] text-slate-200">{telemetry.winLossRatio.toFixed(2)}x W/L</span>
+                <span className="font-mono text-sm font-semibold text-sky-300">{telemetry.winLossRatio.toFixed(2)}x W/L</span>
+                <span className="font-mono text-[10px] text-slate-200">{telemetry.step2ConversionPct.toFixed(0)}% conv</span>
               </div>
               <p className="mt-0.5 truncate text-[9px] text-muted">
-                avg +${telemetry.avgWin.toFixed(2)} vs -${telemetry.avgLoss.toFixed(2)}
+                1 win clears {plan.floorLossesCleared.toFixed(1)}x–{plan.peakLossesCleared.toFixed(1)}x (-${telemetry.avgLoss.toFixed(2)})
               </p>
             </div>
 
@@ -2311,11 +2441,13 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                 <span className="font-mono text-[9px] text-muted">floor(P&amp;L / ${effectiveBaseStake.toFixed(2)})</span>
               </div>
               <p className="mt-0.5 truncate text-[9px] text-muted">
-                {autoVaultShift && progressionMode === "adaptive_regime"
-                  ? pnl >= vaultResolution.shiftTarget
-                    ? "Velocity Vault UNLOCKED (>=$" + vaultResolution.shiftTarget.toFixed(2) + ")"
-                    : "+$" + Math.max(0, vaultResolution.shiftTarget - pnl).toFixed(2) + " to 30% Velocity shift"
-                  : "Principal cap: $" + effectiveBaseStake.toFixed(2) + "/burst"}
+                {parachuteShield && progressionMode === "adaptive_regime"
+                  ? "Parachute ON: S1 locks $" + effectiveBaseStake.toFixed(2) + " principal"
+                  : autoVaultShift && progressionMode === "adaptive_regime"
+                    ? pnl >= vaultResolution.shiftTarget
+                      ? "Velocity Vault UNLOCKED (>=$" + vaultResolution.shiftTarget.toFixed(2) + ")"
+                      : "+$" + Math.max(0, vaultResolution.shiftTarget - pnl).toFixed(2) + " to 30% Velocity shift"
+                    : "Principal cap: $" + effectiveBaseStake.toFixed(2) + "/burst"}
               </p>
             </div>
 
@@ -2403,9 +2535,10 @@ export default function ParoliSniperPage(props: Props): ReactElement {
             <section className="min-w-0 rounded-lg border border-line bg-panel p-2.5 sm:p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h2 className="text-sm font-semibold tracking-tight">Payout ladder · house-money roll</h2>
+                  <h2 className="text-sm font-semibold tracking-tight">Asymmetric payout ladder · house-money roll</h2>
                   <p className="text-[10px] text-muted">
-                    One burst funds every step. Cash risk is strictly capped at ${plan.maxRisk.toFixed(2)}; Step 2 deploys only settled Step-1 payout.
+                    Step 1 increases win frequency ({activeTier}%) while house-money compounding ensures 1 full win clears{" "}
+                    {plan.floorLossesCleared.toFixed(1)}–{plan.peakLossesCleared.toFixed(1)} base losses.
                   </p>
                 </div>
                 <span className="rounded-full border border-line bg-ink/60 px-2 py-0.5 font-mono text-[10px] text-slate-200">
@@ -2420,50 +2553,63 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                   Step-1 {activeTier}% ({tierTailShort(activeTier, direction === "under" ? "under" : "over")})
                 </span>
                 <span className="rounded-full border border-line px-2 py-0.5 text-[9px] text-muted">
-                  {plan.totalSteps} steps · {plan.regime === "momentum" ? "Momentum Smash" : "10-Digit Cushion"}
+                  {plan.totalSteps} steps · {plan.parachuteShield ? "Parachute Free-Shot" : plan.regime === "momentum" ? "Momentum Smash" : "Asymmetric Cushion Lock"}
                 </span>
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {plan.steps.map((step) => (
-                  <div
-                    key={step.step}
-                    className={
-                      "min-w-0 rounded border p-2.5 " +
-                      (step.step === 1 ? "border-sky-400/40 bg-sky-400/5" : "border-emerald-400/30 bg-emerald-400/5")
-                    }
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[9px] font-bold uppercase tracking-widest text-muted">Step {step.step}</span>
-                      <span
-                        className={
-                          "rounded-full px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider " +
-                          (step.step === 1 ? "bg-sky-400/15 text-sky-300" : "bg-emerald-400/15 text-emerald-300")
-                        }
-                      >
-                        {step.step === 1 ? "base risk" : "house money"}
-                      </span>
+                {plan.steps.map((step) => {
+                  const isFinalStep = step.step === plan.totalSteps;
+                  return (
+                    <div
+                      key={step.step}
+                      className={
+                        "min-w-0 rounded border p-2.5 " +
+                        (step.step === 1 ? "border-sky-400/40 bg-sky-400/5" : "border-emerald-400/30 bg-emerald-400/5")
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[9px] font-bold uppercase tracking-widest text-muted">Step {step.step}</span>
+                        <span
+                          className={
+                            "rounded-full px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider " +
+                            (step.step === 1 ? "bg-sky-400/15 text-sky-300" : "bg-emerald-400/15 text-emerald-300")
+                          }
+                        >
+                          {step.step === 1 ? "base risk" : step.step === 2 && plan.parachuteShield ? "pure profit" : "house money"}
+                        </span>
+                      </div>
+                      <div className="mt-2 font-mono text-lg text-slate-100">${step.stake.toFixed(2)}</div>
+                      <div className="mt-1 space-y-0.5">
+                        {step.legs.map((leg, index) => (
+                          <p key={index} className="truncate font-mono text-[9px] text-slate-300">
+                            {leg.label} · ${leg.stake.toFixed(2)} → ${leg.payout.toFixed(2)}
+                          </p>
+                        ))}
+                      </div>
+                      <div className="mt-1 font-mono text-[10px] text-emerald-300">
+                        {isFinalStep && plan.guaranteedNet !== plan.netProfit
+                          ? "+$" + plan.guaranteedNet.toFixed(2) + " lock · +$" + plan.netProfit.toFixed(2) + " overlap"
+                          : "+$" + step.profit.toFixed(2) + " step gain"}
+                      </div>
                     </div>
-                    <div className="mt-2 font-mono text-lg text-slate-100">${step.stake.toFixed(2)}</div>
-                    <div className="mt-1 space-y-0.5">
-                      {step.legs.map((leg, index) => (
-                        <p key={index} className="truncate font-mono text-[9px] text-slate-300">
-                          {leg.label} · ${leg.stake.toFixed(2)} → ${leg.payout.toFixed(2)}
-                        </p>
-                      ))}
-                    </div>
-                    <div className="mt-1 font-mono text-[10px] text-emerald-300">
-                      {step.step === 2 && plan.guaranteedNet !== plan.netProfit
-                        ? "+$" + plan.guaranteedNet.toFixed(2) + " floor · +$" + plan.netProfit.toFixed(2) + " overlap"
-                        : "+$" + step.profit.toFixed(2) + " if all legs win"}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {[
-                  ["Step-2 floor / miss", plan.step2MissLabel],
-                  ["Peak burst profit", "+$" + plan.netProfit.toFixed(2)],
-                  ["Peak ROI on base", "+" + plan.roiPct.toFixed(0) + "%"],
+                  ["Step-2 miss result", plan.step2MissLabel],
+                  [
+                    "Net burst profit",
+                    plan.guaranteedNet !== plan.netProfit
+                      ? "+$" + plan.guaranteedNet.toFixed(2) + " / +$" + plan.netProfit.toFixed(2)
+                      : "+$" + plan.netProfit.toFixed(2),
+                  ],
+                  [
+                    "Losses cleared / win",
+                    plan.floorLossesCleared !== plan.peakLossesCleared
+                      ? plan.floorLossesCleared.toFixed(1) + "x – " + plan.peakLossesCleared.toFixed(1) + "x"
+                      : plan.peakLossesCleared.toFixed(1) + "x",
+                  ],
                   ["Max cash risk", "$" + plan.maxRisk.toFixed(2)],
                 ].map(([label, value]) => (
                   <div key={label} className="min-w-0 rounded border border-line bg-ink/50 px-2 py-1.5">
@@ -2472,10 +2618,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                   </div>
                 ))}
               </div>
-              <p className="mt-2 text-[10px] leading-relaxed text-muted">
-                Every Step-2 split is computed dynamically from the actual settled Step-1 payout (<span className="font-mono">Number(contract.payout)</span>)
-                and re-quoted immediately before purchase.
-              </p>
             </section>
           </div>
 
@@ -2516,8 +2658,8 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                 </button>
               </div>
               <p className="mt-2 text-[10px] leading-relaxed text-muted">
-                Auto mode fires on the deepest eligible drought across active feeds. Concurrency stays locked until every open contract ID
-                confirms <span className="font-mono text-slate-300">is_sold = 1</span>.
+                Entropy-gated auto mode filters out low-dispersion sticky digit traps before firing Step 1. Concurrency stays locked until
+                every open contract ID confirms <span className="font-mono text-slate-300">is_sold = 1</span>.
               </p>
               <div className="mt-3 rounded border border-line bg-ink/50 p-2">
                 <div className="flex items-center justify-between gap-2">
@@ -2591,51 +2733,99 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                     </button>
                   ))}
                 </div>
+
                 {progressionMode === "adaptive_regime" ? (
-                  <div className="mt-2 flex items-center justify-between gap-2 rounded border border-line bg-ink/50 px-2 py-1.5">
-                    <div className="min-w-0">
-                      <p className="text-[10px] font-semibold text-slate-200">Two-Stage Velocity Vault</p>
-                      <p className="text-[9px] text-muted">
-                        {step1Tier === "50" ? "50%" : "40%"} Cushion until +${vaultResolution.shiftTarget.toFixed(2)}, then 30% Smash
-                      </p>
+                  <div className="mt-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 rounded border border-line bg-ink/50 px-2 py-1.5">
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-semibold text-slate-200">Two-Stage Velocity Vault</p>
+                        <p className="text-[9px] text-muted">
+                          {step1Tier === "50" ? "50%" : "40%"} until +${vaultResolution.shiftTarget.toFixed(2)}, then 30% High-Velocity
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          autoVaultRef.current = !autoVaultShift;
+                          setAutoVaultShift(autoVaultRef.current);
+                        }}
+                        disabled={busy}
+                        className={
+                          "shrink-0 rounded border px-2 py-1 text-[10px] font-semibold disabled:opacity-40 " +
+                          (autoVaultShift
+                            ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-300"
+                            : "border-line bg-ink text-muted")
+                        }
+                      >
+                        {autoVaultShift ? "Vault ON" : "Vault OFF"}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        autoVaultRef.current = !autoVaultShift;
-                        setAutoVaultShift(autoVaultRef.current);
-                      }}
-                      disabled={busy}
-                      className={
-                        "shrink-0 rounded border px-2 py-1 text-[10px] font-semibold disabled:opacity-40 " +
-                        (autoVaultShift
-                          ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-300"
-                          : "border-line bg-ink text-muted")
-                      }
-                    >
-                      {autoVaultShift ? "Vault ON" : "Vault OFF"}
-                    </button>
+
+                    <div className="flex items-center justify-between gap-2 rounded border border-line bg-ink/50 px-2 py-1.5">
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-semibold text-slate-200">Principal Parachute Shield</p>
+                        <p className="text-[9px] text-muted">
+                          Lock ${effectiveBaseStake.toFixed(2)} on S1 win ($0.00 loss if S2 misses; roll pure profit)
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          parachuteShieldRef.current = !parachuteShield;
+                          setParachuteShield(parachuteShieldRef.current);
+                        }}
+                        disabled={busy}
+                        className={
+                          "shrink-0 rounded border px-2 py-1 text-[10px] font-semibold disabled:opacity-40 " +
+                          (parachuteShield
+                            ? "border-sky-400/50 bg-sky-400/10 text-sky-300"
+                            : "border-line bg-ink text-muted")
+                        }
+                      >
+                        {parachuteShield ? "Shield ON" : "Shield OFF"}
+                      </button>
+                    </div>
                   </div>
                 ) : null}
 
                 <p className="mt-1.5 rounded border border-line bg-ink/50 px-2 py-1.5 font-mono text-[9px] text-slate-300">
                   {(() => {
                     const estStep1Payout = round2(multiple * effectiveBaseStake);
-                    const cushion = cushionStakeSplit(estStep1Payout, reinvestPct);
-                    const cross = crossPhysicsStakeSplit(estStep1Payout, reinvestPct);
+                    const { deployable } = parachuteRollBudget(estStep1Payout, effectiveBaseStake, parachuteShield && progressionMode === "adaptive_regime");
+                    const cushion = cushionStakeSplit(deployable, reinvestPct);
+                    const cross = crossPhysicsStakeSplit(deployable, reinvestPct);
                     const tri = triCushionStakeSplit(estStep1Payout);
                     if (progressionMode === "adaptive_regime") {
-                      return liveRegimeRoute.regime === "momentum" && cross.dualLeg
-                        ? "Momentum Step 2: $" +
-                            cross.digitStake.toFixed(2) +
-                            " Over 3 + $" +
-                            cross.touchStake.toFixed(2) +
-                            " ONETOUCH (>=2.60x)"
-                        : "Chop Step 2: $" +
-                            cushion.over3Stake.toFixed(2) +
-                            " Over 3 + $" +
-                            cushion.under6Stake.toFixed(2) +
-                            " Under 6 (100% digits)";
+                      if (liveRegimeRoute.regime === "momentum" && cross.dualLeg) {
+                        return (
+                          "Momentum S2: $" +
+                          cross.digitStake.toFixed(2) +
+                          " Over 3 + $" +
+                          cross.touchStake.toFixed(2) +
+                          " ONETOUCH" +
+                          (maxStepsForMode >= 3 ? " -> S3 10-Digit Lock" : "")
+                        );
+                      }
+                      if (maxStepsForMode >= 3) {
+                        return (
+                          "Funnel: S1 $" +
+                          effectiveBaseStake.toFixed(2) +
+                          " -> S2 $" +
+                          deployable.toFixed(2) +
+                          " Accel -> S3 Cushion (clears " +
+                          plan.floorLossesCleared.toFixed(1) +
+                          "x-" +
+                          plan.peakLossesCleared.toFixed(1) +
+                          "x losses)"
+                        );
+                      }
+                      return (
+                        "Chop S2: $" +
+                        cushion.over3Stake.toFixed(2) +
+                        " Over 3 + $" +
+                        cushion.under6Stake.toFixed(2) +
+                        " Under 6 (100% digits)"
+                      );
                     }
                     if (progressionMode === "cross_physics_smash") {
                       return (
@@ -2650,15 +2840,6 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                       return tri.usable
                         ? "Step 2 Split: 3 x $" + tri.triLegStake.toFixed(2) + " (Over 2 + Under 7 + Over 4)"
                         : "Step 2 Fallback: $" + cushion.over3Stake.toFixed(2) + " Over 3 + $" + cushion.under6Stake.toFixed(2) + " Under 6";
-                    }
-                    if (progressionMode === "paroli_cushion") {
-                      return (
-                        "Step 2 Cushion: $" +
-                        cushion.over3Stake.toFixed(2) +
-                        " Over 3 + $" +
-                        cushion.under6Stake.toFixed(2) +
-                        " Under 6"
-                      );
                     }
                     return "Step 2 uses the " + PROGRESSION_LABEL[progressionMode] + " house-money ladder.";
                   })()}
@@ -2711,15 +2892,15 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                     className={inputClass}
                   />
                 </Field>
-                <Field label={"Base stake (min $" + TIER_MIN_STAKE[activeTier].toFixed(2) + ")"}>
+                <Field label={"Base stake (min $" + minStakeInput.toFixed(2) + ")"}>
                   <input
                     type="number"
-                    min={TIER_MIN_STAKE[activeTier]}
+                    min={minStakeInput}
                     step={0.01}
                     value={effectiveBaseStake}
                     disabled={busy}
                     onChange={(event) => {
-                      const next = clampStakeForTier(Number(event.target.value), activeTier);
+                      const next = clampStakeForTier(Number(event.target.value), activeTier, maxStepsForMode);
                       baseRef.current = next;
                       setBaseStake(next);
                     }}
@@ -2750,7 +2931,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                     <p className="text-[10px] font-semibold text-slate-200">Step-2 radar hopping</p>
                     <p className="text-[9px] text-muted">
                       {progressionMode === "adaptive_regime"
-                        ? "Auto-routes Step 2 to strongest impulse or center-drought feed."
+                        ? "Auto-hops to strongest impulse, cluster, or center-drought feed."
                         : "Arm house money and scan all active feeds."}
                     </p>
                   </div>
@@ -2830,7 +3011,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                       (maxStepsForMode === 2 ? "bg-accent text-ink" : "text-muted hover:text-slate-100")
                     }
                   >
-                    2-step house money
+                    2-step quick lock
                   </button>
                   <button
                     type="button"
@@ -2844,7 +3025,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                       (maxStepsForMode === 3 ? "bg-accent text-ink" : "text-muted hover:text-slate-100")
                     }
                   >
-                    3-step house money
+                    3-step asymmetric
                   </button>
                 </div>
               </div>
