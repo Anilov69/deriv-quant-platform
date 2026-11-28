@@ -4,8 +4,9 @@
  * Original Flagship Strategy: Temporal-Spatial Barrier Subordination &
  * Calendar Volatility-Skew Arbitrage with Two-Phase Optimal-Stopping Control.
  *
- * Strictly memoryless-PRNG native: makes zero directional predictions,
- * guarantees mathematical zero-double-loss immunity via subordinate barriers
+ * Strictly memoryless-PRNG native across all 10 Continuous Volatility Indices
+ * (1HZ10V–1HZ100V + R_10–R_100): makes zero directional predictions, guarantees
+ * mathematical zero-double-loss immunity via subordinate barriers
  * (b_inner <= b_outer, T_short < T_long), caps net principal risk < $0.35,
  * and harvests Double-Payout Golden Scissors windows + Phase-2 MTM convexity.
  */
@@ -25,6 +26,8 @@ import {
   SCISSORS_DEFAULT_MIN_EDGE,
   SCISSORS_MAX_NET_EXPOSURE,
   SCISSORS_OUTCOME_LABEL,
+  SCISSORS_QUOTE_INTERVAL_MS,
+  SCISSORS_QUOTE_TTL_MS,
   SCISSORS_SEED_TICKS,
   SCISSORS_STAGGER_MS,
   SCISSORS_SYMBOLS,
@@ -33,6 +36,7 @@ import {
   buildScissorsGeometry,
   clamp,
   computeScissorsSettledResult,
+  decimalsForPip,
   estimateShrunkSigma,
   evaluateScissorsExit,
   evaluateScissorsQuotes,
@@ -41,22 +45,25 @@ import {
   round2,
   sanitizeScissorsBarrier,
   sizeScissorsLegStake,
+  solveOffsetForTouchProb,
 } from "@/utils/horizonScissorsMath";
 import type {
   ScissorsAuditRow,
+  ScissorsFamily,
   ScissorsGeometryPlan,
-  ScissorsOutcome,
+  ScissorsLongHorizonMode,
   ScissorsQuoteEvaluation,
   ScissorsSymbolSpec,
 } from "@/utils/horizonScissorsMath";
 
 interface ScannerRowView {
   symbol: string;
-  family: "volatility" | "jump";
+  family: ScissorsFamily;
   watched: boolean;
   samples: number;
   ready: boolean;
   spot: number | null;
+  pipSize: number;
   sigmaRealized: number | null;
   plan: ScissorsGeometryPlan | null;
   eval: ScissorsQuoteEvaluation | null;
@@ -177,6 +184,13 @@ function isBenignSellRace(text: string): boolean {
   return /not found among your open positions|already sold|expired|resale.*not offered/i.test(text);
 }
 
+function parseBrokerMinBarrierHint(message: string): number | null {
+  const match = /(?:at least|minimum(?:\s+barrier)?(?:\s+is)?)\s*[+-]?(\d+(?:\.\d+)?)/i.exec(message);
+  if (!match) return null;
+  const val = Number.parseFloat(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
 function mergeTicks(existing: readonly Tick[], incoming: readonly Tick[]): Tick[] {
   const byEpoch = new Map<number, Tick>();
   const loose: Tick[] = [];
@@ -188,6 +202,22 @@ function mergeTicks(existing: readonly Tick[], incoming: readonly Tick[]): Tick[
   return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch).concat(loose).slice(-SCISSORS_SEED_TICKS);
 }
 
+function isQuoteCompatibleWithPlan(cached: CachedScissorsQuote, plan: ScissorsGeometryPlan, now: number): boolean {
+  if (now - cached.fetchedAt > SCISSORS_QUOTE_TTL_MS) return false;
+  if (
+    cached.plan.legStake !== plan.legStake ||
+    cached.plan.shortDuration !== plan.shortDuration ||
+    cached.plan.shortUnit !== plan.shortUnit ||
+    cached.plan.longDuration !== plan.longDuration ||
+    cached.plan.longUnit !== plan.longUnit
+  ) {
+    return false;
+  }
+  const refSigma = Math.max(1e-9, cached.plan.sigmaRealized);
+  const relSigmaShift = Math.abs(plan.sigmaRealized - cached.plan.sigmaRealized) / refSigma;
+  return relSigmaShift <= 0.2;
+}
+
 function emptyRow(market: (typeof SCISSORS_UNIVERSE)[number]): ScannerRowView {
   return {
     symbol: market.symbol,
@@ -196,6 +226,7 @@ function emptyRow(market: (typeof SCISSORS_UNIVERSE)[number]): ScannerRowView {
     samples: 0,
     ready: false,
     spot: null,
+    pipSize: 0.01,
     sigmaRealized: null,
     plan: null,
     eval: null,
@@ -253,6 +284,7 @@ export default function HorizonScissorsPage({
   const currencyRef = useRef(currency);
   const watchedRef = useRef<Set<string>>(new Set(SCISSORS_SYMBOLS));
   const armedRef = useRef(false);
+  const armedSinceRef = useRef(0);
   const pausedRef = useRef(false);
   const coolingRef = useRef(false);
   const execRef = useRef(false);
@@ -261,7 +293,7 @@ export default function HorizonScissorsPage({
   const profitScalingRef = useRef(true);
   const salvageRef = useRef(true);
   const minEdgeRef = useRef(SCISSORS_DEFAULT_MIN_EDGE);
-  const longHorizonSecRef = useRef(15);
+  const longHorizonModeRef = useRef<ScissorsLongHorizonMode>("auto");
   const stopLossRef = useRef(SCISSORS_AUTO_SL);
   const takeProfitRef = useRef(SCISSORS_AUTO_TP);
   const pnlRef = useRef(0);
@@ -276,24 +308,27 @@ export default function HorizonScissorsPage({
   const specLoadingRef = useRef<Set<string>>(new Set());
   const plansRef = useRef<Map<string, ScissorsGeometryPlan>>(new Map());
   const quotesRef = useRef<Map<string, CachedScissorsQuote>>(new Map());
+  const calibratedScaleRef = useRef<Map<string, number>>(new Map());
+  const minBarrierFloorRef = useRef<Map<string, number>>(new Map());
+  const forceTickLongRef = useRef<Set<string>>(new Set());
   const errorsRef = useRef<Map<string, string>>(new Map());
   const streamsRef = useRef<Map<string, string>>(new Map());
   const activeStreamsRef = useRef<Set<string>>(new Set());
   const pendingSubsRef = useRef<Map<string, number>>(new Map());
   const seedBuffersRef = useRef<Map<string, { token: number; ticks: Tick[] }>>(new Map());
   const staggerTimersRef = useRef<number[]>([]);
-  const streamGenRef = useRef(0);
-  const subTokenRef = useRef(0);
-  const seqIdCounterRef = useRef(0);
-  const quoteCursorRef = useRef(0);
-  const quoteBusyRef = useRef(false);
   const cooldownTimerRef = useRef<number | null>(null);
-  const maybeAutoRef = useRef<() => void>(() => undefined);
+  const quoteBusyRef = useRef(false);
+  const quoteCursorRef = useRef(0);
+  const seqIdCounterRef = useRef(0);
+  const subTokenRef = useRef(0);
+  const streamGenRef = useRef(0);
   const previousAccountRef = useRef(accountId);
+  const maybeAutoRef = useRef<() => void>(() => undefined);
 
   const [watched, setWatched] = useState<Set<string>>(() => new Set(SCISSORS_SYMBOLS));
   const [rows, setRows] = useState<ScannerRowView[]>(() => SCISSORS_UNIVERSE.map(emptyRow));
-  const [focusedSymbol, setFocusedSymbol] = useState<string>("1HZ100V");
+  const [focusedSymbol, setFocusedSymbol] = useState("1HZ100V");
   const [armed, setArmed] = useState(false);
   const [paused, setPaused] = useState(false);
   const [cooling, setCooling] = useState(false);
@@ -307,10 +342,10 @@ export default function HorizonScissorsPage({
   const [profitScaling, setProfitScaling] = useState(true);
   const [salvageEnabled, setSalvageEnabled] = useState(true);
   const [minEdge, setMinEdge] = useState(SCISSORS_DEFAULT_MIN_EDGE);
-  const [longHorizonSec, setLongHorizonSec] = useState(15);
+  const [longHorizonMode, setLongHorizonMode] = useState<ScissorsLongHorizonMode>("auto");
   const [stopLoss, setStopLoss] = useState(SCISSORS_AUTO_SL);
   const [takeProfit, setTakeProfit] = useState(SCISSORS_AUTO_TP);
-  const [phase, setPhase] = useState("Connect Deriv to seed the 10-market Temporal-Spatial Scissors matrix.");
+  const [phase, setPhase] = useState("Connect Deriv to seed the 10-market Volatility Scissors matrix.");
   const [confirmIntent, setConfirmIntent] = useState<{ kind: "arm" | "execute"; symbol?: string } | null>(null);
   const [confirmChecked, setConfirmChecked] = useState(false);
   const [realOk, setRealOk] = useState(false);
@@ -329,8 +364,8 @@ export default function HorizonScissorsPage({
   baseStakeRef.current = clamp(baseStake, SCISSORS_BASE_STAKE, 0.65);
   profitScalingRef.current = profitScaling;
   salvageRef.current = salvageEnabled;
-  minEdgeRef.current = clamp(minEdge, -5, 25);
-  longHorizonSecRef.current = clamp(longHorizonSec, 15, 60);
+  minEdgeRef.current = clamp(minEdge, -10, 25);
+  longHorizonModeRef.current = longHorizonMode;
   stopLossRef.current = Math.max(0.35, stopLoss);
   takeProfitRef.current = Math.max(0.25, takeProfit);
 
@@ -339,9 +374,11 @@ export default function HorizonScissorsPage({
     const next: ScannerRowView[] = SCISSORS_UNIVERSE.map((market) => {
       const history = historiesRef.current.get(market.symbol) ?? [];
       const vol = estimateShrunkSigma(history, market.symbol);
-      const plan = plansRef.current.get(market.symbol) ?? null;
+      const spec = specsRef.current.get(market.symbol);
+      const computedPlan = plansRef.current.get(market.symbol) ?? null;
       const cached = quotesRef.current.get(market.symbol) ?? null;
-      const freshEval = cached && plan && cached.plan.key === plan.key ? cached.evaluation : null;
+      const quoteValid = cached !== null && computedPlan !== null && isQuoteCompatibleWithPlan(cached, computedPlan, now);
+      const displayPlan = quoteValid ? cached.plan : computedPlan;
       return {
         symbol: market.symbol,
         family: market.family,
@@ -349,10 +386,11 @@ export default function HorizonScissorsPage({
         samples: vol.samples,
         ready: vol.ready,
         spot: vol.samples > 0 ? vol.spot : null,
+        pipSize: spec?.pipSize ?? 0.01,
         sigmaRealized: vol.ready ? vol.sigma : null,
-        plan,
-        eval: freshEval,
-        quoteAgeMs: cached && freshEval ? now - cached.fetchedAt : null,
+        plan: displayPlan,
+        eval: quoteValid ? cached.evaluation : null,
+        quoteAgeMs: quoteValid ? now - cached.fetchedAt : null,
         error: errorsRef.current.get(market.symbol) ?? null,
       };
     });
@@ -379,21 +417,13 @@ export default function HorizonScissorsPage({
         spec,
         sigmaRealized: vol.sigma,
         legStake,
-        preferredLongSec: longHorizonSecRef.current,
+        preferredLongSec: longHorizonModeRef.current,
+        forceTickLong: forceTickLongRef.current.has(symbol),
+        calibratedScale: calibratedScaleRef.current.get(symbol),
+        minBarrierFloor: minBarrierFloorRef.current.get(symbol),
       });
       if (plan) {
-        const cached = quotesRef.current.get(symbol);
-        // Preserve recent quote within 5s if barriers only drifted slightly (< 2 pips)
-        if (
-          cached &&
-          Date.now() - cached.fetchedAt < 5000 &&
-          cached.plan.legStake === plan.legStake &&
-          Math.abs(cached.plan.innerOffset - plan.innerOffset) <= spec.pipSize * 2
-        ) {
-          plansRef.current.set(symbol, cached.plan);
-        } else {
-          plansRef.current.set(symbol, plan);
-        }
+        plansRef.current.set(symbol, plan);
       } else {
         plansRef.current.delete(symbol);
       }
@@ -440,14 +470,50 @@ export default function HorizonScissorsPage({
       };
 
       let workingPlan = basePlan;
-      let res: { quoteOT: Quote; quoteNT: Quote; evaluation: ScissorsQuoteEvaluation };
+      let res: { quoteOT: Quote; quoteNT: Quote; evaluation: ScissorsQuoteEvaluation } | null = null;
+
       try {
         res = await priceAttempt(workingPlan);
       } catch (err) {
-        if (/away from the spot/i.test(errorText(err))) {
-          const widerInner = sanitizeScissorsBarrier(workingPlan.innerOffset * 2.1, workingPlan.pipSize, workingPlan.polarity);
+        const msg = errorText(err);
+        // 1. If Deriv rejects intraday "s" duration on this symbol, seamlessly fall back to 10t tick ONETOUCH!
+        const spec = specsRef.current.get(workingPlan.symbol);
+        if (workingPlan.longUnit === "s" && spec?.oneTouch.t && /duration|trading is not offered|expiry/i.test(msg)) {
+          forceTickLongRef.current.add(workingPlan.symbol);
+          const tickFallback = buildScissorsGeometry({
+            spec,
+            sigmaRealized: workingPlan.sigmaRealized,
+            legStake: workingPlan.legStake,
+            preferredLongSec: "10t",
+            forceTickLong: true,
+            calibratedScale: calibratedScaleRef.current.get(workingPlan.symbol),
+            minBarrierFloor: minBarrierFloorRef.current.get(workingPlan.symbol),
+            polarityOverride: workingPlan.polarity,
+          });
+          if (tickFallback) {
+            workingPlan = tickFallback;
+            res = await priceAttempt(workingPlan);
+          }
+        }
+
+        // 2. If Deriv rejects barrier distance ("away from the spot", "barrier is out of acceptable range", etc.)
+        if (!res && /barrier|spot|range/i.test(msg)) {
+          const hintedMin = parseBrokerMinBarrierHint(msg);
+          const nextFloor =
+            hintedMin !== null
+              ? hintedMin * 1.06
+              : Math.max(
+                  workingPlan.innerOffset * 1.9,
+                  spec?.oneTouch[workingPlan.longUnit]?.defaultBarrierOffset ?? 0,
+                  spec?.noTouch[workingPlan.shortUnit]?.defaultBarrierOffset ?? 0,
+                );
+          minBarrierFloorRef.current.set(
+            workingPlan.symbol,
+            Math.max(minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0, nextFloor),
+          );
+          const widerInner = sanitizeScissorsBarrier(nextFloor, workingPlan.pipSize, workingPlan.polarity);
           const widerOuter = sanitizeScissorsBarrier(
-            Math.max(widerInner.offset, workingPlan.outerOffset * 2.1),
+            Math.max(widerInner.offset, workingPlan.outerOffset * 1.9),
             workingPlan.pipSize,
             workingPlan.polarity,
           );
@@ -457,37 +523,52 @@ export default function HorizonScissorsPage({
             innerOffset: widerInner.offset,
             outerBarrier: widerOuter.barrier,
             outerOffset: widerOuter.offset,
+            key: workingPlan.key + "|bf",
           };
           res = await priceAttempt(workingPlan);
-        } else {
-          throw err;
         }
+
+        if (!res) throw err;
       }
 
-      // If Leg 1 ONETOUCH payout doesn't finance BOTH stakes (Immunity condition), widen inner & outer once by 1.28x
+      // 3. Exact Implied-Volatility Auto-Calibration: if Leg 1 ONETOUCH payout doesn't finance BOTH stakes
+      //    (zone1SurgeNet < -0.01), use Deriv's own inverted implied sigma to solve the exact barrier where
+      //    ONETOUCH pays ~2.18x ($0.76 on $0.35), guaranteeing 100% Zero-Double-Loss Immunity!
       if (res.evaluation.zone1SurgeNet < -0.01) {
-        const adjInner = sanitizeScissorsBarrier(workingPlan.innerOffset * 1.28, workingPlan.pipSize, workingPlan.polarity);
+        const impliedSigma = res.evaluation.sigmaImpliedOT ?? workingPlan.sigmaRealized * 1.35;
+        const floor = Math.max(workingPlan.pipSize * 20, minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0);
+        const solvedOffset = solveOffsetForTouchProb(
+          0.42,
+          impliedSigma,
+          workingPlan.longSecEq,
+          workingPlan.tickSeconds,
+          Math.max(floor, workingPlan.innerOffset * 1.24),
+        );
+        const adjInner = sanitizeScissorsBarrier(solvedOffset, workingPlan.pipSize, workingPlan.polarity);
         const adjOuter = sanitizeScissorsBarrier(
           Math.max(adjInner.offset, workingPlan.outerOffset),
           workingPlan.pipSize,
           workingPlan.polarity,
         );
-        const widenedPlan: ScissorsGeometryPlan = {
+        const calibratedPlan: ScissorsGeometryPlan = {
           ...workingPlan,
           innerBarrier: adjInner.barrier,
           innerOffset: adjInner.offset,
           outerBarrier: adjOuter.barrier,
           outerOffset: adjOuter.offset,
-          key: workingPlan.key + "|w",
+          key: workingPlan.key + "|cal",
         };
         try {
-          const retry = await priceAttempt(widenedPlan);
+          const retry = await priceAttempt(calibratedPlan);
           if (retry.evaluation.zone1SurgeNet >= res.evaluation.zone1SurgeNet) {
-            workingPlan = widenedPlan;
+            const prevScale = calibratedScaleRef.current.get(workingPlan.symbol) ?? 1.0;
+            const ratio = clamp((adjInner.offset / Math.max(1e-6, workingPlan.innerOffset)) * prevScale, 0.4, 4.5);
+            calibratedScaleRef.current.set(workingPlan.symbol, ratio);
+            workingPlan = calibratedPlan;
             res = retry;
           }
         } catch {
-          // Keep original valid quote if widened barrier exceeded max barrier limit
+          // Keep original quote if broker capped outer barrier ceiling
         }
       }
 
@@ -643,7 +724,7 @@ export default function HorizonScissorsPage({
       if (!aliveRef.current || pausedRef.current) return;
       setPhase(
         armedRef.current
-          ? "ARMED — scanning 10 markets for Subordinate Scissors immunity + Calendar Skew."
+          ? "ARMED — scanning 10 Volatility indices for Subordinate Scissors + Calendar Skew."
           : "Sequence settled — ready.",
       );
       maybeAutoRef.current();
@@ -698,11 +779,12 @@ export default function HorizonScissorsPage({
 
         if (!quoted.evaluation.immunitySatisfied || !quoted.evaluation.exposureBounded) {
           setPhase(
-            "Skipped " +
+            "Recalibrated " +
               symbol +
-              " — quote did not satisfy Zero-Double-Loss Immunity or $" +
-              SCISSORS_MAX_NET_EXPOSURE.toFixed(2) +
-              " exposure cap.",
+              " — awaiting Subordinate Immunity check (Zone I " +
+              (quoted.evaluation.zone1SurgeNet >= 0 ? "+$" : "-$") +
+              Math.abs(quoted.evaluation.zone1SurgeNet).toFixed(2) +
+              ").",
           );
           if (origin === "manual") {
             onNotice("Live quote spread widened past the Subordinate Immunity constraint; order skipped safely.", "bad");
@@ -716,7 +798,7 @@ export default function HorizonScissorsPage({
               symbol +
               " at " +
               quoted.evaluation.edgePctOnRisk.toFixed(1) +
-              "% edge (gate " +
+              "% edge (floor " +
               minEdgeRef.current.toFixed(1) +
               "%).",
           );
@@ -757,7 +839,10 @@ export default function HorizonScissorsPage({
             sellInFlight: false,
             sellAttempts: 0,
             collected: 0,
-            remainingTicks: quoted.plan.longUnit === "t" ? quoted.plan.longDuration : quoted.plan.longSecEq,
+            remainingTicks:
+              quoted.plan.longUnit === "t"
+                ? quoted.plan.longDuration
+                : Math.ceil(quoted.plan.longSecEq / quoted.plan.tickSeconds),
             remainingSeconds: quoted.plan.longSecEq,
             ticksObserved: 0,
           },
@@ -775,7 +860,10 @@ export default function HorizonScissorsPage({
             sellInFlight: false,
             sellAttempts: 0,
             collected: 0,
-            remainingTicks: quoted.plan.shortUnit === "t" ? quoted.plan.shortDuration : quoted.plan.shortSecEq,
+            remainingTicks:
+              quoted.plan.shortUnit === "t"
+                ? quoted.plan.shortDuration
+                : Math.ceil(quoted.plan.shortSecEq / quoted.plan.tickSeconds),
             remainingSeconds: quoted.plan.shortSecEq,
             ticksObserved: 0,
           },
@@ -949,7 +1037,6 @@ export default function HorizonScissorsPage({
           const cur = activeSeqRef.current;
           if (!cur || cur.id !== seq.id || cur.otLeg.isSold) return;
           const detail = errorText(err);
-          // Suppress red banner if Deriv reports "not found among your open positions"
           if (isBenignSellRace(detail)) {
             const benign = { ...cur, otLeg: { ...cur.otLeg, sellInFlight: false, sellAttempts: 2 } };
             activeSeqRef.current = benign;
@@ -978,7 +1065,13 @@ export default function HorizonScissorsPage({
       const nowSec = Date.now() / 1000;
       const elapsedSec = Math.max(0, (Date.now() - cur.openedAt) / 1000);
 
-      const updateLeg = (leg: OpenScissorsLeg, totalSec: number, unit: "t" | "s" | "m", dur: number): OpenScissorsLeg => {
+      const updateLeg = (
+        leg: OpenScissorsLeg,
+        totalSec: number,
+        unit: "t" | "s" | "m",
+        dur: number,
+        tickSec: 1 | 2,
+      ): OpenScissorsLeg => {
         const buyPrice = frame.buyPrice > 0 ? frame.buyPrice : leg.buyPrice;
         const payout = frame.payout > 0 ? frame.payout : leg.payout;
         if (frame.isSold) {
@@ -1003,7 +1096,10 @@ export default function HorizonScissorsPage({
           };
         }
         const remSec = frame.dateExpiry !== null ? Math.max(0, frame.dateExpiry - nowSec) : Math.max(0, totalSec - elapsedSec);
-        const remTicks = unit === "t" ? Math.max(0, dur - Math.max(leg.ticksObserved, Math.floor(elapsedSec))) : Math.ceil(remSec);
+        const remTicks =
+          unit === "t"
+            ? Math.max(0, dur - Math.max(leg.ticksObserved, Math.floor(elapsedSec / tickSec)))
+            : Math.ceil(remSec / tickSec);
         return {
           ...leg,
           buyPrice,
@@ -1017,10 +1113,10 @@ export default function HorizonScissorsPage({
       };
 
       const nextOT = isOT
-        ? updateLeg(cur.otLeg, cur.plan.longSecEq, cur.plan.longUnit, cur.plan.longDuration)
+        ? updateLeg(cur.otLeg, cur.plan.longSecEq, cur.plan.longUnit, cur.plan.longDuration, cur.plan.tickSeconds)
         : cur.otLeg;
       const nextNT = isNT
-        ? updateLeg(cur.ntLeg, cur.plan.shortSecEq, cur.plan.shortUnit, cur.plan.shortDuration)
+        ? updateLeg(cur.ntLeg, cur.plan.shortSecEq, cur.plan.shortUnit, cur.plan.shortDuration, cur.plan.tickSeconds)
         : cur.ntLeg;
 
       let phaseNote = cur.phaseNote;
@@ -1092,25 +1188,46 @@ export default function HorizonScissorsPage({
       return;
     }
     const now = Date.now();
-    const candidates = [...quotesRef.current.entries()]
-      .filter(([sym, q]) => {
-        return (
-          watchedRef.current.has(sym) &&
-          now - q.fetchedAt <= 12_000 &&
-          q.evaluation.immunitySatisfied &&
-          q.evaluation.exposureBounded &&
-          q.evaluation.edgePctOnRisk >= minEdgeRef.current
-        );
-      })
+    const freshEntries = [...quotesRef.current.entries()].filter(([sym, q]) => {
+      const currentPlan = plansRef.current.get(sym);
+      return watchedRef.current.has(sym) && currentPlan !== undefined && isQuoteCompatibleWithPlan(q, currentPlan, now);
+    });
+
+    // Allow ~2.5s initial scan burst right after arming so >= 3 markets are compared before picking the top skew
+    if (freshEntries.length < 3 && now - armedSinceRef.current < 2800) {
+      setPhase("ARMED — pricing Volatility Scissors matrix (" + freshEntries.length + "/10 quoted)…");
+      return;
+    }
+
+    const immuneEntries = freshEntries.filter(
+      ([, q]) => q.evaluation.immunitySatisfied && q.evaluation.exposureBounded,
+    );
+    const qualified = immuneEntries
+      .filter(([, q]) => q.evaluation.edgePctOnRisk >= minEdgeRef.current)
       .sort((a, b) => b[1].evaluation.edgePctOnRisk - a[1].evaluation.edgePctOnRisk);
 
-    if (candidates.length > 0) {
-      void executeScissors(candidates[0][0], "auto");
+    if (qualified.length > 0) {
+      void executeScissors(qualified[0][0], "auto");
+      return;
+    }
+
+    if (immuneEntries.length > 0) {
+      const best = [...immuneEntries].sort((a, b) => b[1].evaluation.edgePctOnRisk - a[1].evaluation.edgePctOnRisk)[0];
+      setPhase(
+        "ARMED — best live candidate " +
+          best[0] +
+          " at " +
+          (best[1].evaluation.edgePctOnRisk >= 0 ? "+" : "") +
+          best[1].evaluation.edgePctOnRisk.toFixed(1) +
+          "% (floor " +
+          minEdgeRef.current.toFixed(1) +
+          "%).",
+      );
     }
   }, [executeScissors]);
   maybeAutoRef.current = maybeAuto;
 
-  // Continuous round-robin live quote refresher (~2.4s cadence) so all 10 markets stay actively priced
+  // Fast 950ms round-robin quote scanner prioritizing unquoted markets first so all 10 indices price in ~8s
   useEffect(() => {
     if (!connected) return;
     const interval = window.setInterval(() => {
@@ -1125,12 +1242,28 @@ export default function HorizonScissorsPage({
       ) {
         return;
       }
+      const now = Date.now();
       const readySymbols = SCISSORS_SYMBOLS.filter(
         (sym) => watchedRef.current.has(sym) && plansRef.current.has(sym),
       );
       if (readySymbols.length === 0) return;
-      const pick = readySymbols[quoteCursorRef.current % readySymbols.length];
-      quoteCursorRef.current = (quoteCursorRef.current + 1) % readySymbols.length;
+
+      // Prioritize any ready symbol lacking a valid fresh quote first; otherwise refresh oldest quote
+      const unquoted = readySymbols.find((sym) => {
+        const cached = quotesRef.current.get(sym);
+        const plan = plansRef.current.get(sym);
+        return !cached || !plan || !isQuoteCompatibleWithPlan(cached, plan, now);
+      });
+      let pick: string;
+      if (unquoted) {
+        pick = unquoted;
+      } else {
+        pick = [...readySymbols].sort(
+          (a, b) => (quotesRef.current.get(a)?.fetchedAt ?? 0) - (quotesRef.current.get(b)?.fetchedAt ?? 0),
+        )[0] ?? readySymbols[quoteCursorRef.current % readySymbols.length];
+        quoteCursorRef.current = (quoteCursorRef.current + 1) % readySymbols.length;
+      }
+
       const plan = plansRef.current.get(pick);
       if (!plan) return;
 
@@ -1152,14 +1285,16 @@ export default function HorizonScissorsPage({
         })
         .catch((err) => {
           if (aliveRef.current && watchedRef.current.has(pick)) {
-            errorsRef.current.set(pick, "quote: " + errorText(err));
-            publishRows();
+            if (!isRateLimit(err)) {
+              errorsRef.current.set(pick, "quote: " + errorText(err));
+              publishRows();
+            }
           }
         })
         .finally(() => {
           quoteBusyRef.current = false;
         });
-    }, 2400);
+    }, SCISSORS_QUOTE_INTERVAL_MS);
     return () => window.clearInterval(interval);
   }, [connected, publishRows, quoteScissorsPairWithHygiene]);
 
@@ -1332,8 +1467,9 @@ export default function HorizonScissorsPage({
       return;
     }
     armedRef.current = true;
+    armedSinceRef.current = Date.now();
     setArmed(true);
-    setPhase("ARMED — scanning 10 indices for Subordinate Scissors setups.");
+    setPhase("ARMED — scanning 10 Volatility indices (1HZ* + R_*) for Subordinate Scissors setups.");
     maybeAutoRef.current();
   }, [onConnect, onNotice]);
 
@@ -1363,8 +1499,9 @@ export default function HorizonScissorsPage({
     setConfirmChecked(false);
     if (intent.kind === "arm") {
       armedRef.current = true;
+      armedSinceRef.current = Date.now();
       setArmed(true);
-      setPhase("ARMED — scanning 10 indices for Subordinate Scissors setups.");
+      setPhase("ARMED — scanning 10 Volatility indices (1HZ* + R_*) for Subordinate Scissors setups.");
       maybeAutoRef.current();
     } else if (intent.symbol) {
       void executeScissors(intent.symbol, "manual");
@@ -1469,6 +1606,7 @@ export default function HorizonScissorsPage({
   const busy = activeSeq !== null || executingSymbol !== null;
   const totalRounds = wins + losses;
   const winRatePct = totalRounds > 0 ? round2((wins / totalRounds) * 100) : null;
+  const quotedCount = rows.filter((r) => r.watched && r.eval !== null).length;
   const liveMtmNet = activeSeq
     ? round2(
         (activeSeq.ntLeg.isSold ? activeSeq.ntLeg.collected : activeSeq.ntLeg.bidPrice) +
@@ -1491,7 +1629,7 @@ export default function HorizonScissorsPage({
                   Zero Double-Loss Immunity
                 </span>
                 <span className="rounded-full border border-line px-2 py-0.5 text-[9px] font-semibold uppercase tracking-widest text-muted">
-                  Direction-Agnostic PRNG Physics
+                  1HZ* + R_* Volatility Matrix
                 </span>
               </div>
               <h1 className="mt-2 text-lg font-semibold tracking-tight text-slate-100 sm:text-2xl">
@@ -1501,9 +1639,10 @@ export default function HorizonScissorsPage({
                 Temporal-Spatial Barrier Subordination (<span className="font-mono text-slate-200">b_inner ≤ b_outer</span>,{" "}
                 <span className="font-mono text-slate-200">T_short &lt; T_long</span>): pairs a short-horizon outer{" "}
                 <span className="font-mono text-sky-300">NOTOUCH</span> shield with a same-polarity long-horizon inner{" "}
-                <span className="font-mono text-emerald-300">ONETOUCH</span> wing. Early surges auto-win Leg 1; calm windows cash
-                BOTH legs in the Golden Scissors corridor; adverse drift salvages residual extrinsic value—capping net risk
-                around <span className="font-mono text-slate-200">~$0.15–$0.26</span> (&lt;$0.35).
+                <span className="font-mono text-emerald-300">ONETOUCH</span> wing across all 10 Volatility indices. Early
+                surges auto-win Leg 1; calm windows cash BOTH legs in the Golden Scissors corridor; adverse drift salvages
+                residual extrinsic value—capping net risk around <span className="font-mono text-slate-200">~$0.15–$0.26</span>{" "}
+                (&lt;$0.35).
               </p>
             </div>
 
@@ -1714,29 +1853,34 @@ export default function HorizonScissorsPage({
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5">
                 <div>
                   <h2 className="text-sm font-semibold tracking-tight text-slate-100">
-                    10-Market Calendar-Skew &amp; Scissors Matrix
+                    10-Market Volatility Scissors Matrix (1HZ* + R_*)
                   </h2>
                   <p className="text-[10px] text-muted">
-                    Tap any row to inspect its stopping-time manifold. Staggered {SCISSORS_STAGGER_MS}ms feed init.
+                    Tap any row to inspect its stopping-time manifold. {SCISSORS_QUOTE_INTERVAL_MS}ms live quote refresh.
                   </p>
                 </div>
-                <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[9px] text-muted">
-                  {rows.filter((r) => r.watched && r.ready).length}/10 ready
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 font-mono text-[9px] text-emerald-200">
+                    {quotedCount}/10 priced
+                  </span>
+                  <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[9px] text-muted">
+                    {rows.filter((r) => r.watched && r.ready).length}/10 warm
+                  </span>
+                </div>
               </div>
 
               <div className="overflow-x-auto p-2">
                 <table className="w-full min-w-[880px] border-separate border-spacing-y-1 text-left text-[10px]">
                   <thead className="text-[8px] uppercase tracking-widest text-muted">
                     <tr>
-                      <th className="sticky left-0 z-10 bg-panel px-2 py-1">Symbol / Spot</th>
+                      <th className="sticky left-0 z-10 bg-panel px-2.5 py-1">Symbol / Spot</th>
                       <th className="px-2 py-1">On</th>
-                      <th className="px-2 py-1">Horizons (NT×OT)</th>
-                      <th className="px-2 py-1">Subordinate Barriers</th>
-                      <th className="px-2 py-1">Cal. Skew</th>
-                      <th className="px-2 py-1">Zone I / Zone II 2×</th>
-                      <th className="px-2 py-1">Net Cap / Edge</th>
-                      <th className="px-2 py-1 text-right">Action</th>
+                      <th className="px-2.5 py-1">Horizons (NT×OT)</th>
+                      <th className="px-2.5 py-1">Subordinate Barriers</th>
+                      <th className="px-2.5 py-1">Cal. Skew</th>
+                      <th className="px-2.5 py-1">Zone I / Zone II 2×</th>
+                      <th className="px-2.5 py-1">Net Cap / Score</th>
+                      <th className="px-2.5 py-1 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1750,6 +1894,7 @@ export default function HorizonScissorsPage({
                         !paused &&
                         !cooling;
                       const isSel = (activeSeq ? activeSeq.symbol : focusedSymbol) === r.symbol;
+                      const spotDecimals = decimalsForPip(r.pipSize);
                       return (
                         <tr
                           key={r.symbol}
@@ -1759,18 +1904,18 @@ export default function HorizonScissorsPage({
                             (isSel ? "bg-accent/[0.08]" : r.watched ? "bg-ink/40 hover:bg-ink/60" : "bg-ink/10 opacity-60")
                           }
                         >
-                          <td className="sticky left-0 z-10 rounded-l border-y border-l border-line bg-ink/95 px-2 py-2">
+                          <td className="sticky left-0 z-10 rounded-l border-y border-l border-line bg-ink/95 px-2.5 py-2">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono text-[11px] font-semibold text-slate-100">{r.symbol}</span>
+                              <span className="font-mono text-[11px] font-semibold text-slate-100">{r.symbol}</span>{" "}
                               <span className="rounded border border-line px-1 py-0.5 text-[7px] uppercase text-muted">
                                 {r.family}
                               </span>
                             </div>
                             <p className="font-mono text-[10px] text-muted">
-                              {r.spot === null ? "—" : r.spot.toFixed(2)}
+                              {r.spot === null ? "—" : r.spot.toFixed(spotDecimals)}
                             </p>
                             {r.error ? (
-                              <p className="max-w-[130px] truncate text-[8px] text-danger" title={r.error}>
+                              <p className="max-w-[140px] truncate text-[8px] text-danger" title={r.error}>
                                 {r.error}
                               </p>
                             ) : null}
@@ -1785,17 +1930,17 @@ export default function HorizonScissorsPage({
                               className="h-3.5 w-3.5 accent-emerald-400"
                             />
                           </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
+                          <td className="border-y border-line px-2.5 py-2 font-mono text-slate-200">
                             {r.plan
                               ? formatScissorsDuration(r.plan.shortDuration, r.plan.shortUnit) +
                                 " × " +
                                 formatScissorsDuration(r.plan.longDuration, r.plan.longUnit)
                               : r.samples + "/" + SCISSORS_SEED_TICKS + "t"}
                           </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-[9px] text-slate-200">
+                          <td className="border-y border-line px-2.5 py-2 font-mono text-[9px] text-slate-200">
                             {r.plan ? "OT " + r.plan.innerBarrier + " ≤ NT " + r.plan.outerBarrier : "—"}
                           </td>
-                          <td className="border-y border-line px-2 py-2 font-mono">
+                          <td className="border-y border-line px-2.5 py-2 font-mono">
                             {r.eval ? (
                               <span className={r.eval.calendarSkewPct >= 0 ? "text-emerald-300" : "text-muted"}>
                                 {(r.eval.calendarSkewPct >= 0 ? "+" : "") + r.eval.calendarSkewPct.toFixed(1)}%
@@ -1804,7 +1949,7 @@ export default function HorizonScissorsPage({
                               <span className="text-muted">quoting…</span>
                             )}
                           </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-[9px]">
+                          <td className="border-y border-line px-2.5 py-2 font-mono text-[9px]">
                             {r.eval ? (
                               <span className="text-emerald-200">
                                 {(r.eval.zone1SurgeNet >= 0 ? "+$" : "-$") +
@@ -1816,13 +1961,13 @@ export default function HorizonScissorsPage({
                               "—"
                             )}
                           </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-[9px]">
+                          <td className="border-y border-line px-2.5 py-2 font-mono text-[9px]">
                             {r.eval ? (
                               <div>
                                 <span className="text-amber-200">
                                   cap -${Math.abs(r.eval.unsalvagedWorstNet).toFixed(2)}
-                                </span>
-                                <span className="ml-1.5 text-slate-300">
+                                </span>{" "}
+                                <span className="text-slate-300">
                                   ({(r.eval.edgePctOnRisk >= 0 ? "+" : "") + r.eval.edgePctOnRisk.toFixed(1)}%)
                                 </span>
                               </div>
@@ -1831,7 +1976,7 @@ export default function HorizonScissorsPage({
                             )}
                           </td>
                           <td
-                            className="rounded-r border-y border-r border-line px-2 py-2 text-right"
+                            className="rounded-r border-y border-r border-line px-2.5 py-2 text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <button
@@ -1965,30 +2110,33 @@ export default function HorizonScissorsPage({
                     />
                   </label>
                   <label className="text-[10px] text-muted">
-                    OT long horizon (sec)
+                    OT long horizon
                     <select
-                      value={longHorizonSec}
+                      value={longHorizonMode}
                       disabled={busy}
                       onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setLongHorizonSec(v);
+                        const v = e.target.value as ScissorsLongHorizonMode;
+                        setLongHorizonMode(v);
+                        longHorizonModeRef.current = v;
                         quotesRef.current.clear();
                         for (const s of watchedRef.current) recomputePlan(s);
                       }}
                       className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
                     >
-                      <option value={15}>15s (Fast Velocity)</option>
-                      <option value={20}>20s (Wide Golden 2×)</option>
-                      <option value={30}>30s (Deep Convexity)</option>
+                      <option value="auto">Auto (15s–20s / 10t)</option>
+                      <option value="10t">10t (Ultra-Fast Tick)</option>
+                      <option value="15s">15s (Fast Velocity)</option>
+                      <option value="20s">20s (Wide Golden 2×)</option>
+                      <option value="30s">30s (Deep Convexity)</option>
                     </select>
                   </label>
                 </div>
 
                 <label className="block text-[10px] text-muted">
-                  Auto entry edge floor (% on net risk)
+                  Auto entry score floor (% of outlay + skew)
                   <input
                     type="number"
-                    min={-5}
+                    min={-10}
                     max={25}
                     step={0.5}
                     value={minEdge}

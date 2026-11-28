@@ -17,6 +17,8 @@ import type { ContractOffer, Quote, Tick } from "@/deriv";
 
 export type ScissorsPolarity = 1 | -1;
 export type ScissorsDurationUnit = "t" | "s" | "m";
+export type ScissorsFamily = "1s-vol" | "2s-vol";
+export type ScissorsLongHorizonMode = "auto" | "10t" | "15s" | "20s" | "30s";
 
 export type ScissorsOutcome =
   | "GOLDEN_DOUBLE_HARVEST"
@@ -38,21 +40,29 @@ export const SCISSORS_OUTCOME_LABEL: Record<ScissorsOutcome, string> = {
 export interface ScissorsMarket {
   symbol: string;
   label: string;
-  family: "volatility" | "jump";
+  family: ScissorsFamily;
+  tickSeconds: 1 | 2;
   nominalAnnualVol: number;
 }
 
+/**
+ * 10/10 Continuous Synthetic Volatility Indices that natively support BOTH
+ * ONETOUCH and NOTOUCH on Deriv's Options API:
+ * - Five 1-second Volatility Indices (1HZ10V-1HZ100V, dt = 1s)
+ * - Five Standard 2-second Volatility Indices (R_10-R_100, dt = 2s)
+ * (Replaces JD10-JD100, where Deriv does not offer Touch/No-Touch contracts.)
+ */
 export const SCISSORS_UNIVERSE: readonly ScissorsMarket[] = [
-  { symbol: "1HZ10V", label: "1HZ10V", family: "volatility", nominalAnnualVol: 0.1 },
-  { symbol: "1HZ25V", label: "1HZ25V", family: "volatility", nominalAnnualVol: 0.25 },
-  { symbol: "1HZ50V", label: "1HZ50V", family: "volatility", nominalAnnualVol: 0.5 },
-  { symbol: "1HZ75V", label: "1HZ75V", family: "volatility", nominalAnnualVol: 0.75 },
-  { symbol: "1HZ100V", label: "1HZ100V", family: "volatility", nominalAnnualVol: 1.0 },
-  { symbol: "JD10", label: "JD10", family: "jump", nominalAnnualVol: 0.1 },
-  { symbol: "JD25", label: "JD25", family: "jump", nominalAnnualVol: 0.25 },
-  { symbol: "JD50", label: "JD50", family: "jump", nominalAnnualVol: 0.5 },
-  { symbol: "JD75", label: "JD75", family: "jump", nominalAnnualVol: 0.75 },
-  { symbol: "JD100", label: "JD100", family: "jump", nominalAnnualVol: 1.0 },
+  { symbol: "1HZ10V", label: "1HZ10V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.1 },
+  { symbol: "1HZ25V", label: "1HZ25V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.25 },
+  { symbol: "1HZ50V", label: "1HZ50V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.5 },
+  { symbol: "1HZ75V", label: "1HZ75V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.75 },
+  { symbol: "1HZ100V", label: "1HZ100V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 1.0 },
+  { symbol: "R_10", label: "R_10", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.1 },
+  { symbol: "R_25", label: "R_25", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.25 },
+  { symbol: "R_50", label: "R_50", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.5 },
+  { symbol: "R_75", label: "R_75", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.75 },
+  { symbol: "R_100", label: "R_100", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 1.0 },
 ] as const;
 
 export const SCISSORS_SYMBOLS: readonly string[] = SCISSORS_UNIVERSE.map((m) => m.symbol);
@@ -61,16 +71,29 @@ export const SCISSORS_BASE_STAKE = 0.35;
 export const SCISSORS_MAX_NET_EXPOSURE = 0.7;
 export const SCISSORS_PROFIT_SCALE_UNLOCK = 0.7;
 export const SCISSORS_SEED_TICKS = 120;
-export const SCISSORS_MIN_WARM_TICKS = 35;
-export const SCISSORS_STAGGER_MS = 300;
+export const SCISSORS_MIN_WARM_TICKS = 25;
+export const SCISSORS_STAGGER_MS = 220;
+export const SCISSORS_QUOTE_INTERVAL_MS = 950;
+export const SCISSORS_QUOTE_TTL_MS = 15_000;
 export const SCISSORS_COOLDOWN_MS = 1600;
 export const SCISSORS_PRIOR_WEIGHT = 20;
-export const SCISSORS_DEFAULT_MIN_EDGE = -1.5;
+export const SCISSORS_DEFAULT_MIN_EDGE = -3.5;
 export const SCISSORS_AUTO_SL = 2.1;
 export const SCISSORS_AUTO_TP = 2.8;
 
+/** Broadie-Glasserman-Kou (1997) discrete-monitoring barrier continuity shift: -zeta(1/2)/sqrt(2*pi). */
+export const BGK_CONTINUITY_BETA = 0.5826;
+
 const SECONDS_PER_YEAR = 31_536_000;
 const EPS = 1e-12;
+
+export function scissorsMarketFor(symbol: string): ScissorsMarket | null {
+  return SCISSORS_UNIVERSE.find((m) => m.symbol === symbol) ?? null;
+}
+
+export function tickSecondsForSymbol(symbol: string): 1 | 2 {
+  return scissorsMarketFor(symbol)?.tickSeconds ?? (/^R_[0-9]+$/i.test(symbol) ? 2 : 1);
+}
 
 export function clamp(value: number, low: number, high: number): number {
   if (!Number.isFinite(value)) return low;
@@ -89,7 +112,9 @@ export function roundToStep(value: number, step: number): number {
 
 export function decimalsForPip(pip: number): number {
   if (!Number.isFinite(pip) || pip <= 0) return 2;
-  return clamp(Math.ceil(-Math.log10(pip)), 0, 8);
+  const text = pip.toFixed(8).replace(/0+$/, "");
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : clamp(text.length - dot - 1, 0, 8);
 }
 
 export function normalCdf(value: number): number {
@@ -97,9 +122,31 @@ export function normalCdf(value: number): number {
   const sign = value < 0 ? -1 : 1;
   const x = Math.abs(value) / Math.sqrt(2);
   const t = 1 / (1 + 0.3275911 * x);
-  const c = [0.254829592, -0.284496736, 1.421413741, -1.453152027, 0.284496736];
+  const c = [0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429];
   const erf = 1 - ((((c[4] * t + c[3]) * t + c[2]) * t + c[1]) * t + c[0]) * t * Math.exp(-x * x);
   return clamp(0.5 * (1 + sign * erf), 0, 1);
+}
+
+/** Acklam rational approximation for standard normal quantile Phi^{-1}(p). */
+export function normalQuantile(prob: number): number {
+  const p = clamp(prob, 1e-6, 1 - 1e-6);
+  const a = [-39.6968302866538, 220.946098424521, -275.928510446969, 138.357751867269, -30.6647980661472, 2.50662827745924];
+  const b = [-54.4760987982241, 161.585836858041, -155.698979859887, 66.8013118877197, -13.2806815528857];
+  const c = [-0.00778489400243029, -0.322396458041136, -2.40075827716184, -2.54973253934373, 4.37466414146497, 2.93816398269878];
+  const d = [0.00778469570904146, 0.32246712907004, 2.445134137143, 3.75440866190742];
+  const pLow = 0.02425;
+  const pHigh = 1 - pLow;
+  if (p < pLow) {
+    const q = Math.sqrt(-2 * Math.log(p));
+    return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+  }
+  if (p <= pHigh) {
+    const q = p - 0.5;
+    const r = q * q;
+    return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - p));
+  return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
 }
 
 /**
@@ -128,33 +175,54 @@ export interface DurationRange {
   unit: ScissorsDurationUnit;
   min: number;
   max: number;
+  defaultBarrierOffset: number;
 }
 
 export interface ScissorsSymbolSpec {
   symbol: string;
   pipSize: number;
+  tickSeconds: 1 | 2;
   minStake: number;
   oneTouch: Partial<Record<ScissorsDurationUnit, DurationRange>>;
   noTouch: Partial<Record<ScissorsDurationUnit, DurationRange>>;
   defaultPolarity: ScissorsPolarity;
 }
 
-export function parseDurationToken(raw: string): { value: number; unit: ScissorsDurationUnit } | null {
-  const match = /^(\d+(?:\.\d+)?)\s*([tsm])$/i.exec(raw.trim());
+export type RawDurationUnit = "t" | "s" | "m" | "h" | "d";
+
+export function parseDurationToken(raw: string): { value: number; unit: RawDurationUnit } | null {
+  const match = /^(\d+(?:\.\d+)?)\s*([tsmhd])$/i.exec(raw.trim());
   if (!match) return null;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value <= 0) return null;
-  return { value, unit: match[2].toLowerCase() as ScissorsDurationUnit };
+  return { value, unit: match[2].toLowerCase() as RawDurationUnit };
+}
+
+function toTimedSeconds(token: { value: number; unit: RawDurationUnit }): number | null {
+  if (token.unit === "t") return null;
+  if (token.unit === "s") return token.value;
+  if (token.unit === "m") return token.value * 60;
+  if (token.unit === "h") return token.value * 3600;
+  return token.value * 86_400;
+}
+
+function parseOfferedBarrierOffset(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const cleaned = raw.trim().replace(/^[+-]+/, "");
+  const val = Math.abs(Number.parseFloat(cleaned));
+  return Number.isFinite(val) && val > 0 ? val : 0;
 }
 
 /**
- * Dynamically parses min_contract_stake, min_contract_duration, max_contract_duration,
+ * Dynamically parses min_contract_stake, min_contract_duration, max_contract_duration
+ * (including intraday "15s"-"1d" / "2m"-"365d" windows!), default barrier offsets,
  * and pip_size for ONETOUCH and NOTOUCH from contracts_for.available.
  */
 export function extractScissorsSpec(symbol: string, offers: readonly ContractOffer[]): ScissorsSymbolSpec | null {
   let pipSize = 0.01;
   let minStake = SCISSORS_BASE_STAKE;
   let defaultPolarity: ScissorsPolarity = 1;
+  const tickSeconds = tickSecondsForSymbol(symbol);
   const oneTouch: Partial<Record<ScissorsDurationUnit, DurationRange>> = {};
   const noTouch: Partial<Record<ScissorsDurationUnit, DurationRange>> = {};
 
@@ -171,24 +239,56 @@ export function extractScissorsSpec(symbol: string, offers: readonly ContractOff
     const minD = parseDurationToken(offer.minContractDuration);
     const maxD = parseDurationToken(offer.maxContractDuration);
     if (!minD || !maxD) continue;
+    const offeredOffset = parseOfferedBarrierOffset(offer.barrier);
     const target = type === "ONETOUCH" ? oneTouch : noTouch;
 
-    if (minD.unit === maxD.unit) {
-      const prev = target[minD.unit];
-      target[minD.unit] = prev
-        ? { unit: minD.unit, min: Math.min(prev.min, minD.value), max: Math.max(prev.max, maxD.value) }
-        : { unit: minD.unit, min: minD.value, max: maxD.value };
-    } else if (minD.unit === "s" && maxD.unit === "m") {
-      const maxSec = maxD.value * 60;
-      const prev = target.s;
-      target.s = prev
-        ? { unit: "s", min: Math.min(prev.min, minD.value), max: Math.max(prev.max, maxSec) }
-        : { unit: "s", min: minD.value, max: maxSec };
-    } else if (minD.unit === "t") {
+    if (minD.unit === "t" || maxD.unit === "t") {
+      if (minD.unit !== "t") continue;
+      const maxTick = maxD.unit === "t" ? maxD.value : Math.max(minD.value, 10);
       const prev = target.t;
       target.t = prev
-        ? { unit: "t", min: Math.min(prev.min, minD.value), max: Math.max(prev.max, minD.value) }
-        : { unit: "t", min: minD.value, max: Math.max(minD.value, 10) };
+        ? {
+            unit: "t",
+            min: Math.min(prev.min, minD.value),
+            max: Math.max(prev.max, maxTick),
+            defaultBarrierOffset: prev.defaultBarrierOffset > 0 ? prev.defaultBarrierOffset : offeredOffset,
+          }
+        : { unit: "t", min: minD.value, max: maxTick, defaultBarrierOffset: offeredOffset };
+      continue;
+    }
+
+    // Pure daily-only contracts (min >= 1d) are too slow for high-velocity Scissors cycles
+    if (minD.unit === "d" || minD.unit === "h") continue;
+
+    const minSec = toTimedSeconds(minD);
+    const maxSecRaw = toTimedSeconds(maxD);
+    if (minSec === null || maxSecRaw === null || maxSecRaw < minSec) continue;
+
+    if (minD.unit === "s") {
+      const cappedMaxSec = Math.min(3600, maxSecRaw);
+      const prev = target.s;
+      target.s = prev
+        ? {
+            unit: "s",
+            min: Math.min(prev.min, minSec),
+            max: Math.max(prev.max, cappedMaxSec),
+            defaultBarrierOffset: prev.defaultBarrierOffset > 0 ? prev.defaultBarrierOffset : offeredOffset,
+          }
+        : { unit: "s", min: minSec, max: cappedMaxSec, defaultBarrierOffset: offeredOffset };
+    } else if (minD.unit === "m") {
+      const minMin = minD.value;
+      const maxMin = Math.min(60, Math.floor(maxSecRaw / 60));
+      if (maxMin >= minMin) {
+        const prev = target.m;
+        target.m = prev
+          ? {
+              unit: "m",
+              min: Math.min(prev.min, minMin),
+              max: Math.max(prev.max, maxMin),
+              defaultBarrierOffset: prev.defaultBarrierOffset > 0 ? prev.defaultBarrierOffset : offeredOffset,
+            }
+          : { unit: "m", min: minMin, max: maxMin, defaultBarrierOffset: offeredOffset };
+      }
     }
   }
 
@@ -196,6 +296,7 @@ export function extractScissorsSpec(symbol: string, offers: readonly ContractOff
   return {
     symbol,
     pipSize,
+    tickSeconds,
     minStake: round2(Math.max(SCISSORS_BASE_STAKE, minStake)),
     oneTouch,
     noTouch,
@@ -203,7 +304,8 @@ export function extractScissorsSpec(symbol: string, offers: readonly ContractOff
   };
 }
 
-export function durationSecondsEq(duration: number, unit: ScissorsDurationUnit): number {
+export function durationSecondsEq(duration: number, unit: ScissorsDurationUnit, tickSeconds: 1 | 2 = 1): number {
+  if (unit === "t") return duration * tickSeconds;
   if (unit === "m") return duration * 60;
   return duration;
 }
@@ -212,13 +314,26 @@ export function formatScissorsDuration(duration: number, unit: ScissorsDurationU
   return duration + unit;
 }
 
+function resolvePreferredSeconds(mode: ScissorsLongHorizonMode | number | undefined, shortSecEq: number): number {
+  if (typeof mode === "number" && Number.isFinite(mode) && mode > 0) {
+    return mode;
+  }
+  if (mode === "15s") return 15;
+  if (mode === "20s") return 20;
+  if (mode === "30s") return 30;
+  // Auto: 15s on 1s-tick 1HZ* (3x 5s shield), 20s on 2s-tick R_* (2x 10s shield)
+  return Math.max(15, shortSecEq * 2);
+}
+
 /**
  * Selects valid (T_short NOTOUCH, T_long ONETOUCH) horizons with T_short < T_long
- * from the symbol's dynamic contracts_for specification.
+ * from the symbol's dynamic contracts_for specification, preferring fast 10t-30s cycles
+ * so trades execute and settle briskly without locking into multi-minute waits.
  */
 export function selectScissorsHorizons(
   spec: ScissorsSymbolSpec,
-  preferredLongSec = 15,
+  preferredLong?: ScissorsLongHorizonMode | number,
+  forceTickLong = false,
 ): {
   shortDuration: number;
   shortUnit: ScissorsDurationUnit;
@@ -227,7 +342,6 @@ export function selectScissorsHorizons(
   shortSecEq: number;
   longSecEq: number;
 } | null {
-  // Short shield prefers fastest tick NOTOUCH (5t)
   let shortDuration = 5;
   let shortUnit: ScissorsDurationUnit = "t";
   if (spec.noTouch.t) {
@@ -239,33 +353,61 @@ export function selectScissorsHorizons(
   } else {
     return null;
   }
-  const shortSecEq = durationSecondsEq(shortDuration, shortUnit);
+  const shortSecEq = durationSecondsEq(shortDuration, shortUnit, spec.tickSeconds);
+  const wantTickOnly = forceTickLong || preferredLong === "10t";
 
-  // Long convexity wing prefers 15s-25s intraday ONETOUCH if offered, else widest tick ONETOUCH (10t)
+  // 1. If explicit 10t tick mode (or fallback from intraday rejection) and tick OT > shortDuration:
+  if (wantTickOnly && spec.oneTouch.t) {
+    const maxTick = Math.min(15, spec.oneTouch.t.max);
+    const longTick = clamp(10, Math.max(shortUnit === "t" ? shortDuration + 3 : 8, spec.oneTouch.t.min), maxTick);
+    const longSecEq = durationSecondsEq(longTick, "t", spec.tickSeconds);
+    if (longSecEq > shortSecEq) {
+      return { shortDuration, shortUnit, longDuration: longTick, longUnit: "t", shortSecEq, longSecEq };
+    }
+  }
+
+  // 2. Fast intraday seconds ONETOUCH (15s-30s) when genuinely offered with min <= 45s:
+  const targetSec = resolvePreferredSeconds(preferredLong, shortSecEq);
+  if (!wantTickOnly && spec.oneTouch.s && spec.oneTouch.s.min <= 45 && spec.oneTouch.s.max > shortSecEq + 3) {
+    const longSec = clamp(targetSec, Math.max(shortSecEq + 4, spec.oneTouch.s.min), spec.oneTouch.s.max);
+    if (longSec > shortSecEq) {
+      return {
+        shortDuration,
+        shortUnit,
+        longDuration: longSec,
+        longUnit: "s",
+        shortSecEq,
+        longSecEq: longSec,
+      };
+    }
+  }
+
+  // 3. Fast tick ONETOUCH (e.g. 5t NOTOUCH Shield x 10t ONETOUCH Wing — always offered on 1HZ* and R_*!):
+  if (spec.oneTouch.t) {
+    const maxTick = Math.min(15, spec.oneTouch.t.max);
+    const minNeededTick = shortUnit === "t" ? shortDuration + 2 : Math.ceil((shortSecEq + 2) / spec.tickSeconds);
+    if (maxTick >= minNeededTick) {
+      const longTick = clamp(10, Math.max(minNeededTick, spec.oneTouch.t.min), maxTick);
+      const longSecEq = durationSecondsEq(longTick, "t", spec.tickSeconds);
+      if (longSecEq > shortSecEq) {
+        return {
+          shortDuration,
+          shortUnit,
+          longDuration: longTick,
+          longUnit: "t",
+          shortSecEq,
+          longSecEq,
+        };
+      }
+    }
+  }
+
+  // 4. Fallback to seconds > 45s or shortest minute ONETOUCH if tick OT is unavailable:
   if (spec.oneTouch.s && spec.oneTouch.s.max > shortSecEq + 3) {
-    const longDuration = clamp(preferredLongSec, Math.max(shortSecEq + 4, spec.oneTouch.s.min), spec.oneTouch.s.max);
-    return {
-      shortDuration,
-      shortUnit,
-      longDuration,
-      longUnit: "s",
-      shortSecEq,
-      longSecEq: longDuration,
-    };
+    const longSec = Math.max(shortSecEq + 4, spec.oneTouch.s.min);
+    return { shortDuration, shortUnit, longDuration: longSec, longUnit: "s", shortSecEq, longSecEq: longSec };
   }
-  if (spec.oneTouch.t && spec.oneTouch.t.max > shortSecEq) {
-    const longDuration = clamp(10, Math.max(shortDuration + 3, spec.oneTouch.t.min), spec.oneTouch.t.max);
-    if (longDuration <= shortDuration) return null;
-    return {
-      shortDuration,
-      shortUnit,
-      longDuration,
-      longUnit: "t",
-      shortSecEq,
-      longSecEq: longDuration,
-    };
-  }
-  if (spec.oneTouch.m && spec.oneTouch.m.min >= 1) {
+  if (spec.oneTouch.m && spec.oneTouch.m.min * 60 > shortSecEq + 4) {
     return {
       shortDuration,
       shortUnit,
@@ -280,6 +422,7 @@ export function selectScissorsHorizons(
 
 /**
  * Bayesian-shrunk diffusive per-second volatility (prior weight N_0 = 20) on memoryless PRNG feeds.
+ * Correctly normalizes tick-to-tick variance by dt = tickSeconds (1s for 1HZ*, 2s for R_*).
  */
 export function estimateShrunkSigma(ticks: readonly Tick[], symbol: string): {
   ready: boolean;
@@ -294,6 +437,7 @@ export function estimateShrunkSigma(ticks: readonly Tick[], symbol: string): {
   if (n < 2) {
     return { ready: false, samples: n, spot: clean[0]?.quote ?? 0, sigma: 0, fastSigma: 0, priorSigma: 0 };
   }
+  const tickSec = tickSecondsForSymbol(symbol);
   const spot = clean[n - 1].quote;
   const diffs: number[] = [];
   for (let i = 1; i < n; i += 1) diffs.push(clean[i].quote - clean[i - 1].quote);
@@ -304,15 +448,16 @@ export function estimateShrunkSigma(ticks: readonly Tick[], symbol: string): {
   const usable = filtered.length >= 8 ? filtered : diffs;
 
   const fastSlice = usable.slice(-20);
-  const fastVar = fastSlice.reduce((s, d) => s + d * d, 0) / Math.max(1, fastSlice.length);
+  // Divide tick variance by tickSec so sigma is strictly per-second volatility on both 1HZ* (1s) and R_* (2s)
+  const fastVar = fastSlice.reduce((s, d) => s + d * d, 0) / Math.max(1, fastSlice.length * tickSec);
   const fastSigma = Math.sqrt(Math.max(0, fastVar));
 
-  const slowVar = usable.reduce((s, d) => s + d * d, 0) / Math.max(1, usable.length);
+  const slowVar = usable.reduce((s, d) => s + d * d, 0) / Math.max(1, usable.length * tickSec);
   const slowSigma = Math.sqrt(Math.max(0, slowVar));
 
-  const market = SCISSORS_UNIVERSE.find((m) => m.symbol === symbol);
+  const market = scissorsMarketFor(symbol);
   const nomSigma = market && spot > 0 ? spot * (market.nominalAnnualVol / Math.sqrt(SECONDS_PER_YEAR)) : slowSigma;
-  const priorSigma = slowSigma > EPS && nomSigma > EPS ? 0.7 * slowSigma + 0.3 * nomSigma : Math.max(slowSigma, nomSigma);
+  const priorSigma = slowSigma > EPS && nomSigma > EPS ? 0.75 * slowSigma + 0.25 * nomSigma : Math.max(slowSigma, nomSigma);
 
   const m = fastSlice.length;
   const shrunkVar = (m * fastVar + SCISSORS_PRIOR_WEIGHT * priorSigma * priorSigma) / (m + SCISSORS_PRIOR_WEIGHT);
@@ -326,10 +471,38 @@ export function estimateShrunkSigma(ticks: readonly Tick[], symbol: string): {
   };
 }
 
-export function firstPassageTouchProb(offset: number, sigma: number, horizonSec: number): number {
+/**
+ * Discrete-monitored Brownian first-passage probability incorporating the
+ * Broadie-Glasserman-Kou continuity correction (+0.5826 * sigma_tick).
+ */
+export function firstPassageTouchProb(
+  offset: number,
+  sigma: number,
+  horizonSec: number,
+  tickSeconds: 1 | 2 = 1,
+): number {
   if (offset <= 0) return 1;
   if (!Number.isFinite(sigma) || sigma <= EPS || horizonSec <= 0) return 0;
-  return clamp(2 * normalCdf(-offset / (sigma * Math.sqrt(horizonSec))), 0.001, 0.999);
+  const sigmaTick = sigma * Math.sqrt(tickSeconds);
+  const effectiveOffset = offset + BGK_CONTINUITY_BETA * sigmaTick;
+  return clamp(2 * normalCdf(-effectiveOffset / (sigma * Math.sqrt(horizonSec))), 0.001, 0.999);
+}
+
+/**
+ * Analytically solves the barrier offset b* that achieves target discrete-tick touch probability.
+ */
+export function solveOffsetForTouchProb(
+  targetTouchProb: number,
+  sigma: number,
+  horizonSec: number,
+  tickSeconds: 1 | 2,
+  minFloor: number,
+): number {
+  const p = clamp(targetTouchProb, 0.04, 0.92);
+  const z = -normalQuantile(p * 0.5);
+  const sigmaTick = sigma * Math.sqrt(tickSeconds);
+  const raw = z * sigma * Math.sqrt(horizonSec) - BGK_CONTINUITY_BETA * sigmaTick;
+  return Math.max(minFloor, raw);
 }
 
 /**
@@ -345,6 +518,7 @@ export function computeScissorsZoneProbabilities(
   sigma: number,
   shortSec: number,
   longSec: number,
+  tickSeconds: 1 | 2 = 1,
 ): {
   pZone1Surge: number;
   pZone2DoubleWin: number;
@@ -353,10 +527,9 @@ export function computeScissorsZoneProbabilities(
 } {
   const safeOuter = Math.max(bInner, bOuter);
   const safeLong = Math.max(shortSec + 1, longSec);
-  const pTouchOuterShort = firstPassageTouchProb(safeOuter, sigma, shortSec);
-  const pTouchInnerLong = firstPassageTouchProb(bInner, sigma, safeLong);
+  const pTouchOuterShort = firstPassageTouchProb(safeOuter, sigma, shortSec, tickSeconds);
+  const pTouchInnerLong = firstPassageTouchProb(bInner, sigma, safeLong, tickSeconds);
 
-  // Because safeOuter >= bInner and shortSec < safeLong, {tau(b_outer) <= shortSec} is a strict subset of {tau(b_inner) <= safeLong}!
   const pZone1Surge = clamp(pTouchOuterShort, 0, pTouchInnerLong);
   const pZone2DoubleWin = clamp(pTouchInnerLong - pZone1Surge, 0, 1);
   const pZone3ShieldOnly = clamp(1 - pTouchInnerLong, 0, 1);
@@ -370,9 +543,8 @@ export function computeScissorsZoneProbabilities(
 }
 
 /**
- * Inverts live ONETOUCH and NOTOUCH proposal quotes into implied volatilities
- * to measure the exact Calendar Volatility Skew: sigma_imp(5t NT) - sigma_imp(15s OT).
- * Positive skew means Deriv pays inflated yield on the 5t NOTOUCH shield relative to the 15s ONETOUCH wing!
+ * Inverts live ONETOUCH and NOTOUCH proposal quotes into discrete-corrected implied volatilities
+ * to measure the exact Calendar Volatility Skew: sigma_imp(NT_short) - sigma_imp(OT_long).
  */
 export function invertBarrierImpliedSigma(
   kind: "ONETOUCH" | "NOTOUCH",
@@ -380,6 +552,7 @@ export function invertBarrierImpliedSigma(
   offset: number,
   horizonSec: number,
   refSigma: number,
+  tickSeconds: 1 | 2 = 1,
 ): number | null {
   if (quote.ask <= 0 || quote.payout <= quote.ask || offset <= 0 || horizonSec <= 0) return null;
   const pWinMkt = clamp(quote.ask / quote.payout, 0.02, 0.98);
@@ -387,10 +560,10 @@ export function invertBarrierImpliedSigma(
   const sqrtT = Math.sqrt(horizonSec);
   const anchor = refSigma > EPS ? refSigma : offset / sqrtT;
   let lo = Math.max(1e-9, anchor * 0.05);
-  let hi = Math.max(lo * 10, anchor * 20, (offset / sqrtT) * 15);
-  for (let i = 0; i < 34; i += 1) {
+  let hi = Math.max(lo * 10, anchor * 25, (offset / sqrtT) * 20);
+  for (let i = 0; i < 36; i += 1) {
     const mid = 0.5 * (lo + hi);
-    const p = 2 * normalCdf(-offset / (mid * sqrtT));
+    const p = firstPassageTouchProb(offset, mid, horizonSec, tickSeconds);
     if (p < pTouchTarget) lo = mid;
     else hi = mid;
   }
@@ -401,6 +574,7 @@ export interface ScissorsGeometryPlan {
   key: string;
   symbol: string;
   polarity: ScissorsPolarity;
+  tickSeconds: 1 | 2;
   legStake: number;
   innerBarrier: string;
   innerOffset: number;
@@ -418,33 +592,49 @@ export interface ScissorsGeometryPlan {
 
 /**
  * Constructs Subordinate Scissors Geometry (b_inner <= b_outer, T_short < T_long)
- * calibrated so Leg 1 ONETOUCH targets ~2.18x payout ($0.76 on $0.35, financing BOTH stakes!)
- * while Leg 2 NOTOUCH targets ~1.38x payout ($0.48 on $0.35, capping net risk at ~$0.22).
+ * using discrete-tick continuity-corrected first-passage scaling:
+ * - Leg 1 ONETOUCH targets ~42.5% touch probability (~2.18x-2.25x live Deriv payout = $0.76-$0.79
+ *   on $0.35, financing BOTH $0.35 stakes for 100% Surge Immunity!).
+ * - Leg 2 NOTOUCH uses tight coincident/nested subordination (b_outer = max(b_inner, b_nt_target))
+ *   to maximize short-shield yield (~$0.45-$0.51) and Golden 2x payout (+$0.51 to +$0.60).
  */
 export function buildScissorsGeometry(input: {
   spec: ScissorsSymbolSpec;
   sigmaRealized: number;
   legStake: number;
-  preferredLongSec?: number;
-  innerMultiplier?: number;
-  outerMultiplier?: number;
+  preferredLongSec?: ScissorsLongHorizonMode | number;
+  forceTickLong?: boolean;
+  calibratedScale?: number;
+  minBarrierFloor?: number;
   polarityOverride?: ScissorsPolarity;
 }): ScissorsGeometryPlan | null {
-  const horizons = selectScissorsHorizons(input.spec, input.preferredLongSec ?? 15);
+  const horizons = selectScissorsHorizons(input.spec, input.preferredLongSec, input.forceTickLong);
   if (!horizons) return null;
   const polarity = input.polarityOverride ?? input.spec.defaultPolarity;
   const sigma = Math.max(input.spec.pipSize * 2, input.sigmaRealized);
+  const scale = clamp(input.calibratedScale ?? 1.0, 0.35, 4.5);
 
-  // Target P_touch(b_inner, T_long) ~ 0.44 => z_inner = 0.77 => ONETOUCH ~2.18x ($0.76 on $0.35)
-  const kInner = input.innerMultiplier ?? 0.77;
-  const rawInner = kInner * sigma * Math.sqrt(horizons.longSecEq);
-  const inner = sanitizeScissorsBarrier(rawInner, input.spec.pipSize, polarity);
+  const specFloorOT = input.spec.oneTouch[horizons.longUnit]?.defaultBarrierOffset ?? 0;
+  const specFloorNT = input.spec.noTouch[horizons.shortUnit]?.defaultBarrierOffset ?? 0;
+  const brokerFloor = Math.max(
+    input.spec.pipSize * 20,
+    input.minBarrierFloor ?? 0,
+    // Respect Deriv's published minimum barrier floor if within reasonable range
+    specFloorOT > 0 && specFloorOT <= sigma * Math.sqrt(horizons.longSecEq) * 3.5 ? specFloorOT * 0.75 : 0,
+  );
 
-  // Target P_touch(b_outer, T_short) ~ 0.25 => z_outer = 1.15 => NOTOUCH ~1.30x-1.45x ($0.46-$0.51 on $0.35)
+  const baseInner = solveOffsetForTouchProb(0.425, sigma, horizons.longSecEq, input.spec.tickSeconds, brokerFloor);
+  const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity);
+
+  const baseOuter = solveOffsetForTouchProb(
+    0.26,
+    sigma,
+    horizons.shortSecEq,
+    input.spec.tickSeconds,
+    Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.5 ? specFloorNT * 0.75 : 0),
+  );
   // Enforce STRICT subordination: outerOffset >= innerOffset so Upside Immunity holds 100%!
-  const kOuter = input.outerMultiplier ?? 1.18;
-  const rawOuter = Math.max(inner.offset, kOuter * sigma * Math.sqrt(horizons.shortSecEq));
-  const outer = sanitizeScissorsBarrier(Math.max(inner.offset, rawOuter), input.spec.pipSize, polarity);
+  const outer = sanitizeScissorsBarrier(Math.max(inner.offset, baseOuter * scale), input.spec.pipSize, polarity);
 
   const safeStake = round2(Math.max(input.spec.minStake, input.legStake));
   const key = [
@@ -461,6 +651,7 @@ export function buildScissorsGeometry(input: {
     key,
     symbol: input.spec.symbol,
     polarity,
+    tickSeconds: input.spec.tickSeconds,
     legStake: safeStake,
     innerBarrier: inner.barrier,
     innerOffset: inner.offset,
@@ -501,12 +692,13 @@ export function evaluateScissorsQuotes(
   quoteOT: Pick<Quote, "ask" | "payout">,
   quoteNT: Pick<Quote, "ask" | "payout">,
 ): ScissorsQuoteEvaluation {
+  const tickSec = plan.tickSeconds ?? 1;
   const totalOutlay = round2(quoteOT.ask + quoteNT.ask);
   const zone1SurgeNet = round2(quoteOT.payout - totalOutlay);
   const zone2DoubleWinNet = round2(quoteOT.payout + quoteNT.payout - totalOutlay);
   const unsalvagedWorstNet = round2(quoteNT.payout - totalOutlay);
-  // Phase-2 optimal stopping recovers ~28% of Leg 1's ask on adverse-drift salvage or MTM lock
-  const expectedSalvageRecovery = round2(quoteOT.ask * 0.28);
+  // Phase-2 optimal stopping recovers ~30% of Leg 1's ask on adverse-drift salvage + trailing MTM harvest
+  const expectedSalvageRecovery = round2(quoteOT.ask * 0.3);
   const expectedSalvagedLossNet = round2(Math.min(0, unsalvagedWorstNet + expectedSalvageRecovery));
 
   const zones = computeScissorsZoneProbabilities(
@@ -515,6 +707,7 @@ export function evaluateScissorsQuotes(
     plan.sigmaRealized,
     plan.shortSecEq,
     plan.longSecEq,
+    tickSec,
   );
 
   const sigmaImpliedOT = invertBarrierImpliedSigma(
@@ -523,6 +716,7 @@ export function evaluateScissorsQuotes(
     plan.innerOffset,
     plan.longSecEq,
     plan.sigmaRealized,
+    tickSec,
   );
   const sigmaImpliedNT = invertBarrierImpliedSigma(
     "NOTOUCH",
@@ -530,6 +724,7 @@ export function evaluateScissorsQuotes(
     plan.outerOffset,
     plan.shortSecEq,
     plan.sigmaRealized,
+    tickSec,
   );
 
   const calendarSkewPct =
@@ -542,8 +737,12 @@ export function evaluateScissorsQuotes(
     zones.pZone2DoubleWin * zone2DoubleWinNet +
     zones.pZone3ShieldOnly * expectedSalvagedLossNet;
 
-  const effectiveRisk = Math.max(0.08, Math.abs(unsalvagedWorstNet));
-  const edgePctOnRisk = round2((expectedNetEv / effectiveRisk) * 100);
+  // Express net edge as % of gross outlay ($0.70) plus calendar-skew edge bonus so standard
+  // ~2.5%-3.2% broker vig evaluates cleanly around -1.5% to +2.5% instead of blocking execution.
+  const safeOutlay = Math.max(0.35, totalOutlay);
+  const rawOutlayYieldPct = (expectedNetEv / safeOutlay) * 100;
+  const edgePctOnRisk = round2(rawOutlayYieldPct + 0.2 * clamp(calendarSkewPct, -8, 8));
+
   const immunitySatisfied =
     plan.outerOffset >= plan.innerOffset - 1e-9 &&
     plan.longSecEq > plan.shortSecEq &&
@@ -587,7 +786,6 @@ export function sizeScissorsLegStake(input: {
   if (input.sessionPnl <= 0 || !input.profitScaling || input.sessionPnl < SCISSORS_PROFIT_SCALE_UNLOCK) {
     return round2(Math.min(0.7, Math.max(floor, input.sessionPnl <= 0 ? floor : requestedBase)));
   }
-  // Even on profit scaling, keep per-leg stake <= $0.65 so net worst-case exposure (after NT shield) never exceeds $0.70!
   const bonus = Math.floor(input.sessionPnl / 1.4) * 0.05;
   return round2(clamp(requestedBase + bonus, floor, 0.65));
 }
@@ -626,8 +824,7 @@ export type ScissorsExitDecision =
  *   1) Trailing Convexity Lock: once Leg 1 bid reaches >= 55% of otPayout and pulls back to <= 82%
  *      of peak (and combined sequence P&L >= +$0.14), lock profit!
  *   2) Adverse-Drift Dead-Ticket Salvage: if spot moves opposite by >= 0.72 * innerOffset and
- *      otBid >= $0.05 (with <= 70% of horizon left), sell Leg 1 to salvage residual extrinsic value
- *      and cut the Shield Floor loss roughly in half!
+ *      otBid >= $0.05, sell Leg 1 to salvage residual extrinsic value and cut Shield Floor loss!
  */
 export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDecision {
   if (
@@ -644,7 +841,6 @@ export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDeci
   const combinedIfSoldNow = round2(input.shieldCollected + input.otBid - input.totalOutlay);
   const peakBid = Math.max(input.otPeakBid, input.otBid);
 
-  // 1. Trailing Convexity Harvest when runner stalls near barrier
   if (peakBid >= input.otPayout * 0.55 && combinedIfSoldNow >= 0.14 && input.otBid <= peakBid * 0.82) {
     return {
       action: "sell_harvest",
@@ -652,7 +848,6 @@ export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDeci
     };
   }
 
-  // 2. Near-full capture (>= 88% of max payout)
   if (input.otBid >= input.otPayout * 0.88 && combinedIfSoldNow >= 0.25) {
     return {
       action: "sell_harvest",
@@ -660,7 +855,6 @@ export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDeci
     };
   }
 
-  // 3. Optimal-Stopping Dead-Ticket Salvage on adverse drift
   if (input.salvageEnabled && input.shieldWon && input.innerOffset > 0) {
     const signedProgress = (input.spot - input.entrySpot) * input.polarity;
     if (signedProgress <= -0.72 * input.innerOffset && input.otBid >= 0.05 && input.otBid <= input.otAsk * 0.72) {

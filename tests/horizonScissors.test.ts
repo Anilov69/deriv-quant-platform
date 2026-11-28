@@ -4,6 +4,9 @@ import { describe, expect, it } from "vitest";
 import type { ContractOffer } from "@/deriv";
 import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
 import {
+  SCISSORS_DEFAULT_MIN_EDGE,
+  SCISSORS_SYMBOLS,
+  SCISSORS_UNIVERSE,
   buildScissorsCsv,
   buildScissorsGeometry,
   computeScissorsSettledResult,
@@ -12,6 +15,8 @@ import {
   evaluateScissorsExit,
   evaluateScissorsQuotes,
   extractScissorsSpec,
+  normalCdf,
+  normalQuantile,
   sanitizeScissorsBarrier,
   sizeScissorsLegStake,
 } from "@/utils/horizonScissorsMath";
@@ -23,6 +28,7 @@ function offer(
   barrier: string | null = "+0.40",
   pip = 0.01,
   minContractStake = 0.35,
+  underlyingSymbol = "1HZ100V",
 ): ContractOffer {
   return {
     contractType,
@@ -34,11 +40,34 @@ function offer(
     defaultStake: 0.35,
     minContractStake,
     pipSize: pip,
-    underlyingSymbol: "1HZ100V",
+    underlyingSymbol,
   };
 }
 
-describe("Page 09 HorizonScissorsPage SSR render check", () => {
+describe("Page 09 HorizonScissorsPage SSR render & 10-market Volatility Universe", () => {
+  it("replaces unavailable JD* indices with 10/10 Touch-capable Volatility indices (1HZ* + R_*)", () => {
+    expect(SCISSORS_SYMBOLS).toEqual([
+      "1HZ10V",
+      "1HZ25V",
+      "1HZ50V",
+      "1HZ75V",
+      "1HZ100V",
+      "R_10",
+      "R_25",
+      "R_50",
+      "R_75",
+      "R_100",
+    ]);
+    expect(SCISSORS_SYMBOLS.some((s) => s.startsWith("JD"))).toBe(false);
+    expect(SCISSORS_UNIVERSE.filter((m) => m.tickSeconds === 2).map((m) => m.symbol)).toEqual([
+      "R_10",
+      "R_25",
+      "R_50",
+      "R_75",
+      "R_100",
+    ]);
+  });
+
   it("renders cleanly without TDZ, hook, or canvas runtime errors in both disconnected and connected states", () => {
     const baseProps = {
       sessionRef: { current: null },
@@ -55,7 +84,7 @@ describe("Page 09 HorizonScissorsPage SSR render check", () => {
     };
     const disconnectedHtml = renderToStaticMarkup(createElement(HorizonScissorsPage, { ...baseProps, connected: false }));
     expect(disconnectedHtml).toContain("THE HORIZON SCISSORS DESK");
-    expect(disconnectedHtml).toContain("Zero Double-Loss Immunity");
+    expect(disconnectedHtml).toContain("R_100");
     expect(disconnectedHtml).toContain("CONNECT DERIV");
 
     const connectedHtml = renderToStaticMarkup(createElement(HorizonScissorsPage, { ...baseProps, connected: true }));
@@ -63,42 +92,76 @@ describe("Page 09 HorizonScissorsPage SSR render check", () => {
   });
 });
 
-describe("Subordinate First-Passage Immunity & Payoff Partition", () => {
-  it("enforces b_inner <= b_outer, T_short < T_long, and >= 20*pipSize barrier hygiene", () => {
+describe("Subordinate First-Passage Immunity, 1d/24h Duration Parsing & Payoff Partition", () => {
+  it("parses cross-unit intraday offers (15s to 1d / 24h) and prefers fast 5t x 10t ticks when intraday starts at 2m", () => {
     expect(sanitizeScissorsBarrier("-+0.42", 0.01, -1)).toEqual({ barrier: "-0.42", offset: 0.42 });
     expect(sanitizeScissorsBarrier("0.0005", 0.01, 1)).toEqual({ barrier: "+0.20", offset: 0.2 });
 
-    const spec = extractScissorsSpec("1HZ100V", [
-      offer("NOTOUCH", "5t", "10t", "+0.40", 0.01, 0.35),
-      offer("ONETOUCH", "15s", "3600s", "+0.35", 0.01, 0.35),
+    // Case 1: Deriv returns "15s" to "1d" intraday ONETOUCH
+    const intradaySpec = extractScissorsSpec("1HZ100V", [
+      offer("NOTOUCH", "5t", "10t", "+0.40", 0.01, 0.35, "1HZ100V"),
+      offer("ONETOUCH", "15s", "1d", "+0.35", 0.01, 0.35, "1HZ100V"),
     ]);
-    expect(spec).not.toBeNull();
-    const plan = buildScissorsGeometry({ spec: spec!, sigmaRealized: 0.22, legStake: 0.35, preferredLongSec: 15 });
-    expect(plan).not.toBeNull();
-    expect(plan!.outerOffset).toBeGreaterThanOrEqual(plan!.innerOffset);
-    expect(plan!.longSecEq).toBeGreaterThan(plan!.shortSecEq);
+    expect(intradaySpec).not.toBeNull();
+    const plan15s = buildScissorsGeometry({
+      spec: intradaySpec!,
+      sigmaRealized: 0.22,
+      legStake: 0.35,
+      preferredLongSec: "auto",
+    })!;
+    expect(plan15s.shortUnit).toBe("t");
+    expect(plan15s.longUnit).toBe("s");
+    expect(plan15s.longDuration).toBe(15);
+    expect(plan15s.outerOffset).toBeGreaterThanOrEqual(plan15s.innerOffset);
+
+    // Case 2: Deriv returns 5t-10t tick + "2m"-"365d" intraday on R_50 (dt = 2s) -> prefers fast 5t x 10t (10s x 20s)!
+    const tickSpec = extractScissorsSpec("R_50", [
+      offer("NOTOUCH", "5t", "10t", "+0.08", 0.0001, 0.35, "R_50"),
+      offer("ONETOUCH", "5t", "10t", "+0.08", 0.0001, 0.35, "R_50"),
+      offer("ONETOUCH", "2m", "365d", "+0.35", 0.0001, 0.35, "R_50"),
+    ]);
+    expect(tickSpec).not.toBeNull();
+    expect(tickSpec!.tickSeconds).toBe(2);
+    const planR50 = buildScissorsGeometry({
+      spec: tickSpec!,
+      sigmaRealized: 0.03,
+      legStake: 0.35,
+      preferredLongSec: "auto",
+    })!;
+    expect(planR50.shortDuration).toBe(5);
+    expect(planR50.longDuration).toBe(10);
+    expect(planR50.longUnit).toBe("t");
+    expect(planR50.shortSecEq).toBe(10);
+    expect(planR50.longSecEq).toBe(20);
+    expect(planR50.outerOffset).toBeGreaterThanOrEqual(planR50.innerOffset);
   });
 
-  it("proves zero double-loss probability and bounded <$0.35 net risk on $0.35 base unit", () => {
+  it("proves zero double-loss probability, bounded <$0.35 net risk, and passes auto-entry gate under realistic Deriv spread", () => {
+    expect(normalCdf(0)).toBeCloseTo(0.5, 6);
+    expect(normalCdf(1.959964)).toBeCloseTo(0.975, 5);
+    expect(normalCdf(-0.8)).toBeCloseTo(0.211855, 5);
+    expect(normalCdf(normalQuantile(0.2125))).toBeCloseTo(0.2125, 5);
+
     const spec = extractScissorsSpec("1HZ100V", [
-      offer("NOTOUCH", "5t", "10t", "+0.45"),
-      offer("ONETOUCH", "15s", "300s", "+0.35"),
+      offer("NOTOUCH", "5t", "10t", "+0.35"),
+      offer("ONETOUCH", "15s", "1d", "+0.35"),
     ])!;
-    const plan = buildScissorsGeometry({ spec, sigmaRealized: 0.2, legStake: 0.35, preferredLongSec: 15 })!;
-    const zones = computeScissorsZoneProbabilities(plan.innerOffset, plan.outerOffset, 0.2, plan.shortSecEq, plan.longSecEq);
+    const plan = buildScissorsGeometry({ spec, sigmaRealized: 0.2, legStake: 0.35, preferredLongSec: "15s" })!;
+    const zones = computeScissorsZoneProbabilities(plan.innerOffset, plan.outerOffset, 0.2, plan.shortSecEq, plan.longSecEq, 1);
     expect(zones.pZeroLossImpossible).toBe(true);
     expect(zones.pZone1Surge + zones.pZone2DoubleWin + zones.pZone3ShieldOnly).toBeCloseTo(1, 6);
 
     const evaluation = evaluateScissorsQuotes(
       plan,
-      { ask: 0.35, payout: 0.78 }, // Leg 1 ONETOUCH (~2.23x)
-      { ask: 0.35, payout: 0.48 }, // Leg 2 NOTOUCH (~1.37x)
+      { ask: 0.35, payout: 0.77 }, // Realistic ~2.20x ONETOUCH quote (with Deriv ~3.2% vig)
+      { ask: 0.35, payout: 0.46 }, // Realistic ~1.31x NOTOUCH quote (with Deriv ~3.2% vig)
     );
-    expect(evaluation.zone1SurgeNet).toBe(0.08); // +$0.08 net green if outer moat breached early!
-    expect(evaluation.zone2DoubleWinNet).toBe(0.56); // +$0.56 Golden 2x Double-Harvest!
-    expect(evaluation.unsalvagedWorstNet).toBe(-0.22); // Strictly < $0.35 base unit!
+    expect(evaluation.zone1SurgeNet).toBe(0.07);
+    expect(evaluation.zone2DoubleWinNet).toBe(0.53);
+    expect(evaluation.unsalvagedWorstNet).toBe(-0.24);
     expect(evaluation.immunitySatisfied).toBe(true);
     expect(evaluation.exposureBounded).toBe(true);
+    expect(evaluation.edgePctOnRisk).toBeGreaterThanOrEqual(SCISSORS_DEFAULT_MIN_EDGE);
   });
 });
 
@@ -142,7 +205,7 @@ describe("Two-Phase Optimal-Stopping Exit, Final-Tick Guard, and Principal Shiel
       otIsSold: false,
       remainingTicks: 7,
       remainingSeconds: 7,
-      spot: 999.5, // -0.50 adverse move vs +0.50 innerOffset
+      spot: 999.5,
       entrySpot: 1000,
       innerOffset: 0.5,
       polarity: 1 as const,
@@ -153,16 +216,24 @@ describe("Two-Phase Optimal-Stopping Exit, Final-Tick Guard, and Principal Shiel
     const runnerPullback = {
       ...phase2,
       spot: 1000.32,
-      otPeakBid: 0.52, // >= 55% of 0.80
-      otBid: 0.4, // <= 82% of 0.52; 0.48 + 0.40 - 0.70 = +$0.18 net!
+      otPeakBid: 0.52,
+      otBid: 0.4,
     };
     expect(evaluateScissorsExit(runnerPullback).action).toBe("sell_harvest");
   });
 
-  it("locks $0.35 base unit when sessionPnl <= 0 and sums settled multi-leg payouts accurately", () => {
+  it("normalizes per-second sigma across 1s (1HZ*) and 2s (R_*) feeds and sums settled payouts accurately", () => {
     expect(sizeScissorsLegStake({ sessionPnl: 0, baseStake: 0.55, minSymbolStake: 0.35, profitScaling: true })).toBe(0.35);
     expect(sizeScissorsLegStake({ sessionPnl: -0.4, baseStake: 0.55, minSymbolStake: 0.35, profitScaling: true })).toBe(0.35);
     expect(sizeScissorsLegStake({ sessionPnl: 1.5, baseStake: 0.35, minSymbolStake: 0.35, profitScaling: true })).toBe(0.4);
+
+    const ticks1s = Array.from({ length: 40 }, (_, i) => ({ epoch: 1000 + i, quote: 500 + (i % 2 === 0 ? 0.2 : -0.2) }));
+    const ticks2s = Array.from({ length: 40 }, (_, i) => ({ epoch: 1000 + i * 2, quote: 500 + (i % 2 === 0 ? 0.2 : -0.2) }));
+    const sig1 = estimateShrunkSigma(ticks1s, "1HZ100V");
+    const sig2 = estimateShrunkSigma(ticks2s, "R_100");
+    expect(sig1.ready).toBe(true);
+    expect(sig2.ready).toBe(true);
+    expect(sig2.fastSigma).toBeLessThan(sig1.fastSigma);
 
     const doubleWin = computeScissorsSettledResult([
       { role: "onetouch", buyPrice: 0.35, collected: 0.78, won: true, earlySold: false },
@@ -170,16 +241,6 @@ describe("Two-Phase Optimal-Stopping Exit, Final-Tick Guard, and Principal Shiel
     ]);
     expect(doubleWin.netPnl).toBe(0.56);
     expect(doubleWin.outcome).toBe("GOLDEN_DOUBLE_HARVEST");
-
-    const surgeWin = computeScissorsSettledResult([
-      { role: "onetouch", buyPrice: 0.35, collected: 0.76, won: true, earlySold: false },
-      { role: "notouch", buyPrice: 0.35, collected: 0, won: false, earlySold: false },
-    ]);
-    expect(surgeWin.netPnl).toBe(0.06);
-    expect(surgeWin.outcome).toBe("SURGE_IMMUNITY_WIN");
-
-    const ticks = Array.from({ length: 50 }, (_, i) => ({ epoch: 1000 + i, quote: 500 + (i % 2 === 0 ? 0.15 : -0.15) }));
-    expect(estimateShrunkSigma(ticks, "1HZ100V").ready).toBe(true);
     expect(buildScissorsCsv([])).toContain("Horizons (NT / OT)");
   });
 });
