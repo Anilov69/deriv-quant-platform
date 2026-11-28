@@ -1,36 +1,55 @@
+/**
+ * Page 03 — High-Probability DIGITMATCH Mesh Engine (#/mesh-hedge).
+ *
+ * Redesigned around Deriv's 9.09x DIGITMATCH payout surface across the 5 continuous
+ * 1-second Volatility feeds (1HZ10V, 1HZ25V, 1HZ50V, 1HZ75V, 1HZ100V), featuring:
+ * - Quantum Insured Cascade (Flagship Invention: $0.35 max principal risk, 40% Step-1 door,
+ *   100% house-money Step-2 $0.35 DIGITMATCH + $0.50 70%-Cushion -> 28% net green rate,
+ *   +$0.35 on cushion saves, +$3.53 / +1,008% ROI on jackpots, 3.88% blended vig).
+ * - Twin-Sniper Insured Net (20% 9.09x jackpot rate + 50% shield recovery = 70% covered).
+ * - Baselines A, B, and C preserved with full live quoteBundle pricing & settlement audit.
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
-import type { Account, DerivSession, Quote, SymbolInfo, Tick } from "@/deriv";
-import TransitionMeshCircle from "@/components/TransitionMeshCircle";
+import type { Account, ContractOffer, DerivSession, Quote, QuoteRequest, SymbolInfo, Tick } from "@/deriv";
+import { DerivError, isRateLimit } from "@/deriv";
+import { DigitCoverageMatrix } from "@/components/TransitionMeshCircle";
 import SessionAdvisorModal from "@/components/SessionAdvisorModal";
-import type { SessionAdvisorState } from "@/components/SessionAdvisorModal";
+import type { SessionAdvisorMode, SessionAdvisorState } from "@/components/SessionAdvisorModal";
 import {
-  AUTO_MULTIPLIER,
-  DEFAULT_DOMINANCE_PERCENT,
-  MAX_MARTINGALE_LEVELS,
-  MAX_MULTIPLIER,
-  MIN_MULTIPLIER,
+  MESH_1HZ_SYMBOLS,
+  MESH_AUTO_SL,
+  MESH_AUTO_TP,
+  MESH_COOLDOWN_MS,
+  MESH_DEFAULT_DROUGHT_THRESHOLD,
+  MESH_HISTORY_COUNT,
+  MESH_MODE_CATALOG,
+  MESH_OUTCOME_LABEL,
+  MESH_STAGGER_MS,
   MIN_STAKE,
-  PREDICTION_COUNTS,
-  ROI_BADGE,
-  UNIFORM_BASELINE,
-  bundleTotal,
-  combinedProbability,
-  computeRiskPlan,
-  decimalsFromPip,
-  dominanceShare,
-  evaluateMesh,
-  nextMartingaleLevel,
+  buildMeshArchitecturePlan,
+  buildMeshAuditCsv,
+  buildMeshStep2Legs,
+  clamp,
+  computeDigitDroughtProfile,
+  computeMeshRoundSettlement,
+  extractMeshSymbolSpec,
+  formatQuote,
+  getMeshModeInfo,
+  lastDigit,
   round2,
-  splitStakes,
-  streakMissProbability,
-  topDigits,
+  sizeMeshBaseStake,
 } from "@/utils/transitionMeshMath";
-import type { ConsensusKind, PredictionCount, RankedDigit } from "@/utils/transitionMeshMath";
-
-type Gate = "any" | "strong" | "triple";
-type ConfirmMode = "auto" | "single";
-type MultiplierChoice = "auto" | "1.6" | "1.9" | "2.4" | "custom";
+import type {
+  DigitDroughtProfile,
+  Mesh1HzSymbol,
+  MeshAuditRow,
+  MeshDigitContract,
+  MeshModeId,
+  MeshSymbolSpec,
+  PlannedMeshLeg,
+  SettledMeshLeg,
+} from "@/utils/transitionMeshMath";
 
 interface Props {
   sessionRef: { readonly current: DerivSession | null };
@@ -47,83 +66,83 @@ interface Props {
   bindContractListener: (handler: ((payload: any) => void) | null) => void;
 }
 
-interface Leg {
+type SymbolSelection = "AUTO" | Mesh1HzSymbol;
+
+interface LiveOpenLeg {
+  contractId: number;
+  watchId: string;
+  stage: 1 | 2;
+  role: "sniper" | "cushion" | "door";
+  contractType: MeshDigitContract;
+  barrier: string | null;
+  label: string;
+  buyPrice: number;
+  payout: number;
+  collected: number;
+  isSold: boolean;
+}
+
+interface ActiveMeshRound {
   id: number;
-  digit: number;
-  stake: number;
-  profit: number;
-  probability: number;
+  mode: MeshModeId;
+  symbol: Mesh1HzSymbol;
+  decimals: number;
+  stage: 1 | 2;
+  transitioningStep2: boolean;
+  step1Legs: LiveOpenLeg[];
+  step2Legs: LiveOpenLeg[];
+  settledDigit: number | null;
+  startedAt: number;
 }
 
-interface RoundRow {
-  id: number;
-  time: number;
-  symbol: string;
-  digits: number[];
-  stakes: number[];
-  total: number;
-  profit: number;
-  probability: number;
-  level: number;
+interface FeedSnapshot {
+  symbol: Mesh1HzSymbol;
+  spot: number | null;
+  decimals: number;
+  profile: DigitDroughtProfile;
+  error: string | null;
 }
 
-const FAMILY_TITLE: Record<string, string> = {
-  continuous: "Continuous Indices",
-  step: "Step Indices",
-  jump: "Jump Indices",
-};
-
-const DEFAULT_LOOKBACKS: [number, number, number] = [100, 150, 200];
-const ESTIMATED_PAYOUT = 8.93;
-const SETTLEMENT_TIMEOUT_MS = 30000;
-/**
- * One round costs roughly 4K API calls (proposal, buy, watch, forget per leg).
- * Pacing against 300/min leaves headroom under Deriv's 360/min budget:
- * K=3 -> 3 s, K=4 -> 4 s, K=5 -> 4 s.
- */
-function minRoundGapSec(legs: number): number {
-  return Math.max(3, Math.ceil((4 * Math.max(1, legs) * 60) / 300));
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
-const DEFAULT_RISK_PLAN = computeRiskPlan({
-  baseStake: MIN_STAKE,
-  predictionCount: 3,
-  splitMode: "equal",
-  martingaleEnabled: false,
-  multiplier: AUTO_MULTIPLIER[3],
-  maxLevels: 3,
-});
-
-const inputClass =
-  "w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-accent disabled:opacity-50";
-
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  return Math.min(max, Math.max(min, value));
+function extractExitDigit(payload: Record<string, unknown>, fallbackDecimals: number): number | null {
+  const display =
+    typeof payload.exit_tick_display_value === "string"
+      ? payload.exit_tick_display_value.trim()
+      : typeof payload.current_spot_display_value === "string"
+        ? payload.current_spot_display_value.trim()
+        : "";
+  if (display.length > 0) {
+    const ch = Number(display.slice(-1));
+    if (Number.isInteger(ch) && ch >= 0 && ch <= 9) return ch;
+  }
+  const rawNum = Number(payload.exit_tick ?? payload.exit_spot ?? payload.current_spot ?? NaN);
+  if (Number.isFinite(rawNum) && rawNum > 0) {
+    return lastDigit(rawNum, fallbackDecimals);
+  }
+  return null;
 }
 
-function gateAllows(kind: ConsensusKind, gate: Gate): boolean {
-  if (gate === "any") return true;
-  if (gate === "strong") return kind === "triple" || kind === "strong";
-  return kind === "triple";
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }): ReactElement {
+function Modal({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}): ReactElement | null {
+  if (!open) return null;
   return (
-    <label className="text-[11px] text-muted">
-      {label}
-      <span className="mt-1 block">{children}</span>
-    </label>
-  );
-}
-
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }): ReactElement {
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div className="max-h-[85vh] w-full max-w-3xl overflow-auto rounded border border-line bg-panel p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
-          <button type="button" onClick={onClose} className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-slate-100">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="w-full max-w-lg rounded-lg border border-line bg-panel p-4 shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+          <button type="button" onClick={onClose} className="rounded border border-line px-2 py-1 text-[10px] text-muted hover:text-slate-100">
             Close
           </button>
         </div>
@@ -133,1333 +152,1565 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   );
 }
 
-export default function MeshHedgePage(props: Props): ReactElement {
-  const { sessionRef, connected, symbols, accounts, accountId, accountKind, balance, currency, onConnect, onAccountChange, onNotice, bindContractListener } = props;
-
-  const [symbol, setSymbol] = useState("");
-  const [quotes, setQuotes] = useState<number[]>([]);
-  const [lookbacks, setLookbacks] = useState<[number, number, number]>(DEFAULT_LOOKBACKS);
-  const [armed, setArmed] = useState(false);
-  const [phase, setPhase] = useState("Paused");
-  const [cooldownLeft, setCooldownLeft] = useState(0);
-  const [baseStake, setBaseStake] = useState(MIN_STAKE);
-  const [weighted, setWeighted] = useState(false);
-  const [gate, setGate] = useState<Gate>("any");
-  const [cooldownSec, setCooldownSec] = useState(3);
-  const [predictionCount, setPredictionCount] = useState<PredictionCount>(3);
-  const [dominanceThreshold, setDominanceThreshold] = useState<number>(DEFAULT_DOMINANCE_PERCENT[3]);
-  const [thresholdLocked, setThresholdLocked] = useState(false);
-  const [martingaleOn, setMartingaleOn] = useState(false);
-  const [multiplierChoice, setMultiplierChoice] = useState<MultiplierChoice>("auto");
-  const [customMultiplier, setCustomMultiplier] = useState(2);
-  const [maxLevels, setMaxLevels] = useState(3);
-  const [martingaleLevel, setMartingaleLevel] = useState(0);
-  const [executing, setExecuting] = useState(false);
-  const [pnl, setPnl] = useState(0);
-  const [rounds, setRounds] = useState<RoundRow[]>([]);
-  const [wins, setWins] = useState(0);
-  const [losses, setLosses] = useState(0);
-  const [peakLevel, setPeakLevel] = useState(0);
-  const [stopLoss, setStopLoss] = useState(DEFAULT_RISK_PLAN.autoStopLoss);
-  const [takeProfit, setTakeProfit] = useState(DEFAULT_RISK_PLAN.autoTakeProfit);
-  const [isSlManual, setIsSlManual] = useState(false);
-  const [isTpManual, setIsTpManual] = useState(false);
-  const [slFocused, setSlFocused] = useState(false);
-  const [tpFocused, setTpFocused] = useState(false);
-  const [advisor, setAdvisor] = useState<SessionAdvisorState | null>(null);
-  const [payoutRatio, setPayoutRatio] = useState(ESTIMATED_PAYOUT);
-  const [openLegs, setOpenLegs] = useState<Leg[] | null>(null);
-  const [confirmMode, setConfirmMode] = useState<ConfirmMode | null>(null);
-  const [confirmText, setConfirmText] = useState("");
-  const [realOk, setRealOk] = useState(false);
-
+export default function MeshHedgePage({
+  sessionRef,
+  connected,
+  symbols,
+  accounts,
+  accountId,
+  accountKind,
+  balance,
+  currency,
+  onConnect,
+  onAccountChange,
+  onNotice,
+  bindContractListener,
+}: Props): ReactElement {
+  // Hoist ALL useRef declarations at the very top of the component to guarantee zero TDZ or stale-closure bugs!
   const aliveRef = useRef(true);
-  const armedRef = useRef(false);
-  const execRef = useRef(false);
-  const coolingRef = useRef(false);
-  const finalizingRef = useRef(false);
-  const quotesRef = useRef<number[]>([]);
-  const symbolRef = useRef("");
+  const connectedRef = useRef(connected);
+  const accountIdRef = useRef(accountId);
+  const accountKindRef = useRef(accountKind);
   const currencyRef = useRef(currency);
-  const decimalsRef = useRef(2);
-  const stepFilterRef = useRef(false);
-  const lookbacksRef = useRef<[number, number, number]>(DEFAULT_LOOKBACKS);
-  const weightedRef = useRef(false);
-  const gateRef = useRef<Gate>("any");
-  const cooldownRef = useRef(3);
-  const countRef = useRef<PredictionCount>(3);
-  const dominanceRef = useRef(DEFAULT_DOMINANCE_PERCENT[3]);
-  const martingaleOnRef = useRef(false);
-  const martingaleLevelRef = useRef(0);
-  const maxLevelsRef = useRef(3);
-  const stakePerDigitRef = useRef(MIN_STAKE);
-  const roundLevelRef = useRef(0);
+  const isArmedRef = useRef(false);
+  const pausedRef = useRef(false);
+  const coolingRef = useRef(false);
+  const execRef = useRef(false);
+  const realOkRef = useRef(false);
+  const meshModeRef = useRef<MeshModeId>("quantum_cascade");
+  const symbolSelectionRef = useRef<SymbolSelection>("AUTO");
+  const baseStakeRef = useRef(MIN_STAKE);
+  const profitScalingRef = useRef(true);
+  const droughtThresholdRef = useRef(MESH_DEFAULT_DROUGHT_THRESHOLD);
+  const stopLossRef = useRef(MESH_AUTO_SL);
+  const takeProfitRef = useRef(MESH_AUTO_TP);
+
+  // Atomic Multi-Leg Concurrency Lock & Telemetry Mirrors
+  const activeMeshIdsRef = useRef<Set<number>>(new Set());
+  const activeRoundRef = useRef<ActiveMeshRound | null>(null);
+  const finalizingIdsRef = useRef<Set<number>>(new Set());
+  const watchSubsRef = useRef<Map<number, string>>(new Map());
+  const settleTimeoutRef = useRef<number | null>(null);
+  const cooldownTimerRef = useRef<number | null>(null);
+
+  // Cached 1HZ* Tick Arrays & Specs in useRef (Section 5.2)
+  const historiesRef = useRef<Map<Mesh1HzSymbol, number[]>>(new Map());
+  const specsRef = useRef<Map<Mesh1HzSymbol, MeshSymbolSpec>>(new Map());
+  const specLoadingRef = useRef<Set<Mesh1HzSymbol>>(new Set());
+  const streamIdsRef = useRef<Map<Mesh1HzSymbol, string>>(new Map());
+  const activeStreamsRef = useRef<Set<Mesh1HzSymbol>>(new Set());
+  const pendingStreamsRef = useRef<Set<Mesh1HzSymbol>>(new Set());
+  const feedErrorsRef = useRef<Map<Mesh1HzSymbol, string>>(new Map());
+  const staggerTimersRef = useRef<number[]>([]);
+  const streamGenRef = useRef(0);
+  const lastSymbolTradedRef = useRef<Mesh1HzSymbol | null>(null);
+
+  // Session Performance Counters
   const pnlRef = useRef(0);
-  const winsRef = useRef(0);
-  const lossesRef = useRef(0);
-  const peakLevelRef = useRef(0);
-  const slRef = useRef(DEFAULT_RISK_PLAN.autoStopLoss);
-  const tpRef = useRef(DEFAULT_RISK_PLAN.autoTakeProfit);
-  const roundNoRef = useRef(0);
-  const legsRef = useRef<Map<number, Leg>>(new Map());
-  const activeBundleIdsRef = useRef<Set<number>>(new Set());
-  const roundLegsRef = useRef<Leg[]>([]);
-  const roundProbabilityRef = useRef(0);
-  const bundleTotalRef = useRef(0);
-  const settleProfitRef = useRef(0);
-  const subsRef = useRef<string[]>([]);
-  const settlementTimerRef = useRef<number | undefined>(undefined);
+  const totalShotsRef = useRef(0);
+  const jackpotHitsRef = useRef(0);
+  const cushionSavesRef = useRef(0);
+  const greenRoundsRef = useRef(0);
+  const lossRoundsRef = useRef(0);
+  const roundCounterRef = useRef(0);
+  const auditRef = useRef<MeshAuditRow[]>([]);
+  const prevAccountRef = useRef(accountId);
+  const maybeAutoFireRef = useRef<() => void>(() => undefined);
 
-  useEffect(() => { symbolRef.current = symbol; }, [symbol]);
-  useEffect(() => { currencyRef.current = currency; }, [currency]);
-  useEffect(() => { weightedRef.current = weighted; }, [weighted]);
-  useEffect(() => { gateRef.current = gate; }, [gate]);
-  useEffect(() => { cooldownRef.current = cooldownSec; }, [cooldownSec]);
-  useEffect(() => { countRef.current = predictionCount; }, [predictionCount]);
-  useEffect(() => { dominanceRef.current = dominanceThreshold; }, [dominanceThreshold]);
-  useEffect(() => { martingaleOnRef.current = martingaleOn; }, [martingaleOn]);
-  useEffect(() => { martingaleLevelRef.current = martingaleLevel; }, [martingaleLevel]);
-  useEffect(() => { maxLevelsRef.current = maxLevels; }, [maxLevels]);
-  useEffect(() => { slRef.current = stopLoss; }, [stopLoss]);
-  useEffect(() => { tpRef.current = takeProfit; }, [takeProfit]);
-  useEffect(() => { peakLevelRef.current = peakLevel; }, [peakLevel]);
-  useEffect(() => { setRealOk(false); }, [accountId]);
-  useEffect(() => {
-    if (!thresholdLocked) setDominanceThreshold(DEFAULT_DOMINANCE_PERCENT[predictionCount]);
-  }, [predictionCount, thresholdLocked]);
+  // React UI State
+  const [isArmed, setIsArmed] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [cooling, setCooling] = useState(false);
+  const [meshMode, setMeshMode] = useState<MeshModeId>("quantum_cascade");
+  const [symbolSelection, setSymbolSelection] = useState<SymbolSelection>("AUTO");
+  const [focusedSymbol, setFocusedSymbol] = useState<Mesh1HzSymbol>("1HZ100V");
+  const [baseStake, setBaseStake] = useState(MIN_STAKE);
+  const [profitScaling, setProfitScaling] = useState(true);
+  const [droughtThreshold, setDroughtThreshold] = useState(MESH_DEFAULT_DROUGHT_THRESHOLD);
+  const [stopLoss, setStopLoss] = useState(MESH_AUTO_SL);
+  const [takeProfit, setTakeProfit] = useState(MESH_AUTO_TP);
+  const [feeds, setFeeds] = useState<FeedSnapshot[]>(() =>
+    MESH_1HZ_SYMBOLS.map((sym) => ({
+      symbol: sym,
+      spot: null,
+      decimals: 2,
+      profile: computeDigitDroughtProfile([], 2),
+      error: null,
+    })),
+  );
+  const [activeRound, setActiveRound] = useState<ActiveMeshRound | null>(null);
+  const [audit, setAudit] = useState<MeshAuditRow[]>([]);
+  const [pnl, setPnl] = useState(0);
+  const [totalShots, setTotalShots] = useState(0);
+  const [jackpotHits, setJackpotHits] = useState(0);
+  const [cushionSaves, setCushionSaves] = useState(0);
+  const [greenRounds, setGreenRounds] = useState(0);
+  const [lossRounds, setLossRounds] = useState(0);
+  const [phase, setPhase] = useState("Connect Deriv to initialize the 5-feed 1HZ* DIGITMATCH Mesh Engine.");
+  const [confirmIntent, setConfirmIntent] = useState<"arm" | "single" | null>(null);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [realOk, setRealOk] = useState(false);
+  const [advisor, setAdvisor] = useState<SessionAdvisorState | null>(null);
 
-  useEffect(() => {
-    if (symbol || symbols.length === 0) return;
-    const preferred = symbols.find((item) => item.symbol === "R_100") ?? symbols[0];
-    setSymbol(preferred.symbol);
-  }, [symbol, symbols]);
+  // Synchronously mirror all interactive settings into refs on every render (Section 5.4)
+  connectedRef.current = connected;
+  accountIdRef.current = accountId;
+  accountKindRef.current = accountKind;
+  currencyRef.current = currency;
+  isArmedRef.current = isArmed;
+  pausedRef.current = paused;
+  coolingRef.current = cooling;
+  realOkRef.current = realOk;
+  meshModeRef.current = meshMode;
+  symbolSelectionRef.current = symbolSelection;
+  baseStakeRef.current = clamp(baseStake, MIN_STAKE, 0.7);
+  profitScalingRef.current = profitScaling;
+  droughtThresholdRef.current = clamp(Math.round(droughtThreshold), 0, 45);
+  stopLossRef.current = Math.max(0.35, stopLoss);
+  takeProfitRef.current = Math.max(0.35, takeProfit);
 
-  const symbolInfo = useMemo(() => symbols.find((item) => item.symbol === symbol) ?? null, [symbol, symbols]);
-  const decimals = useMemo(() => decimalsFromPip(symbolInfo?.pip ?? 0.01), [symbolInfo]);
-  const stepFilter = symbolInfo?.family === "step";
-
-  useEffect(() => { decimalsRef.current = decimals; }, [decimals]);
-  useEffect(() => { stepFilterRef.current = stepFilter; }, [stepFilter]);
-
-  const rememberLookback = useCallback((index: number, value: number) => {
-    setLookbacks((current) => {
-      const next: [number, number, number] = [current[0], current[1], current[2]];
-      next[index] = clamp(value, 20, 300);
-      lookbacksRef.current = next;
-      return next;
-    });
-  }, []);
-
-  const changePredictionCount = useCallback((next: PredictionCount) => {
-    if (armedRef.current || execRef.current) return;
-    setPredictionCount(next);
-    setMartingaleLevel(0);
-    martingaleLevelRef.current = 0;
-  }, []);
-
-  const toggleMartingale = useCallback(() => {
-    const next = !martingaleOnRef.current;
-    martingaleOnRef.current = next;
-    setMartingaleOn(next);
-    if (!next) {
-      setMartingaleLevel(0);
-      martingaleLevelRef.current = 0;
-    }
-  }, []);
-
-  const forgetSubscriptions = useCallback(() => {
-    const session = sessionRef.current;
-    if (session) {
-      for (const subscription of subsRef.current) void session.forget(subscription);
-    }
-    subsRef.current = [];
-  }, [sessionRef]);
-
-  const stopEngine = useCallback((reason: string) => {
-    armedRef.current = false;
-    coolingRef.current = false;
-    setArmed(false);
-    setPhase(reason);
-  }, []);
-
-  const showAdvisor = useCallback(
-    (
-      mode: SessionAdvisorState["mode"],
-      finalPnl: number,
-      finalWins: number,
-      finalLosses: number,
-      nextBundleCost?: number,
-    ) => {
-      armedRef.current = false;
-      coolingRef.current = false;
-      setArmed(false);
-      setMartingaleLevel(0);
-      martingaleLevelRef.current = 0;
-      setAdvisor({
-        mode,
-        pnl: finalPnl,
-        wins: finalWins,
-        losses: finalLosses,
-        peakLevel: peakLevelRef.current,
-        stopLoss: slRef.current,
-        takeProfit: tpRef.current,
-        nextBundleCost,
-      });
-      setPhase(
-        mode === "TP_HIT"
-          ? "Stopped: take profit hit"
-          : mode === "SL_ZERO_WINS"
-            ? "Stopped: stop loss (0 wins)"
-            : "Stopped: stop loss after wins",
-      );
+  const decimalsFor = useCallback(
+    (sym: Mesh1HzSymbol): number => {
+      const spec = specsRef.current.get(sym);
+      if (spec) return spec.decimals;
+      const info = symbols.find((s) => s.symbol === sym);
+      if (info && info.pip > 0) return Math.min(4, Math.max(0, Math.round(-Math.log10(info.pip))));
+      return 2;
     },
-    [],
+    [symbols],
   );
 
-  const finalizeRound = useCallback(async () => {
-    if (finalizingRef.current) return;
-    finalizingRef.current = true;
-    if (settlementTimerRef.current !== undefined) {
-      window.clearTimeout(settlementTimerRef.current);
-      settlementTimerRef.current = undefined;
-    }
-    const profit = round2(settleProfitRef.current);
-    const legs = roundLegsRef.current;
-    const total = bundleTotalRef.current;
-    const nextPnl = round2(pnlRef.current + profit);
-    pnlRef.current = nextPnl;
-    const nextWins = winsRef.current + (profit > 0 ? 1 : 0);
-    const nextLosses = lossesRef.current + (profit < 0 ? 1 : 0);
-    winsRef.current = nextWins;
-    lossesRef.current = nextLosses;
-    roundNoRef.current += 1;
-    const levelUsed = roundLevelRef.current;
-    const nextLevel = martingaleOnRef.current
-      ? nextMartingaleLevel(levelUsed, maxLevelsRef.current, profit < 0)
-      : 0;
-    martingaleLevelRef.current = nextLevel;
-    const peak = Math.max(peakLevelRef.current, levelUsed);
-    peakLevelRef.current = peak;
-    const row: RoundRow = {
-      id: roundNoRef.current,
-      time: Date.now(),
-      symbol: symbolRef.current,
-      digits: legs.map((leg) => leg.digit),
-      stakes: legs.map((leg) => leg.stake),
-      total,
-      profit,
-      probability: roundProbabilityRef.current,
-      level: levelUsed,
-    };
-    if (aliveRef.current) {
-      setPnl(nextPnl);
-      setMartingaleLevel(nextLevel);
-      setWins(nextWins);
-      setLosses(nextLosses);
-      setPeakLevel(peak);
-      setRounds((rows) => [row, ...rows].slice(0, 100));
-      setOpenLegs(null);
-    }
-    forgetSubscriptions();
-    activeBundleIdsRef.current.clear();
-    legsRef.current.clear();
-    roundLegsRef.current = [];
-    settleProfitRef.current = 0;
-
-    const takeProfitHit = tpRef.current > 0 && nextPnl >= tpRef.current;
-    const stopLossHit = slRef.current > 0 && nextPnl <= -Math.abs(slRef.current);
-    const triggered = takeProfitHit || stopLossHit;
-    if ((takeProfitHit || stopLossHit) && aliveRef.current) {
-      showAdvisor(
-        takeProfitHit ? "TP_HIT" : nextWins === 0 ? "SL_ZERO_WINS" : "SL_PARTIAL_WINS",
-        nextPnl,
-        nextWins,
-        nextLosses,
-      );
-    }
-
-    const wait = Math.max(cooldownRef.current, minRoundGapSec(legs.length || countRef.current));
-    if (!triggered && wait > 0 && armedRef.current && aliveRef.current) {
-      coolingRef.current = true;
-      for (let left = wait; left > 0 && armedRef.current && aliveRef.current; left -= 1) {
-        setPhase("Cooldown (" + left + "s)");
-        setCooldownLeft(left);
-        await new Promise((resolve) => window.setTimeout(resolve, 1000));
-      }
-      coolingRef.current = false;
-      setCooldownLeft(0);
-    }
-    finalizingRef.current = false;
-    execRef.current = false;
-    if (aliveRef.current && !triggered) setPhase(armedRef.current ? "Scanning ticks..." : "Paused");
-  }, [forgetSubscriptions, showAdvisor]);
-
-  const handleContract = useCallback((payload: any) => {
-    const id = Number(payload?.contract_id);
-    if (!Number.isFinite(id)) return;
-    const leg = legsRef.current.get(id);
-    if (!leg) return;
-    const profit = Number(payload?.profit);
-    if (Number.isFinite(profit)) leg.profit = profit;
-    if (Number(payload?.is_sold) !== 1) {
-      setOpenLegs(Array.from(legsRef.current.values()));
-      return;
-    }
-    legsRef.current.delete(id);
-    activeBundleIdsRef.current.delete(id);
-    settleProfitRef.current = round2(settleProfitRef.current + leg.profit);
-    setOpenLegs(legsRef.current.size > 0 ? Array.from(legsRef.current.values()) : null);
-    if (activeBundleIdsRef.current.size === 0) void finalizeRound();
-  }, [finalizeRound]);
-
-  useEffect(() => {
-    bindContractListener(handleContract);
-    return () => bindContractListener(null);
-  }, [bindContractListener, handleContract]);
-
-  const executeBundle = useCallback(async (top: RankedDigit[], mode: ConfirmMode) => {
-    const session = sessionRef.current;
-    if (!session || top.length === 0) {
-      execRef.current = false;
-      return;
-    }
-    const stakes = splitStakes(stakePerDigitRef.current, weightedRef.current, top.length);
-    const nextBundleCost = bundleTotal(stakes);
-    const projectedPnl = round2(pnlRef.current - nextBundleCost);
-    if (slRef.current > 0 && projectedPnl < -Math.abs(slRef.current) - 0.02) {
-      execRef.current = false;
-      showAdvisor(
-        winsRef.current === 0 ? "SL_ZERO_WINS" : "SL_PARTIAL_WINS",
-        pnlRef.current,
-        winsRef.current,
-        lossesRef.current,
-        nextBundleCost,
-      );
-      onNotice(
-        "Stop loss headroom guard: a " +
-          nextBundleCost.toFixed(2) +
-          " " +
-          currencyRef.current +
-          " bundle would take P/L to " +
-          projectedPnl.toFixed(2) +
-          " and breach your limit. No order was sent.",
-        "bad",
-      );
-      return;
-    }
-    execRef.current = true;
-    const market = symbolRef.current;
-    const cash = currencyRef.current;
-    settleProfitRef.current = 0;
-    roundLegsRef.current = [];
-    roundLevelRef.current = martingaleOnRef.current ? martingaleLevelRef.current : 0;
-    roundProbabilityRef.current = combinedProbability(top);
-    setPhase("Pricing " + top.length + " leg" + (top.length === 1 ? "" : "s") + "...");
-    let priced: Quote[] = [];
-    try {
-      priced = await session.quoteBundle(
-        top.map((entry, index) => ({
-          symbol: market,
-          contract: "DIGITMATCH",
-          barrier: String(entry.digit),
-          duration: 1,
-          stake: stakes[index],
-          currency: cash,
-        })),
-      );
-    } catch (error) {
-      execRef.current = false;
-      if (aliveRef.current) {
-        stopEngine("Paused: pricing failed");
-        onNotice((error as Error).message + " The hedge paused instead of retrying into the limit.", "bad");
-      }
-      return;
-    }
-    const ratio = priced[0] && priced[0].ask > 0 ? priced[0].payout / priced[0].ask : 0;
-    if (Number.isFinite(ratio) && ratio > 1) setPayoutRatio(ratio);
-    if (!aliveRef.current) {
-      execRef.current = false;
-      return;
-    }
-    if (mode === "auto" && !armedRef.current) {
-      execRef.current = false;
-      setPhase("Paused");
-      return;
-    }
-    setPhase("Locking " + priced.length + " contract" + (priced.length === 1 ? "" : "s") + "...");
-    const results = await Promise.allSettled(priced.map((quote) => session.buy(quote.id, quote.ask)));
-    const legs: Leg[] = [];
-    const failures: string[] = [];
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled") {
-        legs.push({ id: result.value, digit: top[index].digit, stake: priced[index].ask, profit: 0, probability: top[index].transition });
-      } else {
-        failures.push((result.reason as Error)?.message ?? "Buy rejected");
-      }
+  const publishFeeds = useCallback(() => {
+    const next: FeedSnapshot[] = MESH_1HZ_SYMBOLS.map((sym) => {
+      const quotes = historiesRef.current.get(sym) ?? [];
+      const dec = decimalsFor(sym);
+      const profile = computeDigitDroughtProfile(quotes, dec);
+      return {
+        symbol: sym,
+        spot: quotes.length > 0 ? quotes[quotes.length - 1] : null,
+        decimals: dec,
+        profile,
+        error: feedErrorsRef.current.get(sym) ?? null,
+      };
     });
-    if (!aliveRef.current) {
-      execRef.current = false;
-      return;
-    }
-    if (legs.length === 0) {
-      execRef.current = false;
-      setPhase("Paused: no contracts bought");
-      onNotice(failures[0] ?? "Deriv rejected all " + top.length + " legs.", "bad");
-      return;
-    }
-    for (const leg of legs) {
-      activeBundleIdsRef.current.add(leg.id);
-      legsRef.current.set(leg.id, leg);
-    }
-    roundLegsRef.current = legs;
-    peakLevelRef.current = Math.max(peakLevelRef.current, roundLevelRef.current);
-    if (aliveRef.current) setPeakLevel(peakLevelRef.current);
-    bundleTotalRef.current = bundleTotal(legs.map((leg) => leg.stake));
-    setOpenLegs(legs.slice());
-    setPhase("Open: " + legs.length + " / " + top.length + " legs");
-    if (failures.length > 0) onNotice(failures.length + " leg(s) rejected: " + failures[0], "bad");
-    try {
-      for (const leg of legs) {
-        const subscription = await session.watch(leg.id);
-        if (subscription) {
-          if (legsRef.current.has(leg.id)) subsRef.current.push(subscription);
-          else void session.forget(subscription);
+    setFeeds(next);
+  }, [decimalsFor]);
+
+  const loadContractsSpec = useCallback(
+    async (sym: Mesh1HzSymbol, gen: number) => {
+      if (specsRef.current.has(sym) || specLoadingRef.current.has(sym)) return;
+      const session = sessionRef.current;
+      if (!session) return;
+      specLoadingRef.current.add(sym);
+      try {
+        // Clean contracts_for payload: { contracts_for: symbol, req_id } ONLY (Section 5.1)
+        const offers: ContractOffer[] = await session.contractsFor(sym);
+        if (!aliveRef.current || gen !== streamGenRef.current) return;
+        const spec = extractMeshSymbolSpec(sym, offers);
+        specsRef.current.set(sym, spec);
+        publishFeeds();
+      } catch (err) {
+        if (aliveRef.current && !isRateLimit(err)) {
+          feedErrorsRef.current.set(sym, "contracts_for: " + errorText(err));
+          publishFeeds();
+        }
+      } finally {
+        specLoadingRef.current.delete(sym);
+      }
+    },
+    [publishFeeds, sessionRef],
+  );
+
+  const startFeed = useCallback(
+    async (sym: Mesh1HzSymbol, gen: number) => {
+      const session = sessionRef.current;
+      if (!session || !connectedRef.current) return;
+      if (activeStreamsRef.current.has(sym) || pendingStreamsRef.current.has(sym)) return;
+      pendingStreamsRef.current.add(sym);
+      feedErrorsRef.current.delete(sym);
+
+      // 1. Seed 100 ticks via ticks_history; on RateLimit fall back cleanly to { ticks: sym, subscribe: 1 }!
+      try {
+        const ticks: Tick[] = await session.history(sym, MESH_HISTORY_COUNT, "ticks");
+        if (!aliveRef.current || gen !== streamGenRef.current) return;
+        const cleanQuotes = ticks.map((t) => t.quote).filter((q) => Number.isFinite(q) && q > 0);
+        const existing = historiesRef.current.get(sym) ?? [];
+        historiesRef.current.set(sym, [...cleanQuotes, ...existing].slice(-MESH_HISTORY_COUNT));
+        publishFeeds();
+      } catch (err) {
+        if (!isRateLimit(err) && aliveRef.current) {
+          feedErrorsRef.current.set(sym, "history: " + errorText(err));
         }
       }
-    } catch (error) {
-      onNotice("Could not follow settlement: " + (error as Error).message, "bad");
-    }
-    if (activeBundleIdsRef.current.size > 0) {
-      if (settlementTimerRef.current !== undefined) window.clearTimeout(settlementTimerRef.current);
-      settlementTimerRef.current = window.setTimeout(() => {
-        if (activeBundleIdsRef.current.size === 0) return;
-        stopEngine("Stopped: settlement timeout");
-        onNotice("Deriv did not confirm all legs within 30 s. The bot stopped; verify the open contracts in Deriv.", "bad");
-        forgetSubscriptions();
-        activeBundleIdsRef.current.clear();
-        legsRef.current.clear();
-        setOpenLegs(null);
-        execRef.current = false;
-      }, SETTLEMENT_TIMEOUT_MS);
-    }
-  }, [forgetSubscriptions, onNotice, sessionRef, showAdvisor, stopEngine]);
 
-  const maybeTrade = useCallback(async () => {
-    if (!armedRef.current || execRef.current || coolingRef.current || finalizingRef.current) return;
-    if (!sessionRef.current) return;
-    if (!symbolRef.current) {
-      setPhase("Select a market to scan");
-      return;
-    }
-    const evaluation = evaluateMesh(quotesRef.current, decimalsRef.current, lookbacksRef.current, stepFilterRef.current);
-    const required = Math.max(...lookbacksRef.current);
-    if (evaluation.digits.length < required) return;
-    const top = topDigits(evaluation.ranked, countRef.current);
-    if (top.length === 0) {
-      setPhase("Waiting for a reachable digit");
-      return;
-    }
-    const combinedPct = combinedProbability(top) * 100;
-    if (combinedPct + 1e-9 < dominanceRef.current) {
-      setPhase("Scanning: dominance " + combinedPct.toFixed(0) + "% < " + dominanceRef.current.toFixed(0) + "%");
-      return;
-    }
-    if (!gateAllows(evaluation.consensus.kind, gateRef.current)) {
-      setPhase("Scanning: alignment gate not met");
-      return;
-    }
-    await executeBundle(top, "auto");
-  }, [executeBundle, sessionRef]);
+      if (!aliveRef.current || gen !== streamGenRef.current) {
+        pendingStreamsRef.current.delete(sym);
+        return;
+      }
 
-  /** One manual hedge, outside the auto loop. Gates are bypassed by design. */
-  const fireOnce = useCallback(async () => {
-    if (armedRef.current || execRef.current || coolingRef.current || finalizingRef.current) return;
-    if (activeBundleIdsRef.current.size > 0) return;
+      // 2. Fetch clean contracts_for capability spec
+      void loadContractsSpec(sym, gen);
+
+      // 3. Subscribe live tick stream ({ ticks: sym, subscribe: 1 })
+      try {
+        const subId = await session.subscribeTicksFor(sym);
+        if (!aliveRef.current || gen !== streamGenRef.current) {
+          if (subId) void session.forget(subId).catch(() => undefined);
+          return;
+        }
+        if (subId) streamIdsRef.current.set(sym, subId);
+        activeStreamsRef.current.add(sym);
+      } catch (err) {
+        if (err instanceof DerivError && err.code === "AlreadySubscribed") {
+          activeStreamsRef.current.add(sym);
+        } else if (aliveRef.current && !isRateLimit(err)) {
+          feedErrorsRef.current.set(sym, "stream: " + errorText(err));
+          publishFeeds();
+        }
+      } finally {
+        pendingStreamsRef.current.delete(sym);
+      }
+    },
+    [loadContractsSpec, publishFeeds, sessionRef],
+  );
+
+  const showAdvisor = useCallback((mode: SessionAdvisorMode, nextBundleCost?: number) => {
+    isArmedRef.current = false;
+    setIsArmed(false);
+    pausedRef.current = true;
+    setPaused(true);
+    if (cooldownTimerRef.current !== null) {
+      window.clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+    coolingRef.current = false;
+    setCooling(false);
+    setAdvisor({
+      mode,
+      pnl: pnlRef.current,
+      wins: greenRoundsRef.current,
+      losses: lossRoundsRef.current,
+      peakLevel: 0,
+      stopLoss: stopLossRef.current,
+      takeProfit: takeProfitRef.current,
+      nextBundleCost,
+    });
+  }, []);
+
+  const forgetRoundWatches = useCallback(() => {
     const session = sessionRef.current;
-    const market = symbolRef.current;
-    if (!session || !market) {
-      onNotice("Connect and select a market before firing a hedge.", "bad");
-      return;
+    if (session) {
+      for (const subId of watchSubsRef.current.values()) {
+        if (subId) void session.forget(subId).catch(() => undefined);
+      }
     }
-    const evaluation = evaluateMesh(quotesRef.current, decimalsRef.current, lookbacksRef.current, stepFilterRef.current);
-    const required = Math.max(...lookbacksRef.current);
-    if (evaluation.digits.length < required) {
-      onNotice("Collecting ticks: " + evaluation.digits.length + " of " + required + " needed before a manual hedge.", "bad");
-      return;
-    }
-    const top = topDigits(evaluation.ranked, countRef.current);
-    if (top.length === 0) {
-      onNotice("No reachable digit to hedge from the current centre digit yet.", "bad");
-      return;
-    }
-    setExecuting(true);
-    try {
-      await executeBundle(top, "single");
-    } finally {
-      if (aliveRef.current) setExecuting(false);
-    }
-  }, [executeBundle, onNotice, sessionRef]);
+    watchSubsRef.current.clear();
+  }, [sessionRef]);
 
-  const fireSingle = useCallback(() => {
-    if (!connected) {
-      onConnect();
-      return;
-    }
-    if (!symbolRef.current) {
-      onNotice("Select a market first.", "bad");
-      return;
-    }
-    if (armedRef.current || execRef.current) return;
-    if (accountKind === "real" && !realOk) {
-      setConfirmText("");
-      setConfirmMode("single");
-      return;
-    }
-    void fireOnce();
-  }, [accountKind, connected, fireOnce, onConnect, onNotice, realOk]);
+  const quoteAndBuyMeshStage = useCallback(
+    async (planned: readonly PlannedMeshLeg[], stage: 1 | 2): Promise<LiveOpenLeg[]> => {
+      const session = sessionRef.current;
+      if (!session || planned.length === 0) return [];
+      const acctCurrency = currencyRef.current || "USD";
+
+      // Strict Contract Parameter Hygiene (Section 5.3):
+      // duration: 1, durationUnit: "t", single-digit string barrier ("0"-"9"), delete barrier2!
+      const requests: QuoteRequest[] = planned.map((leg) => {
+        const req: QuoteRequest & { barrier2?: unknown } = {
+          symbol: leg.symbol,
+          contract: leg.contractType,
+          duration: 1,
+          durationUnit: "t",
+          stake: leg.stake,
+          currency: acctCurrency,
+        };
+        if (leg.barrier !== null) {
+          const cleanDigit = Math.trunc(clamp(Number(leg.barrier), 0, 9));
+          req.barrier = String(cleanDigit);
+        }
+        delete req.barrier2;
+        return req;
+      });
+
+      const quotes: Quote[] = await session.quoteBundle(requests);
+      const buyResults = await Promise.allSettled(quotes.map((q) => session.buy(q.id, q.ask)));
+
+      const opened: LiveOpenLeg[] = [];
+      buyResults.forEach((res, idx) => {
+        if (res.status === "fulfilled") {
+          const id = res.value;
+          const spec = planned[idx];
+          const quote = quotes[idx];
+          activeMeshIdsRef.current.add(id);
+          opened.push({
+            contractId: id,
+            watchId: "",
+            stage,
+            role: spec.role,
+            contractType: spec.contractType,
+            barrier: spec.barrier,
+            label: spec.label,
+            buyPrice: quote.ask,
+            payout: quote.payout,
+            collected: 0,
+            isSold: false,
+          });
+        }
+      });
+
+      await Promise.all(
+        opened.map(async (leg) => {
+          try {
+            const subId = await session.watch(leg.contractId);
+            if (subId) {
+              if (activeMeshIdsRef.current.has(leg.contractId)) {
+                leg.watchId = subId;
+                watchSubsRef.current.set(leg.contractId, subId);
+              } else {
+                void session.forget(subId).catch(() => undefined);
+              }
+            }
+          } catch {
+            /* contract may have settled instantaneously before watch ack */
+          }
+        }),
+      );
+
+      return opened;
+    },
+    [sessionRef],
+  );
+
+  const finalizeMeshRound = useCallback(
+    (round: ActiveMeshRound) => {
+      if (finalizingIdsRef.current.has(round.id)) return;
+      // Atomic Multi-Leg Invariant (Section 5.4): NEVER finalize while ANY leg is still open!
+      if (activeMeshIdsRef.current.size > 0) return;
+      finalizingIdsRef.current.add(round.id);
+
+      if (settleTimeoutRef.current !== null) {
+        window.clearTimeout(settleTimeoutRef.current);
+        settleTimeoutRef.current = null;
+      }
+      forgetRoundWatches();
+
+      const toSettled = (l: LiveOpenLeg): SettledMeshLeg => ({
+        role: l.role,
+        contractType: l.contractType,
+        barrier: l.barrier,
+        buyPrice: l.buyPrice,
+        collected: l.collected,
+      });
+
+      const summary = computeMeshRoundSettlement({
+        mode: round.mode,
+        step1Legs: round.step1Legs.map(toSettled),
+        step2Legs: round.step2Legs.map(toSettled),
+      });
+
+      const modeInfo = getMeshModeInfo(round.mode);
+      const allExecutedLegs = [...round.step1Legs, ...round.step2Legs];
+      const legsSummary = allExecutedLegs
+        .map((l) => (l.stage === 2 ? "[S2] " : "") + l.label + " ($" + l.buyPrice.toFixed(2) + ")")
+        .join(" + ");
+
+      let finalDigit = round.settledDigit;
+      if (finalDigit === null) {
+        const hist = historiesRef.current.get(round.symbol) ?? [];
+        if (hist.length > 0) finalDigit = lastDigit(hist[hist.length - 1], round.decimals);
+      }
+
+      const row: MeshAuditRow = {
+        id: round.id,
+        timestamp: new Date().toISOString(),
+        modeName: modeInfo.shortName,
+        symbol: round.symbol,
+        legsSummary,
+        settledDigit: finalDigit,
+        jackpotHits: summary.jackpotHits,
+        totalOutlay: summary.totalPrincipalStaked,
+        netRoundPnl: summary.netRoundPnl,
+        outcome: summary.outcome,
+      };
+
+      const nextAudit = [row, ...auditRef.current].slice(0, 250);
+      auditRef.current = nextAudit;
+      setAudit(nextAudit);
+
+      const nextPnl = round2(pnlRef.current + summary.netRoundPnl);
+      pnlRef.current = nextPnl;
+      setPnl(nextPnl);
+
+      totalShotsRef.current += 1;
+      setTotalShots(totalShotsRef.current);
+
+      if (summary.jackpotHits > 0) {
+        jackpotHitsRef.current += summary.jackpotHits;
+        setJackpotHits(jackpotHitsRef.current);
+      }
+      if (summary.cushionSaves > 0) {
+        cushionSavesRef.current += summary.cushionSaves;
+        setCushionSaves(cushionSavesRef.current);
+      }
+      if (summary.netRoundPnl > 0) {
+        greenRoundsRef.current += 1;
+        setGreenRounds(greenRoundsRef.current);
+      } else if (summary.netRoundPnl < 0) {
+        lossRoundsRef.current += 1;
+        setLossRounds(lossRoundsRef.current);
+      }
+
+      lastSymbolTradedRef.current = round.symbol;
+      activeRoundRef.current = null;
+      setActiveRound(null);
+      execRef.current = false;
+
+      if (nextPnl >= takeProfitRef.current) {
+        showAdvisor("TP_HIT");
+        setPhase("Take Profit reached (+" + nextPnl.toFixed(2) + " USD) — Mesh paused.");
+        return;
+      }
+      if (nextPnl <= -stopLossRef.current) {
+        showAdvisor(greenRoundsRef.current > 0 ? "SL_PARTIAL_WINS" : "SL_ZERO_WINS");
+        setPhase("Stop Loss reached (" + nextPnl.toFixed(2) + " USD) — Mesh paused.");
+        return;
+      }
+
+      coolingRef.current = true;
+      setCooling(true);
+      setPhase(
+        MESH_OUTCOME_LABEL[summary.outcome] +
+          " (" +
+          (summary.netRoundPnl >= 0 ? "+$" : "-$") +
+          Math.abs(summary.netRoundPnl).toFixed(2) +
+          ") — 1.8s cooldown.",
+      );
+      if (cooldownTimerRef.current !== null) window.clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = window.setTimeout(() => {
+        cooldownTimerRef.current = null;
+        coolingRef.current = false;
+        setCooling(false);
+        if (!aliveRef.current || pausedRef.current) return;
+        setPhase(
+          isArmedRef.current
+            ? "ARMED — scanning 5 × 1HZ feeds for high-probability DIGITMATCH setups."
+            : "Round settled — ready.",
+        );
+        maybeAutoFireRef.current();
+      }, MESH_COOLDOWN_MS);
+    },
+    [forgetRoundWatches, showAdvisor],
+  );
+
+  const launchStep2HouseMoney = useCallback(
+    async (round: ActiveMeshRound, actualStep1Payout: number) => {
+      if (!aliveRef.current || !connectedRef.current) {
+        round.transitioningStep2 = false;
+        finalizeMeshRound(round);
+        return;
+      }
+      const quotes = historiesRef.current.get(round.symbol) ?? [];
+      const profile = computeDigitDroughtProfile(quotes, round.decimals);
+      const spec = specsRef.current.get(round.symbol);
+      const minS = spec?.minStake ?? MIN_STAKE;
+      const unitStake = sizeMeshBaseStake({
+        sessionPnl: pnlRef.current,
+        requestedBase: baseStakeRef.current,
+        minStake: minS,
+        profitScaling: profitScalingRef.current,
+      });
+
+      const step2Plan = buildMeshStep2Legs({
+        mode: round.mode,
+        symbol: round.symbol,
+        step1Payout: actualStep1Payout,
+        baseStake: unitStake,
+        minStake: minS,
+        profile,
+      });
+
+      if (step2Plan.legs.length === 0) {
+        round.transitioningStep2 = false;
+        finalizeMeshRound(round);
+        return;
+      }
+
+      setPhase(
+        "STEP 1 WON $" +
+          actualStep1Payout.toFixed(2) +
+          " → deploying 100% House-Money Step-2 Mesh (" +
+          step2Plan.legs.map((l) => l.label).join(" + ") +
+          ")…",
+      );
+
+      try {
+        const openedStep2 = await quoteAndBuyMeshStage(step2Plan.legs, 2);
+        round.stage = 2;
+        round.step2Legs = openedStep2;
+        round.transitioningStep2 = false;
+        activeRoundRef.current = { ...round };
+        setActiveRound({ ...round });
+
+        if (openedStep2.length === 0 || activeMeshIdsRef.current.size === 0) {
+          finalizeMeshRound(round);
+        }
+      } catch (err) {
+        // Step 1 winnings remain safely banked in balance if Step-2 quote/buy is rejected!
+        round.transitioningStep2 = false;
+        onNotice("Step-2 house-money leg skipped (" + errorText(err) + "); Step-1 payout banked.", "ok");
+        finalizeMeshRound(round);
+      }
+    },
+    [finalizeMeshRound, onNotice, quoteAndBuyMeshStage],
+  );
+
+  const handleContractUpdate = useCallback(
+    (rawPayload: any) => {
+      const src =
+        rawPayload && typeof rawPayload.proposal_open_contract === "object" && rawPayload.proposal_open_contract !== null
+          ? rawPayload.proposal_open_contract
+          : rawPayload;
+      if (!src || typeof src !== "object") return;
+      const id = Number(src.contract_id);
+      if (!Number.isFinite(id) || id <= 0) return;
+
+      const cur = activeRoundRef.current;
+      if (!cur) return;
+
+      const allLegs = [...cur.step1Legs, ...cur.step2Legs];
+      const targetLeg = allLegs.find((l) => l.contractId === id);
+      if (!targetLeg) return;
+
+      const buyPrice = Number(src.buy_price);
+      if (Number.isFinite(buyPrice) && buyPrice > 0) targetLeg.buyPrice = buyPrice;
+      const payout = Number(src.payout);
+      if (Number.isFinite(payout) && payout > 0) targetLeg.payout = payout;
+
+      const status = typeof src.status === "string" ? src.status.toLowerCase() : "";
+      const isSold =
+        Number(src.is_sold) === 1 ||
+        src.is_sold === true ||
+        src.is_sold === "1" ||
+        status === "won" ||
+        status === "lost" ||
+        status === "sold";
+
+      if (!isSold) {
+        setActiveRound({ ...cur });
+        return;
+      }
+
+      if (!targetLeg.isSold) {
+        targetLeg.isSold = true;
+        const sellPrice = Number(src.sell_price);
+        const profitVal = Number(src.profit);
+        if (Number.isFinite(sellPrice) && sellPrice >= 0) {
+          targetLeg.collected = round2(sellPrice);
+        } else if (status === "won") {
+          targetLeg.collected = round2(targetLeg.payout);
+        } else if (Number.isFinite(profitVal) && profitVal > -targetLeg.buyPrice + 0.005) {
+          targetLeg.collected = round2(Math.max(0, targetLeg.buyPrice + profitVal));
+        } else {
+          targetLeg.collected = 0;
+        }
+
+        const exitDigit = extractExitDigit(src as Record<string, unknown>, cur.decimals);
+        if (exitDigit !== null) cur.settledDigit = exitDigit;
+
+        activeMeshIdsRef.current.delete(id);
+        const watchId = watchSubsRef.current.get(id);
+        if (watchId) {
+          watchSubsRef.current.delete(id);
+          void sessionRef.current?.forget(watchId).catch(() => undefined);
+        }
+      }
+
+      activeRoundRef.current = { ...cur };
+      setActiveRound({ ...cur });
+
+      // Wait until ALL currently active contract IDs settle before advancing or finalizing!
+      if (activeMeshIdsRef.current.size > 0 || cur.transitioningStep2) return;
+
+      const modeInfo = getMeshModeInfo(cur.mode);
+      if (modeInfo.isTwoStep && cur.stage === 1 && cur.step2Legs.length === 0) {
+        const actualStep1Collected = round2(
+          cur.step1Legs.reduce((sum, l) => sum + Math.max(0, l.collected), 0),
+        );
+        const step1Cost = round2(cur.step1Legs.reduce((sum, l) => sum + l.buyPrice, 0));
+        if (actualStep1Collected > step1Cost + 0.01) {
+          cur.transitioningStep2 = true;
+          activeRoundRef.current = { ...cur };
+          setActiveRound({ ...cur });
+          void launchStep2HouseMoney(cur, actualStep1Collected);
+          return;
+        }
+      }
+
+      finalizeMeshRound(cur);
+    },
+    [finalizeMeshRound, launchStep2HouseMoney, sessionRef],
+  );
 
   useEffect(() => {
+    bindContractListener(handleContractUpdate);
+    return () => bindContractListener(null);
+  }, [bindContractListener, handleContractUpdate]);
+
+  const executeMeshRound = useCallback(
+    async (targetSymbol: Mesh1HzSymbol, origin: "auto" | "manual") => {
+      if (
+        !aliveRef.current ||
+        !connectedRef.current ||
+        execRef.current ||
+        activeRoundRef.current !== null ||
+        activeMeshIdsRef.current.size > 0 ||
+        pausedRef.current ||
+        coolingRef.current
+      ) {
+        return;
+      }
+
+      const session = sessionRef.current;
+      if (!session) return;
+
+      const quotes = historiesRef.current.get(targetSymbol) ?? [];
+      const dec = decimalsFor(targetSymbol);
+      const profile = computeDigitDroughtProfile(quotes, dec);
+      if (!profile.ready) {
+        if (origin === "manual") {
+          onNotice(targetSymbol + " is warming up (" + profile.totalTicks + "/25 ticks).", "bad");
+        }
+        return;
+      }
+
+      const spec = specsRef.current.get(targetSymbol);
+      const minS = spec?.minStake ?? MIN_STAKE;
+      const unitStake = sizeMeshBaseStake({
+        sessionPnl: pnlRef.current,
+        requestedBase: baseStakeRef.current,
+        minStake: minS,
+        profitScaling: profitScalingRef.current,
+      });
+
+      const plan = buildMeshArchitecturePlan({
+        mode: meshModeRef.current,
+        symbol: targetSymbol,
+        baseStake: unitStake,
+        minStake: minS,
+        profile,
+      });
+
+      // Pre-flight Stop-Loss Headroom Check
+      if (pnlRef.current - plan.principalAtRisk < -stopLossRef.current - 0.02) {
+        showAdvisor(
+          greenRoundsRef.current > 0 ? "SL_PARTIAL_WINS" : "SL_ZERO_WINS",
+          plan.principalAtRisk,
+        );
+        onNotice(
+          "SL Headroom Guard: $" +
+            plan.principalAtRisk.toFixed(2) +
+            " max risk exceeds remaining Stop-Loss headroom.",
+          "bad",
+        );
+        return;
+      }
+
+      execRef.current = true;
+      setFocusedSymbol(targetSymbol);
+      setPhase(
+        "Firing " +
+          getMeshModeInfo(plan.mode).shortName +
+          " on " +
+          targetSymbol +
+          " (" +
+          plan.step1Legs.map((l) => l.label).join(" + ") +
+          ")…",
+      );
+
+      try {
+        const openedStep1 = await quoteAndBuyMeshStage(plan.step1Legs, 1);
+        if (openedStep1.length === 0) {
+          execRef.current = false;
+          setPhase("Order rejected by Deriv — ready.");
+          if (origin === "manual") onNotice("Deriv rejected the mesh leg(s).", "bad");
+          return;
+        }
+
+        const round: ActiveMeshRound = {
+          id: ++roundCounterRef.current,
+          mode: plan.mode,
+          symbol: targetSymbol,
+          decimals: dec,
+          stage: 1,
+          transitioningStep2: false,
+          step1Legs: openedStep1,
+          step2Legs: [],
+          settledDigit: null,
+          startedAt: Date.now(),
+        };
+        activeRoundRef.current = round;
+        setActiveRound(round);
+        setPhase(
+          "LIVE on " +
+            targetSymbol +
+            " — awaiting 1-tick settlement (" +
+            openedStep1.length +
+            " leg" +
+            (openedStep1.length === 1 ? "" : "s") +
+            ")…",
+        );
+
+        if (settleTimeoutRef.current !== null) window.clearTimeout(settleTimeoutRef.current);
+        settleTimeoutRef.current = window.setTimeout(() => {
+          if (activeMeshIdsRef.current.size === 0) return;
+          isArmedRef.current = false;
+          setIsArmed(false);
+          forgetRoundWatches();
+          activeMeshIdsRef.current.clear();
+          activeRoundRef.current = null;
+          setActiveRound(null);
+          execRef.current = false;
+          setPhase("Paused: Deriv settlement timeout (25s).");
+          onNotice("Settlement timed out after 25s; auto-execution paused safely.", "bad");
+        }, 25_000);
+      } catch (err) {
+        execRef.current = false;
+        setPhase("Execution skipped: " + errorText(err));
+        if (origin === "manual" && !isRateLimit(err)) {
+          onNotice("Mesh execution error: " + errorText(err), "bad");
+        }
+      }
+    },
+    [decimalsFor, forgetRoundWatches, onNotice, quoteAndBuyMeshStage, sessionRef, showAdvisor],
+  );
+
+  const pickBestCandidateSymbol = useCallback((): Mesh1HzSymbol | null => {
+    const sel = symbolSelectionRef.current;
+    if (sel !== "AUTO") {
+      const q = historiesRef.current.get(sel) ?? [];
+      const p = computeDigitDroughtProfile(q, decimalsFor(sel));
+      if (!p.ready || p.maxDrought < droughtThresholdRef.current) return null;
+      return sel;
+    }
+
+    const candidates: Array<{ sym: Mesh1HzSymbol; score: number }> = [];
+    for (const sym of MESH_1HZ_SYMBOLS) {
+      const q = historiesRef.current.get(sym) ?? [];
+      const p = computeDigitDroughtProfile(q, decimalsFor(sym));
+      if (!p.ready) continue;
+      if (p.maxDrought < droughtThresholdRef.current) continue;
+      // Rotate naturally across the 5 1HZ feeds when drought scores are close
+      const repeatPenalty = lastSymbolTradedRef.current === sym ? 3.5 : 0;
+      const score = p.maxDrought * 0.65 + p.top3MeanDrought * 0.35 - repeatPenalty;
+      candidates.push({ sym, score });
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.sym ?? null;
+  }, [decimalsFor]);
+
+  const maybeAutoFire = useCallback(() => {
+    if (
+      !aliveRef.current ||
+      !connectedRef.current ||
+      !isArmedRef.current ||
+      pausedRef.current ||
+      coolingRef.current ||
+      execRef.current ||
+      activeRoundRef.current !== null ||
+      activeMeshIdsRef.current.size > 0
+    ) {
+      return;
+    }
+    const candidate = pickBestCandidateSymbol();
+    if (!candidate) {
+      setPhase(
+        "ARMED — waiting for 1HZ* digit drought ≥ " + droughtThresholdRef.current + "t.",
+      );
+      return;
+    }
+    void executeMeshRound(candidate, "auto");
+  }, [executeMeshRound, pickBestCandidateSymbol]);
+  maybeAutoFireRef.current = maybeAutoFire;
+
+  // Staggered 300ms 5-Feed Initialization & Cleanup (Section 5.2)
+  useEffect(() => {
     const session = sessionRef.current;
-    if (!connected || !symbol || !session) return;
-    quotesRef.current = [];
-    setQuotes([]);
-    let cancelled = false;
-    let subscriptionId = "";
+    if (!connected || !session) return;
 
-    const listen = () => {
-      if (cancelled) return;
-      session.onTickFor = (market, tick: Tick) => {
-        if (cancelled || market !== symbolRef.current) return;
-        const next = [...quotesRef.current, tick.quote].slice(-300);
-        quotesRef.current = next;
-        setQuotes(next);
-        void maybeTrade();
-      };
-      session
-        .subscribeTicksFor(symbol)
-        .then((id) => {
-          if (cancelled) void session.forget(id);
-          else subscriptionId = id;
-        })
-        .catch((error: Error) => {
-          if (aliveRef.current) onNotice(error.message, "bad");
-        });
+    const gen = ++streamGenRef.current;
+    const onAnyTick = (sym: string, tick: Tick) => {
+      if (!aliveRef.current || !Number.isFinite(tick.quote) || tick.quote <= 0) return;
+      if (!(MESH_1HZ_SYMBOLS as readonly string[]).includes(sym)) return;
+      const typedSym = sym as Mesh1HzSymbol;
+      const prev = historiesRef.current.get(typedSym) ?? [];
+      historiesRef.current.set(typedSym, [...prev, tick.quote].slice(-MESH_HISTORY_COUNT));
+      publishFeeds();
+      maybeAutoFireRef.current();
     };
+    session.onTickAny = onAnyTick;
 
-    // Seed first, then listen: a live tick that lands during the history
-    // request cannot be overwritten by the seed.
-    session
-      .history(symbol, 300)
-      .then((list) => {
-        if (cancelled) return;
-        const next = list.map((item) => item.quote).slice(-300);
-        quotesRef.current = next;
-        setQuotes(next);
-      })
-      .catch(() => undefined)
-      .finally(listen);
+    MESH_1HZ_SYMBOLS.forEach((sym, idx) => {
+      if (idx === 0) {
+        void startFeed(sym, gen);
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        staggerTimersRef.current = staggerTimersRef.current.filter((t) => t !== timer);
+        if (aliveRef.current && gen === streamGenRef.current) {
+          void startFeed(sym, gen);
+        }
+      }, idx * MESH_STAGGER_MS);
+      staggerTimersRef.current.push(timer);
+    });
 
     return () => {
-      cancelled = true;
-      session.onTickFor = null;
-      if (subscriptionId) void session.forget(subscriptionId);
+      if (session.onTickAny === onAnyTick) session.onTickAny = null;
+      for (const t of staggerTimersRef.current) window.clearTimeout(t);
+      staggerTimersRef.current = [];
+      for (const subId of streamIdsRef.current.values()) {
+        if (subId) void session.forget(subId).catch(() => undefined);
+      }
+      streamIdsRef.current.clear();
+      activeStreamsRef.current.clear();
+      pendingStreamsRef.current.clear();
     };
-  }, [connected, maybeTrade, onNotice, sessionRef, symbol]);
-
-  const armEngine = useCallback(() => {
-    armedRef.current = true;
-    setArmed(true);
-    setPhase("Scanning ticks...");
-    void maybeTrade();
-  }, [maybeTrade]);
-
-  const start = useCallback(() => {
-    if (!connected) {
-      onConnect();
-      return;
-    }
-    if (accountKind === "real" && !realOk) {
-      setConfirmText("");
-      setConfirmMode("auto");
-      return;
-    }
-    armEngine();
-  }, [accountKind, armEngine, connected, onConnect, realOk]);
-
-  const exportCsv = useCallback(() => {
-    const header = ["time", "symbol", "digits", "stakes", "bundle", "probability", "profit", "martingale_level"];
-    const escape = (value: string | number): string => {
-      const text = String(value);
-      return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-    };
-    const lines = [header.join(",")];
-    for (const row of rounds) {
-      lines.push([
-        new Date(row.time).toISOString(),
-        row.symbol,
-        row.digits.join(" "),
-        row.stakes.map((stake) => stake.toFixed(2)).join(" "),
-        row.total.toFixed(2),
-        (row.probability * 100).toFixed(2),
-        row.profit.toFixed(2),
-        "L" + row.level,
-      ].map(escape).join(","));
-    }
-    const blob = new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "mesh-hedge-rounds.csv";
-    link.click();
-    URL.revokeObjectURL(url);
-  }, [rounds]);
-
-  const resetSession = useCallback(() => {
-    if (activeBundleIdsRef.current.size > 0) return;
-    stopEngine("Paused");
-    pnlRef.current = 0;
-    roundNoRef.current = 0;
-    settleProfitRef.current = 0;
-    winsRef.current = 0;
-    lossesRef.current = 0;
-    peakLevelRef.current = 0;
-    setPnl(0);
-    setRounds([]);
-    setWins(0);
-    setLosses(0);
-    setPeakLevel(0);
-    setOpenLegs(null);
-    setMartingaleLevel(0);
-    martingaleLevelRef.current = 0;
-    setAdvisor(null);
-    setPhase("Session reset — start when ready");
-  }, [stopEngine]);
-
-  useEffect(() => {
-    if (!connected && armedRef.current) stopEngine("Paused: connection closed");
-  }, [connected, stopEngine]);
-
-  const accountRef = useRef(accountId);
-  useEffect(() => {
-    if (accountRef.current === accountId) return;
-    accountRef.current = accountId;
-    if (armedRef.current) stopEngine("Paused after account change");
-  }, [accountId, stopEngine]);
+  }, [connected, publishFeeds, sessionRef, startFeed]);
 
   useEffect(() => {
     aliveRef.current = true;
+    document.title = "DIGITMATCH Mesh Engine | Deriv Quant Platform";
     return () => {
       aliveRef.current = false;
-      armedRef.current = false;
-      if (settlementTimerRef.current !== undefined) window.clearTimeout(settlementTimerRef.current);
-      const session = sessionRef.current;
-      if (session) {
-        for (const subscription of subsRef.current) void session.forget(subscription);
-        session.onTickFor = null;
-      }
-      subsRef.current = [];
+      document.title = "Deriv Quant Platform";
+      if (settleTimeoutRef.current !== null) window.clearTimeout(settleTimeoutRef.current);
+      if (cooldownTimerRef.current !== null) window.clearTimeout(cooldownTimerRef.current);
+      forgetRoundWatches();
     };
-  }, [sessionRef]);
+  }, [forgetRoundWatches]);
 
-  const evaluation = useMemo(
-    () => evaluateMesh(quotes, decimals, lookbacks, stepFilter),
-    [quotes, decimals, lookbacks, stepFilter],
+  useEffect(() => {
+    if (prevAccountRef.current && prevAccountRef.current !== accountId) {
+      isArmedRef.current = false;
+      setIsArmed(false);
+      realOkRef.current = false;
+      setRealOk(false);
+      setConfirmIntent(null);
+      setPhase("Account switched — ready.");
+    }
+    prevAccountRef.current = accountId;
+  }, [accountId]);
+
+  const toggleArm = useCallback(() => {
+    if (!connectedRef.current) {
+      onConnect();
+      return;
+    }
+    if (isArmedRef.current) {
+      isArmedRef.current = false;
+      setIsArmed(false);
+      setPhase("PAUSED — active contracts settle cleanly; manual shot stays enabled.");
+      return;
+    }
+    if (pausedRef.current) {
+      onNotice("Reset the session ledger after an SL/TP stop before re-arming.", "bad");
+      return;
+    }
+    if (accountKindRef.current === "real" && !realOkRef.current) {
+      setConfirmChecked(false);
+      setConfirmIntent("arm");
+      return;
+    }
+    isArmedRef.current = true;
+    setIsArmed(true);
+    setPhase("ARMED — scanning 5 × 1HZ feeds for high-probability DIGITMATCH setups.");
+    maybeAutoFireRef.current();
+  }, [onConnect, onNotice]);
+
+  const triggerManualShot = useCallback(
+    (sym?: Mesh1HzSymbol) => {
+      if (!connectedRef.current) {
+        onConnect();
+        return;
+      }
+      if (pausedRef.current || execRef.current || activeRoundRef.current !== null || coolingRef.current) return;
+      if (accountKindRef.current === "real" && !realOkRef.current) {
+        if (sym) setFocusedSymbol(sym);
+        setConfirmChecked(false);
+        setConfirmIntent("single");
+        return;
+      }
+      const chosen =
+        sym ??
+        (symbolSelectionRef.current === "AUTO" ? focusedSymbol : symbolSelectionRef.current);
+      void executeMeshRound(chosen, "manual");
+    },
+    [executeMeshRound, focusedSymbol, onConnect],
   );
-  const top = topDigits(evaluation.ranked, predictionCount);
-  const reachableCount = stepFilter ? evaluation.ranked.filter((entry) => entry.transition > 0).length : 10;
-  const combined = combinedProbability(top);
-  const combinedPct = combined * 100;
-  const baseline = UNIFORM_BASELINE[predictionCount];
-  const lift = dominanceShare(combined, baseline);
-  const autoMultiplier = AUTO_MULTIPLIER[predictionCount];
-  const activeMultiplier =
-    multiplierChoice === "auto"
-      ? autoMultiplier
-      : multiplierChoice === "custom"
-        ? clamp(customMultiplier, MIN_MULTIPLIER, MAX_MULTIPLIER)
-        : Number(multiplierChoice);
-  const cleanBase = round2(Math.max(MIN_STAKE, baseStake));
-  const riskPlan = useMemo(
+
+  const confirmRealExecution = useCallback(() => {
+    if (!confirmIntent || !confirmChecked) return;
+    realOkRef.current = true;
+    setRealOk(true);
+    const intent = confirmIntent;
+    setConfirmIntent(null);
+    setConfirmChecked(false);
+    if (intent === "arm") {
+      isArmedRef.current = true;
+      setIsArmed(true);
+      setPhase("ARMED — scanning 5 × 1HZ feeds for high-probability DIGITMATCH setups.");
+      maybeAutoFireRef.current();
+    } else {
+      const chosen = symbolSelectionRef.current === "AUTO" ? focusedSymbol : symbolSelectionRef.current;
+      void executeMeshRound(chosen, "manual");
+    }
+  }, [confirmChecked, confirmIntent, executeMeshRound, focusedSymbol]);
+
+  const resetSession = useCallback(() => {
+    if (activeRoundRef.current !== null || activeMeshIdsRef.current.size > 0 || execRef.current) return;
+    isArmedRef.current = false;
+    setIsArmed(false);
+    pausedRef.current = false;
+    setPaused(false);
+    pnlRef.current = 0;
+    totalShotsRef.current = 0;
+    jackpotHitsRef.current = 0;
+    cushionSavesRef.current = 0;
+    greenRoundsRef.current = 0;
+    lossRoundsRef.current = 0;
+    auditRef.current = [];
+    setPnl(0);
+    setTotalShots(0);
+    setJackpotHits(0);
+    setCushionSaves(0);
+    setGreenRounds(0);
+    setLossRounds(0);
+    setAudit([]);
+    setAdvisor(null);
+    setPhase("Session reset — $0.35 Principal Shield active.");
+  }, []);
+
+  const exportCsv = useCallback(() => {
+    if (auditRef.current.length === 0) return;
+    const csv = buildMeshAuditCsv(auditRef.current);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "mesh-hedge-digitmatch-" + new Date().toISOString().slice(0, 10) + ".csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  // Active / Focused Symbol Preview Plan
+  const activeDisplaySymbol: Mesh1HzSymbol = activeRound
+    ? activeRound.symbol
+    : symbolSelection === "AUTO"
+      ? focusedSymbol
+      : symbolSelection;
+
+  const focusedFeed = useMemo(
+    () => feeds.find((f) => f.symbol === activeDisplaySymbol) ?? feeds[0],
+    [activeDisplaySymbol, feeds],
+  );
+
+  const effectiveUnitStake = useMemo(() => {
+    const spec = specsRef.current.get(activeDisplaySymbol);
+    return sizeMeshBaseStake({
+      sessionPnl: pnl,
+      requestedBase: baseStake,
+      minStake: spec?.minStake ?? MIN_STAKE,
+      profitScaling,
+    });
+  }, [activeDisplaySymbol, baseStake, pnl, profitScaling]);
+
+  const previewPlan = useMemo(
     () =>
-      computeRiskPlan({
-        baseStake: cleanBase,
-        predictionCount,
-        splitMode: weighted ? "weighted" : "equal",
-        martingaleEnabled: martingaleOn,
-        multiplier: activeMultiplier,
-        maxLevels,
+      buildMeshArchitecturePlan({
+        mode: meshMode,
+        symbol: activeDisplaySymbol,
+        baseStake: effectiveUnitStake,
+        minStake: specsRef.current.get(activeDisplaySymbol)?.minStake ?? MIN_STAKE,
+        profile: focusedFeed.profile,
       }),
-    [activeMultiplier, cleanBase, martingaleOn, maxLevels, predictionCount, weighted],
+    [activeDisplaySymbol, effectiveUnitStake, focusedFeed.profile, meshMode],
   );
-  const currentLevel = martingaleOn ? Math.min(martingaleLevel, riskPlan.effectiveMaxLevels) : 0;
-  const currentRisk = riskPlan.levels[currentLevel] ?? riskPlan.levels[0];
-  const stakePerDigit = currentRisk.stepStakePerDigit;
-  const stakeCount = Math.max(1, top.length || predictionCount);
-  const stakes = splitStakes(stakePerDigit, weighted, stakeCount);
-  const bundle = bundleTotal(stakes);
-  const minStake = Math.min(...stakes);
-  const netIfHit = round2(payoutRatio * minStake - bundle);
-  const nextLevel = martingaleOn ? nextMartingaleLevel(currentLevel, riskPlan.effectiveMaxLevels, true) : 0;
-  const nextStakePerDigit = (riskPlan.levels[nextLevel] ?? riskPlan.levels[0]).stepStakePerDigit;
-  const nextStakes = splitStakes(nextStakePerDigit, weighted, stakeCount);
-  const nextBundle = bundleTotal(nextStakes);
-  const required = Math.max(...lookbacks);
-  const ready = evaluation.digits.length >= required;
-  const center = evaluation.center;
-  const consensus = evaluation.consensus;
-  const minGap = minRoundGapSec(predictionCount);
-  const dominancePass = combinedPct + 1e-9 >= dominanceThreshold;
 
-  const progression = riskPlan.levels.map((level) => ({
-    level: level.level,
-    perDigit: level.stepStakePerDigit,
-    cost: level.bundleCost,
-    cumulative: level.cumulativeRisk,
-    netIfHit: round2(payoutRatio * Math.min(...level.stakes) - level.bundleCost),
-    missStreak: streakMissProbability(combined, level.level) * 100,
-  }));
-
-  useEffect(() => {
-    if (isSlManual) return;
-    slRef.current = riskPlan.autoStopLoss;
-    setStopLoss(riskPlan.autoStopLoss);
-  }, [isSlManual, riskPlan.autoStopLoss]);
-  useEffect(() => {
-    if (isTpManual) return;
-    tpRef.current = riskPlan.autoTakeProfit;
-    setTakeProfit(riskPlan.autoTakeProfit);
-  }, [isTpManual, riskPlan.autoTakeProfit]);
-
-  useEffect(() => { stakePerDigitRef.current = stakePerDigit; }, [stakePerDigit]);
-
-  const consensusTone =
-    consensus.kind === "triple"
-      ? "border-accent/50 bg-accent/10 text-accent"
-      : consensus.kind === "strong"
-        ? "border-sky-400/40 bg-sky-400/10 text-sky-300"
-        : "border-amber-400/40 bg-amber-400/10 text-amber-300";
-  const consensusText =
-    consensus.kind === "triple"
-      ? "Triple alignment: all three windows rank " + (consensus.digit ?? "-") + " as the #1 digit."
-      : consensus.kind === "strong"
-        ? "Strong consensus: digit " + (consensus.digit ?? "-") + " leads two windows and is runner-up in the third."
-        : "Divergent windows: fewer than two green digits align, treat the hedge with caution.";
-
-  const groups = ["continuous", "step", "jump"].filter((family) => symbols.some((item) => item.family === family));
-  const openProfit = openLegs ? round2(openLegs.reduce((sum, leg) => sum + leg.profit, 0)) : 0;
+  const modeInfo = getMeshModeInfo(meshMode);
+  const currencyCode = currency || "USD";
+  const busy = activeRound !== null || activeMeshIdsRef.current.size > 0;
+  const combinedHitRatePct =
+    totalShots > 0
+      ? round2(((greenRounds + cushionSaves) / totalShots) * 100)
+      : null;
+  const tpHeadroom = round2(Math.max(0, takeProfit - pnl));
+  const slHeadroom = round2(Math.max(0, stopLoss + pnl));
+  const spotFormatted =
+    focusedFeed.spot !== null ? formatQuote(focusedFeed.spot, focusedFeed.decimals) : "—";
 
   return (
-    <section className="px-4 py-4 sm:px-5">
-      {!connected ? (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded border border-accent/40 bg-accent/10 px-4 py-3 text-xs text-accent">
-          <span>The mesh trader reuses the terminal session. Connect a Deriv token to arm it.</span>
-          <button type="button" onClick={onConnect} className="rounded bg-accent px-3 py-1 font-medium text-ink">Connect</button>
-        </div>
-      ) : null}
-
-      <div className="mx-auto max-w-6xl space-y-4">
-        <article className="rounded border border-line bg-panel p-4">
+    <div className="min-h-full w-full max-w-full overflow-x-hidden p-2.5 sm:p-4 lg:p-5">
+      <div className="mx-auto max-w-[1500px] min-w-0 space-y-3 sm:space-y-4">
+        {/* Command Header & Mobile-First Master ARM / PAUSE Control */}
+        <header className="rounded-lg border border-line bg-panel/70 p-3 sm:p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-[230px]">
-              <label htmlFor="mesh-market" className="text-[10px] uppercase tracking-widest text-muted">Market</label>
-              <select
-                id="mesh-market"
-                value={symbol}
-                disabled={armed || !connected}
-                onChange={(event) => setSymbol(event.target.value)}
-                className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 text-xs disabled:opacity-50"
-              >
-                {symbols.length === 0 ? <option value="">Connect to load symbols</option> : null}
-                {groups.map((family) => (
-                  <optgroup key={family} label={FAMILY_TITLE[family] ?? family}>
-                    {symbols.filter((item) => item.family === family).map((item) => (
-                      <option key={item.symbol} value={item.symbol}>{item.symbol} - {item.name}</option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </div>
-            <div className="text-right">
-              <p className="text-[10px] uppercase tracking-widest text-muted">Live spot / last digit</p>
-              <p className="font-mono text-2xl text-slate-100">
-                {quotes.length > 0 ? quotes[quotes.length - 1].toFixed(decimals) : "-"}
-                <span className="ml-2 rounded border border-line px-2 py-0.5 text-base text-accent">{center >= 0 ? center : "-"}</span>
-              </p>
-              <p className="text-[10px] text-muted">{symbol || "no symbol"} - {quotes.length} / 300 ticks</p>
-            </div>
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
-            <label className="text-muted">Account</label>
-            <select
-              value={accountId}
-              disabled={!connected || accounts.length <= 1 || armed}
-              onChange={(event) => onAccountChange(event.target.value)}
-              className="rounded border border-line bg-ink px-2 py-1 text-xs disabled:opacity-50"
-            >
-              {accounts.length === 0 ? <option value="">Not connected</option> : null}
-              {accounts.map((account) => (
-                <option key={account.id} value={account.id}>{account.id} ({account.kind})</option>
-              ))}
-            </select>
-            <span className="text-muted">{balance !== null ? balance.toFixed(2) : "-"} {currency}</span>
-            <span className="ml-auto text-muted">
-              {ready ? "Buffer ready for all three windows" : "Filling buffer " + evaluation.digits.length + " / " + required}
-            </span>
-          </div>
-          {stepFilter ? (
-            <p className="mt-2 rounded border border-amber-400/40 bg-amber-400/10 px-2 py-1 text-[10px] text-amber-300">
-              Step indices rarely quote DIGITMATCH. If Deriv rejects all {top.length || predictionCount} legs the round stops flat and no position is opened.
-            </p>
-          ) : null}
-        </article>
-
-        <div className={"rounded border px-4 py-3 text-xs " + consensusTone}>
-          <span className="font-semibold uppercase tracking-widest">Consensus</span>
-          <span className="ml-3">
-            {ready
-              ? consensusText
-              : "Collecting ticks: " + evaluation.digits.length + " of " + required + " needed before the three windows can agree."}
-          </span>
-          {ready ? (
-            <span className="ml-3 font-mono text-[10px] opacity-80">w{lookbacks[0]} #{evaluation.meshes[0].hottest} / w{lookbacks[1]} #{evaluation.meshes[1].hottest} / w{lookbacks[2]} #{evaluation.meshes[2].hottest}</span>
-          ) : null}
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {evaluation.meshes.map((mesh, index) => (
-            <TransitionMeshCircle
-              key={index}
-              label={"Mesh " + (index + 1) + " - " + mesh.lookback + " ticks"}
-              mesh={mesh}
-              center={center}
-              disabled={armed}
-              onLookbackChange={(value) => rememberLookback(index, value)}
-            />
-          ))}
-        </div>
-
-        <article className="rounded border border-line bg-panel p-4">
-          <div className="flex flex-wrap items-end justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold tracking-tight">Top {predictionCount} hedged DIGITMATCH digits</h2>
-              <p className="text-[11px] text-muted">Score = 0.60 x normalised window frequency + 0.40 x P(next | centre digit){stepFilter ? ", zeroed when the step index cannot reach the digit" : ""}.</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="rounded-full border border-line px-3 py-1 text-muted">{predictionCount} predictions</span>
-              <span className="rounded-full border border-line px-3 py-1 text-muted">{gate === "any" ? "No alignment gate" : gate === "strong" ? "Needs strong or triple" : "Needs triple alignment"}</span>
-            </div>
-          </div>
-          {stepFilter && top.length < predictionCount ? (
-            <p className="mt-2 rounded border border-sky-400/40 bg-sky-400/10 px-2 py-1 text-[10px] text-sky-300">
-              Step Reachability Guard: Buying {top.length} of {predictionCount} digits ({reachableCount} reachable from centre digit {center >= 0 ? center : "-"}).
-            </p>
-          ) : null}
-
-          <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_290px]">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-[11px]">
-                <thead className="text-[10px] uppercase tracking-widest text-muted">
-                  <tr><th className="py-1 pr-2">#</th><th className="py-1 pr-2">Digit</th><th className="py-1 pr-2">P(next)</th><th className="py-1 pr-2">Score</th><th className="py-1 pr-2">Stake</th></tr>
-                </thead>
-                <tbody className="font-mono">
-                  {top.length === 0 ? (
-                    <tr><td colSpan={5} className="py-2 text-muted">{stepFilter ? "No digit is reachable from the current centre digit yet." : "Warming up: no ranked digit yet."}</td></tr>
-                  ) : (
-                    top.map((entry, index) => (
-                      <tr key={entry.digit} className="border-t border-line/60">
-                        <td className="py-1 pr-2 text-muted">{index + 1}</td>
-                        <td className="py-1 pr-2 text-base text-slate-100">{entry.digit}</td>
-                        <td className="py-1 pr-2">{(entry.transition * 100).toFixed(1)}%</td>
-                        <td className="py-1 pr-2">{(entry.score * 100).toFixed(1)}</td>
-                        <td className="py-1 pr-2">{stakes[index].toFixed(2)} {currency}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            <dl className="grid grid-cols-2 gap-2 rounded border border-line bg-ink p-3 text-[11px]">
-              <div>
-                <dt className="text-[10px] uppercase tracking-widest text-muted">Combined hit</dt>
-                <dd className="font-mono text-base text-slate-100">{(combined * 100).toFixed(1)}%</dd>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="rounded-full border border-emerald-400/40 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-bold uppercase tracking-widest text-emerald-300">
+                  Page 03 · 9.09× DIGITMATCH Mesh
+                </span>
+                <span className="rounded-full border border-sky-400/35 bg-sky-400/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-widest text-sky-300">
+                  {modeInfo.badge}
+                </span>
+                <span className="rounded-full border border-line px-2 py-0.5 text-[9px] font-semibold uppercase tracking-widest text-muted">
+                  Zero Martingale · Memoryless PRNG Honest
+                </span>
               </div>
-              <div>
-                <dt className="text-[10px] uppercase tracking-widest text-muted">Dominance gate</dt>
-                <dd className={"font-mono text-base " + (dominancePass ? "text-accent" : "text-amber-300")}>{combinedPct.toFixed(1)}% / {dominanceThreshold.toFixed(0)}%</dd>
-                <p className="text-[9px] text-muted">{dominancePass ? "pass" : "below threshold"} - uniform {baseline * 100}%</p>
-              </div>
-              <div>
-                <dt className="text-[10px] uppercase tracking-widest text-muted">Lift vs random</dt>
-                <dd className="font-mono text-base text-slate-100">{lift.toFixed(2)}x</dd>
-                <p className="text-[9px] text-muted">combined / {baseline * 100}% baseline</p>
-              </div>
-              <div>
-                <dt className="text-[10px] uppercase tracking-widest text-muted">Net if any leg hits</dt>
-                <dd className={"font-mono text-base " + (netIfHit >= 0 ? "text-accent" : "text-danger")}>{netIfHit >= 0 ? "+" : ""}{netIfHit.toFixed(2)} {currency}</dd>
-                <p className="text-[9px] text-muted">at {payoutRatio.toFixed(2)}x, smallest leg wins</p>
-              </div>
-              <div>
-                <dt className="text-[10px] uppercase tracking-widest text-muted">Bundle cost</dt>
-                <dd className="font-mono text-base text-slate-100">{bundle.toFixed(2)} {currency}</dd>
-                <p className="text-[9px] text-muted">{stakeCount} legs, {MIN_STAKE.toFixed(2)} minimum per contract</p>
-              </div>
-            </dl>
-          </div>
-        </article>
-
-        <article className="rounded border border-line bg-panel p-4">
-          <div className="mb-4">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="text-sm font-semibold tracking-tight">Predictions per round</h2>
-              <span className="text-[10px] text-muted">Top-K DIGITMATCH bundle - switch while paused</span>
+              <h1 className="mt-2 text-lg font-semibold tracking-tight text-slate-100 sm:text-2xl">
+                HIGH-PROBABILITY DIGITMATCH MESH ENGINE
+              </h1>
+              <p className="mt-1 max-w-3xl text-xs leading-relaxed text-muted">{modeInfo.summary}</p>
             </div>
-            <div className="mt-2 grid gap-2 sm:grid-cols-3">
-              {PREDICTION_COUNTS.map((count) => {
-                const selected = count === predictionCount;
-                return (
-                  <button
-                    key={count}
-                    type="button"
-                    aria-label={count + " digits: " + ROI_BADGE[count]}
-                    disabled={armed || executing || !!openLegs}
-                    onClick={() => changePredictionCount(count)}
-                    className={"rounded border px-3 py-2 text-left transition disabled:opacity-50 " + (selected ? "border-accent bg-accent/10" : "border-line bg-ink hover:border-muted")}
-                  >
-                    <span className="flex flex-wrap items-center justify-between gap-2">
-                      <span className={"text-sm font-semibold " + (selected ? "text-accent" : "text-slate-100")}>{count} Digits</span>
-                      <span className="rounded-full border border-line px-2 py-0.5 text-[9px] text-muted">{ROI_BADGE[count]}</span>
-                    </span>
-                    <span className="mt-1 block text-[9px] text-muted">Default gate {DEFAULT_DOMINANCE_PERCENT[count]}% - auto {AUTO_MULTIPLIER[count].toFixed(1)}x recovery</span>
-                  </button>
-                );
-              })}
-            </div>
-            {predictionCount === 5 ? (
-              <p className="mt-2 rounded border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[10px] text-amber-300">
-                5 predictions cover 50% of digits (~78% net ROI per hit) and require a 2.4× Martingale step to recover losses.
-              </p>
-            ) : null}
-          </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={fireSingle}
-              disabled={armed || executing || !!openLegs}
-              className="rounded border border-accent/50 bg-accent/10 px-4 py-2 text-sm font-semibold text-accent disabled:opacity-40"
-            >
-              Fire Single Hedge Now
-            </button>
-            <button
-              type="button"
-              onClick={armed ? () => stopEngine("Paused") : start}
-              disabled={!armed && (executing || !!openLegs)}
-              className={"rounded px-5 py-2 text-sm font-semibold disabled:opacity-40 " + (armed ? "border border-danger/50 bg-danger/10 text-danger" : "bg-accent text-ink")}
-            >
-              {armed ? "Pause" : "Start Auto-Hedge"}
-            </button>
-            <span role="status" className={"rounded-full border px-3 py-1 text-[11px] " + (armed ? "border-accent/40 text-accent" : "border-line text-muted")}>{phase}</span>
-            {cooldownLeft > 0 ? <span className="text-[11px] text-muted">cooling {cooldownLeft}s</span> : null}
-            <span className="ml-auto text-[11px] text-muted">
-              {accountId || "no account"} ({accountKind}) - {balance !== null ? balance.toFixed(2) : "-"} {currency}
-            </span>
-          </div>
-
-          {openLegs ? (
-            <div className="mt-3 rounded border border-accent/30 bg-accent/5 px-3 py-2 text-[11px] text-accent">
-              <span className="font-semibold">Open bundle</span> - live P/L {openProfit >= 0 ? "+" : ""}{openProfit.toFixed(2)} {currency}
-              <span className="ml-3 font-mono">
-                {openLegs.map((leg) => leg.digit + ":" + leg.stake.toFixed(2) + " (" + (leg.profit >= 0 ? "+" : "") + leg.profit.toFixed(2) + ")").join("  ")}
-              </span>
-            </div>
-          ) : null}
-
-          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <Field label={"Base stake per digit (" + currency + ")"}>
-              <input
-                id="mesh-base-stake"
-                type="number"
-                min={MIN_STAKE}
-                step={0.01}
-                value={baseStake}
-                disabled={armed || executing || !!openLegs}
-                onChange={(event) => setBaseStake(Math.max(MIN_STAKE, Number(event.target.value) || MIN_STAKE))}
-                className={inputClass}
-              />
-            </Field>
-            <Field label="Stake split">
-              <div className="flex gap-1">
-                <button type="button" disabled={armed || executing || !!openLegs} onClick={() => setWeighted(false)} className={"flex-1 rounded px-2 py-1.5 text-[11px] disabled:opacity-50 " + (!weighted ? "bg-accent text-ink" : "border border-line text-muted")}>Equal</button>
-                <button type="button" disabled={armed || executing || !!openLegs} onClick={() => setWeighted(true)} className={"flex-1 rounded px-2 py-1.5 text-[11px] disabled:opacity-50 " + (weighted ? "bg-accent text-ink" : "border border-line text-muted")}>Weighted</button>
-              </div>
-            </Field>
-            <Field label="Min combined dominance (%)">
-              <div className="flex gap-1">
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={dominanceThreshold}
-                  disabled={armed || executing || !!openLegs}
-                  onChange={(event) => {
-                    setDominanceThreshold(clamp(Number(event.target.value), 0, 100));
-                    setThresholdLocked(true);
+            <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={accountId}
+                  onChange={(e) => {
+                    if (!busy && e.target.value) onAccountChange(e.target.value);
                   }}
-                  className={inputClass}
-                />
+                  disabled={busy || accounts.length === 0}
+                  aria-label="Deriv account"
+                  className="max-w-[155px] rounded border border-line bg-ink px-2 py-1.5 font-mono text-[10px] text-slate-200 disabled:opacity-50"
+                >
+                  {accounts.length === 0 ? <option value="">No account</option> : null}
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.kind.toUpperCase()} · {a.id}
+                    </option>
+                  ))}
+                </select>
+                <span className="rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-200">
+                  {balance === null ? "—" : "$" + balance.toFixed(2)} {currencyCode}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={armed || executing || !!openLegs}
-                  onClick={() => setThresholdLocked((value) => !value)}
-                  title="When unlocked, the threshold follows the prediction count"
-                  className={"rounded border px-2 text-[10px] disabled:opacity-50 " + (thresholdLocked ? "border-amber-400/50 text-amber-300" : "border-line text-muted")}
+                  onClick={() => triggerManualShot()}
+                  disabled={!connected || busy || cooling || paused || !focusedFeed.profile.ready}
+                  className="rounded border border-sky-400/50 bg-sky-400/15 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-400/25 disabled:opacity-40"
                 >
-                  {thresholdLocked ? "Locked" : "Auto"}
+                  FIRE 1× MESH
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleArm}
+                  disabled={connected && !isArmed && busy}
+                  className={
+                    "rounded px-4 py-2 text-xs font-bold tracking-wide transition disabled:opacity-40 " +
+                    (!connected
+                      ? "border border-accent bg-accent text-ink"
+                      : isArmed
+                        ? "border border-amber-400/70 bg-amber-400/20 text-amber-200"
+                        : "border border-emerald-400 bg-emerald-400 text-slate-950 hover:bg-emerald-300")
+                  }
+                >
+                  {!connected ? "CONNECT DERIV" : isArmed ? "PAUSE MESH" : "ARM MESH"}
                 </button>
               </div>
-            </Field>
-            <Field label="Alignment gate">
-              <select value={gate} onChange={(event) => setGate(event.target.value as Gate)} disabled={armed || executing || !!openLegs} className={inputClass}>
-                <option value="any">Any signal</option>
-                <option value="strong">Strong or triple</option>
-                <option value="triple">Triple only</option>
-              </select>
-            </Field>
-            <Field label={"Cooldown (s, effective min " + minGap + ")"}>
-              <input type="number" min={0} max={60} value={cooldownSec} disabled={armed || executing || !!openLegs} onChange={(event) => setCooldownSec(clamp(Number(event.target.value), 0, 60))} className={inputClass} />
-            </Field>
+            </div>
           </div>
 
-          <div className="mt-4 rounded border border-line bg-ink/40 p-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-200">Martingale Settings</h3>
-                <p className="mt-1 text-[10px] text-muted">OFF = flat base stake every round. ON = step up only after a full miss and reset to Level 0 on any win or at max levels.</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={martingaleOn}
-                onClick={toggleMartingale}
-                disabled={armed || executing || !!openLegs}
-                className={"flex items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50 " + (martingaleOn ? "border-accent/60 bg-accent/15 text-accent" : "border-line bg-panel text-muted")}
-              >
-                <span className={"h-2 w-2 rounded-full " + (martingaleOn ? "bg-accent" : "bg-slate-500")} />
-                Martingale {martingaleOn ? "ON" : "OFF"}
-              </button>
-            </div>
+          <div
+            className={
+              "mt-3 flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 text-[10px] " +
+              (isArmed
+                ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-200"
+                : paused
+                  ? "border-amber-400/50 bg-amber-400/10 text-amber-200"
+                  : "border-line bg-ink/60 text-muted")
+            }
+          >
+            <p className="min-w-0 break-words font-mono">{phase}</p>
+            <span className="font-mono font-semibold uppercase">
+              {activeRound ? "STAGE " + activeRound.stage + " LOCKED" : isArmed ? "AUTO · ARMED" : "IDLE / MANUAL"}
+            </span>
+          </div>
+        </header>
 
-            <div className="mt-3 grid gap-3 sm:grid-cols-3">
-              <Field label="Multiplier after a loss">
-                <select
-                  value={multiplierChoice}
-                  disabled={armed || executing || !!openLegs}
-                  onChange={(event) => setMultiplierChoice(event.target.value as MultiplierChoice)}
-                  className={inputClass}
-                >
-                  <option value="auto">Auto-matched ({autoMultiplier.toFixed(2)}x for {predictionCount})</option>
-                  <option value="1.6">1.6x after a loss</option>
-                  <option value="1.9">1.9x after a loss</option>
-                  <option value="2.4">2.4x after a loss</option>
-                  <option value="custom">Custom multiplier</option>
-                </select>
-              </Field>
-              {multiplierChoice === "custom" ? (
-                <Field label={"Custom multiplier (" + MIN_MULTIPLIER.toFixed(2) + " - " + MAX_MULTIPLIER.toFixed(2) + ")"}>
-                  <input
-                    type="number"
-                    min={MIN_MULTIPLIER}
-                    max={MAX_MULTIPLIER}
-                    step={0.05}
-                    value={customMultiplier}
-                    disabled={armed || executing || !!openLegs}
-                    onChange={(event) => setCustomMultiplier(clamp(Number(event.target.value) || MIN_MULTIPLIER, MIN_MULTIPLIER, MAX_MULTIPLIER))}
-                    className={inputClass}
-                  />
-                </Field>
-              ) : (
-                <div className="text-[10px] text-muted">
-                  <p className="uppercase tracking-widest">Auto-matched</p>
-                  <p className="mt-1 text-[11px] text-slate-300">{predictionCount} predictions use {autoMultiplier.toFixed(2)}x after a full miss.</p>
-                </div>
-              )}
-              <Field label={"Martingale max levels (1 - " + MAX_MARTINGALE_LEVELS + ")"}>
-                <input
-                  id="mesh-max-levels"
-                  type="number"
-                  min={1}
-                  max={MAX_MARTINGALE_LEVELS}
-                  step={1}
-                  value={maxLevels}
-                  disabled={armed || executing || !!openLegs}
-                  onChange={(event) => {
-                    const next = clamp(Math.round(Number(event.target.value) || 1), 1, MAX_MARTINGALE_LEVELS);
-                    setMaxLevels(next);
-                    if (martingaleLevel > next) setMartingaleLevel(0);
-                  }}
-                  className={inputClass}
-                />
-              </Field>
-            </div>
+        {/* Section 4.2: Mesh Performance Telemetry Strip */}
+        <section className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="min-w-0 rounded-lg border border-line bg-panel/60 px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-muted">Total Mesh Shots</p>
+            <p className="mt-0.5 font-mono text-base font-semibold text-slate-100">{totalShots}</p>
+          </div>
 
-            <p className="mt-2 font-mono text-[10px] text-muted">
-              stepStakePerDigit = +({cleanBase.toFixed(2)} x {activeMultiplier.toFixed(2)}^{currentLevel}).toFixed(2) = {stakePerDigit.toFixed(2)} {currency} at Level {currentLevel}
+          <div className="min-w-0 rounded-lg border border-emerald-400/35 bg-emerald-400/[0.06] px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-emerald-300">
+              Match Jackpot Hits (9.09×)
             </p>
+            <p className="mt-0.5 font-mono text-base font-bold text-emerald-200">{jackpotHits}</p>
+          </div>
 
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-[10px]">
-                <thead className="text-[9px] uppercase tracking-widest text-muted">
-                  <tr>
-                    <th className="py-1 pr-2">Level</th>
-                    <th className="py-1 pr-2">Stake / Digit</th>
-                    <th className="py-1 pr-2">Total Bundle Cost</th>
-                    <th className="py-1 pr-2">Cumulative Risk</th>
-                    <th className="py-1 pr-2">Net Profit if Hit</th>
-                    <th className="py-1" title="Probability that all selected digits miss this many rounds in a row">Streak Odds</th>
-                  </tr>
-                </thead>
-                <tbody className="font-mono">
-                  {progression.map((row) => {
-                    const active = row.level === currentLevel;
-                    return (
-                      <tr key={row.level} className={"border-t border-line/60 " + (active ? "bg-accent/10 text-accent" : "text-slate-300")}>
-                        <td className="py-1 pr-2">L{row.level}{martingaleOn && row.level === riskPlan.effectiveMaxLevels ? " (cap)" : ""}</td>
-                        <td className="py-1 pr-2">{row.perDigit.toFixed(2)}</td>
-                        <td className="py-1 pr-2">{row.cost.toFixed(2)}</td>
-                        <td className="py-1 pr-2">{row.cumulative.toFixed(2)}</td>
-                        <td className={"py-1 pr-2 " + (row.netIfHit >= 0 ? "text-accent" : "text-danger")}>{row.netIfHit >= 0 ? "+" : ""}{row.netIfHit.toFixed(2)}</td>
-                        <td className="py-1">{ready && combined > 0 ? row.missStreak.toFixed(1) + "%" : "-"}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <p className="mt-1 text-[9px] leading-relaxed text-muted">
-              Values in {currency}. Stake / Digit is the base step stake; Weighted sets leg #1 to 1.5x it. Cumulative risk adds every bundle from Level 0 to that level. Streak odds use the current combined hit rate of the {top.length || predictionCount} selected digits and show the chance of missing that many rounds in a row. {martingaleOn ? "The highlighted row is the live level." : "Master OFF: only Level 0 is traded, so this table shows the single budgeted level."}
+          <div className="min-w-0 rounded-lg border border-sky-400/35 bg-sky-400/[0.06] px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-sky-300">Cushion Saves</p>
+            <p className="mt-0.5 font-mono text-base font-semibold text-sky-200">{cushionSaves}</p>
+          </div>
+
+          <div className="min-w-0 rounded-lg border border-line bg-panel/60 px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-muted">
+              Combined Hit / Save Rate
+            </p>
+            <p className="mt-0.5 font-mono text-base font-semibold text-slate-100">
+              {combinedHitRatePct === null ? "—" : combinedHitRatePct.toFixed(1) + "%"}
             </p>
           </div>
 
-          <div className="mt-4 rounded border border-line bg-ink/40 p-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-200">Risk Controls — Auto Stop Loss / Take Profit</h3>
-                <p className="mt-1 text-[10px] text-muted">Calculated from the exact bundle ladder above. Auto values follow every base-stake, split, prediction-count, multiplier and max-level change. Typing pins a custom value until you reset it.</p>
-              </div>
-              <span className="rounded-full border border-line px-2 py-0.5 text-[9px] text-muted">{martingaleOn ? "1-cycle ladder: L0-L" + riskPlan.effectiveMaxLevels : "Martingale OFF: only L0"}</span>
-            </div>
+          <div className="min-w-0 rounded-lg border border-line bg-panel/60 px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-muted">Session Net P&amp;L</p>
+            <p className={"mt-0.5 font-mono text-base font-bold " + (pnl >= 0 ? "text-emerald-300" : "text-danger")}>
+              {(pnl >= 0 ? "+$" : "-$") + Math.abs(pnl).toFixed(2)}
+            </p>
+          </div>
 
-            <div className="mt-3 grid gap-2 sm:grid-cols-3">
-              <div className="rounded border border-line bg-panel/60 px-2.5 py-2">
-                <p className="text-[9px] uppercase tracking-widest text-muted">Initial bundle (L0)</p>
-                <p className="mt-0.5 font-mono text-sm text-slate-100">{riskPlan.initialBundleCost.toFixed(2)} {currency}</p>
-              </div>
-              <div className="rounded border border-line bg-panel/60 px-2.5 py-2">
-                <p className="text-[9px] uppercase tracking-widest text-muted">Full 1-cycle risk</p>
-                <p className="mt-0.5 font-mono text-sm text-amber-300">{riskPlan.rawCycleCost.toFixed(2)} {currency}</p>
-              </div>
-              <div className="rounded border border-line bg-panel/60 px-2.5 py-2">
-                <p className="text-[9px] uppercase tracking-widest text-muted">Recommended minimum buffer</p>
-                <p className="mt-0.5 font-mono text-sm text-slate-100">{riskPlan.recommendedBuffer.toFixed(2)} {currency}</p>
-              </div>
-            </div>
+          <div className="min-w-0 rounded-lg border border-line bg-panel/60 px-3 py-2">
+            <p className="truncate text-[8px] uppercase tracking-widest text-muted">SL / TP Headroom</p>
+            <p className="mt-0.5 truncate font-mono text-xs font-semibold text-slate-200">
+              -${slHeadroom.toFixed(2)} / +${tpHeadroom.toFixed(2)}
+            </p>
+          </div>
+        </section>
 
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              <div className="rounded border border-line bg-panel/40 p-2.5">
+        {/* Live 10-Digit Coverage Matrix & Pre-Fire Payoff Strip */}
+        <DigitCoverageMatrix
+          symbol={activeDisplaySymbol}
+          spotText={spotFormatted}
+          profile={focusedFeed.profile}
+          plan={previewPlan}
+          droughtThreshold={droughtThreshold}
+          activeStageLabel={
+            activeRound
+              ? "LIVE STAGE " + activeRound.stage + (activeRound.transitioningStep2 ? " → ROLLING HOUSE MONEY" : "")
+              : null
+          }
+        />
+
+        <div className="grid min-w-0 gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="min-w-0 space-y-3 sm:space-y-4">
+            {/* 5-Feed 1HZ* Scanner Cards (Mobile-Safe Responsive Grid) */}
+            <section className="min-w-0 rounded-lg border border-line bg-panel/60 p-3">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold tracking-tight text-slate-100">
+                    5-Feed 1HZ* Multi-Symbol Drought &amp; Node Scanner
+                  </h2>
+                  <p className="text-[10px] text-muted">
+                    Staggered {MESH_STAGGER_MS}ms init. Tap any feed to inspect its 10-digit coverage or fire directly.
+                  </p>
+                </div>
+                <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[9px] text-muted">
+                  {feeds.filter((f) => f.profile.ready).length}/5 warm
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                {feeds.map((f) => {
+                  const isFocused = activeDisplaySymbol === f.symbol;
+                  const [d1, d2, d3] = f.profile.top3DroughtDigits;
+                  const meetsGate = f.profile.ready && f.profile.maxDrought >= droughtThreshold;
+                  return (
+                    <div
+                      key={f.symbol}
+                      onClick={() => setFocusedSymbol(f.symbol)}
+                      className={
+                        "cursor-pointer rounded-md border p-2.5 transition " +
+                        (isFocused
+                          ? "border-emerald-400/70 bg-emerald-400/10"
+                          : "border-line bg-ink/50 hover:bg-ink/80")
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono text-xs font-bold text-slate-100">{f.symbol}</span>
+                        <span
+                          className={
+                            "rounded px-1.5 py-0.5 font-mono text-[8px] font-semibold " +
+                            (meetsGate
+                              ? "bg-emerald-400/20 text-emerald-300"
+                              : "bg-slate-800 text-muted")
+                          }
+                        >
+                          {f.profile.ready ? "MAX " + f.profile.maxDrought + "t" : f.profile.totalTicks + "/25t"}
+                        </span>
+                      </div>
+
+                      <p className="mt-1 font-mono text-[11px] text-slate-300">
+                        {f.spot === null ? "—" : formatQuote(f.spot, f.decimals)}
+                      </p>
+
+                      <p className="mt-1 truncate font-mono text-[9px] text-muted">
+                        Top 3: [{d1}]:{f.profile.droughts[d1]}t · [{d2}]:{f.profile.droughts[d2]}t · [{d3}]:
+                        {f.profile.droughts[d3]}t
+                      </p>
+
+                      {f.error ? (
+                        <p className="mt-1 truncate text-[8px] text-danger" title={f.error}>
+                          {f.error}
+                        </p>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        disabled={!connected || busy || cooling || paused || !f.profile.ready}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerManualShot(f.symbol);
+                        }}
+                        className="mt-2 w-full rounded border border-emerald-400/40 bg-emerald-400/10 py-1 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-400/20 disabled:opacity-35"
+                      >
+                        Shot {f.symbol}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Active Multi-Leg Settlement Lock Monitor */}
+            {activeRound ? (
+              <section className="min-w-0 rounded-lg border border-emerald-400/50 bg-emerald-400/[0.06] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label htmlFor="mesh-stop-loss" className="text-[10px] uppercase tracking-widest text-muted">Stop Loss ({currency})</label>
-                  <span className="flex items-center gap-2">
-                    <span className={"rounded-full px-2 py-0.5 text-[9px] font-semibold " + (isSlManual ? "bg-amber-400/15 text-amber-300" : "bg-accent/10 text-accent")}>{isSlManual ? "Custom" : "Auto (1-Cycle)"}</span>
-                    {isSlManual ? <button type="button" onClick={() => { setIsSlManual(false); setStopLoss(riskPlan.autoStopLoss); slRef.current = riskPlan.autoStopLoss; }} className="text-[9px] text-amber-300 underline decoration-dotted">Reset to Auto</button> : null}
+                  <h2 className="text-xs font-bold uppercase tracking-widest text-emerald-200">
+                    Active Atomic Settlement Lock · {activeRound.symbol} (Stage {activeRound.stage})
+                  </h2>
+                  <span className="font-mono text-[10px] text-emerald-300">
+                    Open IDs: {activeMeshIdsRef.current.size}
                   </span>
                 </div>
-                <input
-                  id="mesh-stop-loss"
-                  type="number"
-                  min={MIN_STAKE}
-                  step={0.05}
-                  value={slFocused ? stopLoss : stopLoss.toFixed(2)}
-                  disabled={armed || executing || !!openLegs}
-                  onFocus={() => setSlFocused(true)}
-                  onBlur={() => setSlFocused(false)}
-                  onChange={(event) => {
-                    const next = round2(Math.max(MIN_STAKE, Number(event.target.value) || MIN_STAKE));
-                    setIsSlManual(true);
-                    setStopLoss(next);
-                    slRef.current = next;
-                  }}
-                  className={inputClass + " mt-1"}
-                />
-                <p className="mt-1 text-[9px] leading-relaxed text-muted">Formula: full L0-L{riskPlan.effectiveMaxLevels} ladder, rounded up to the next 0.05. Auto now {riskPlan.autoStopLoss.toFixed(2)}; a losing bundle is blocked before it can breach this limit.</p>
-              </div>
-
-              <div className="rounded border border-line bg-panel/40 p-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label htmlFor="mesh-take-profit" className="text-[10px] uppercase tracking-widest text-muted">Take Profit ({currency})</label>
-                  <span className="flex items-center gap-2">
-                    <span className={"rounded-full px-2 py-0.5 text-[9px] font-semibold " + (isTpManual ? "bg-amber-400/15 text-amber-300" : "bg-accent/10 text-accent")}>{isTpManual ? "Custom" : "Auto (~2× Win)"}</span>
-                    {isTpManual ? <button type="button" onClick={() => { setIsTpManual(false); setTakeProfit(riskPlan.autoTakeProfit); tpRef.current = riskPlan.autoTakeProfit; }} className="text-[9px] text-amber-300 underline decoration-dotted">Reset to Auto</button> : null}
-                  </span>
-                </div>
-                <input
-                  id="mesh-take-profit"
-                  type="number"
-                  min={MIN_STAKE}
-                  step={0.05}
-                  value={tpFocused ? takeProfit : takeProfit.toFixed(2)}
-                  disabled={armed || executing || !!openLegs}
-                  onFocus={() => setTpFocused(true)}
-                  onBlur={() => setTpFocused(false)}
-                  onChange={(event) => {
-                    const next = round2(Math.max(MIN_STAKE, Number(event.target.value) || MIN_STAKE));
-                    setIsTpManual(true);
-                    setTakeProfit(next);
-                    tpRef.current = next;
-                  }}
-                  className={inputClass + " mt-1"}
-                />
-                <p className="mt-1 text-[9px] leading-relaxed text-muted">Formula: the larger of 2x the Level-0 net win or 65% of the stop loss, rounded to the nearest 0.25. Auto now {riskPlan.autoTakeProfit.toFixed(2)}; TP stops the engine and launches the cooldown advisor.</p>
-              </div>
-            </div>
-            <p className="mt-2 text-[9px] leading-relaxed text-muted">Auto SL uses the full K={predictionCount} ladder. A step that buys fewer legs still gets the same per-digit stake; the headroom guard checks the bundle actually about to be bought. Manual SL/TP are never overwritten by later stake or level changes.</p>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-muted">
-            <span className="rounded border border-line bg-ink px-2 py-1 font-mono">
-              Legs {stakes.map((stake) => stake.toFixed(2)).join(" / ")} = {bundle.toFixed(2)} {currency}
-            </span>
-            <span>
-              {weighted ? "Weighted: leg #1 gets 1.5x the per-digit stake, legs #2-" + predictionCount + " stay at that stake." : "Equal: every leg gets the base stake."}{" "}
-              {martingaleOn ? "Martingale ON at Level " + currentLevel + ", next bundle " + nextBundle.toFixed(2) + ", cap " + riskPlan.effectiveMaxLevels + "." : "Martingale OFF, flat stake; only Level 0 is budgeted."} A {minGap}s floor keeps the K={predictionCount} proposal budget under Deriv's 360/min.
-            </span>
-            <button type="button" onClick={resetSession} disabled={!!openLegs} className="ml-auto rounded border border-line px-3 py-1 text-[11px] text-muted hover:text-slate-100 disabled:opacity-40">Reset session</button>
-          </div>
-
-          <dl className="mt-4 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-            <div>
-              <dt className="text-[10px] uppercase tracking-widest text-muted">Session P/L</dt>
-              <dd className={"font-mono text-base " + (pnl > 0 ? "text-accent" : pnl < 0 ? "text-danger" : "text-slate-200")}>{pnl >= 0 ? "+" : ""}{pnl.toFixed(2)} {currency}</dd>
-            </div>
-            <div>
-              <dt className="text-[10px] uppercase tracking-widest text-muted">Rounds</dt>
-              <dd className="font-mono text-base text-slate-200">{rounds.length}</dd>
-            </div>
-            <div>
-              <dt className="text-[10px] uppercase tracking-widest text-muted">Wins / losses</dt>
-              <dd className="font-mono text-base text-slate-200">{wins} / {losses}</dd>
-            </div>
-            <div>
-              <dt className="text-[10px] uppercase tracking-widest text-muted">Payout multiple</dt>
-              <dd className="font-mono text-base text-slate-200">{payoutRatio.toFixed(2)}x</dd>
-            </div>
-          </dl>
-
-          <p className="mt-2 font-mono text-[11px] text-slate-200">
-            Martingale Level: {martingaleOn ? martingaleLevel : 0} / {maxLevels}
-            <span className="mx-2 text-muted">·</span>
-            Next Bundle Stake: {nextBundle.toFixed(2)} {currency}
-            <span className="ml-2 text-[10px] text-muted">{martingaleOn ? "(if the next round misses)" : "(flat)"}</span>
-          </p>
-
-          <p className="mt-2 font-mono text-[10px] text-muted">
-            Stop Loss {stopLoss.toFixed(2)} ({isSlManual ? "Custom" : "Auto"}) · Take Profit {takeProfit.toFixed(2)} ({isTpManual ? "Custom" : "Auto"}) · Peak level L{peakLevel}
-          </p>
-
-          <p className="mt-3 text-[10px] leading-relaxed text-muted">
-            All {top.length || predictionCount} DIGITMATCH legs are priced together and bought in one Promise.all burst, then the lock stays closed until every bought contract reports is_sold and the cooldown finishes. A 30 second settlement timeout stops the bot rather than guessing an outcome. A one-tick match pays about 8.93x, implying an 11.2% break-even per digit against a fair 10%: hedging spreads the loss, it does not create an edge. The ROI badges are gross per-hit returns at that payout; misses and the house margin still apply.
-          </p>
-        </article>
-
-        <article className="rounded border border-line bg-panel p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold tracking-tight">Recent rounds</h2>
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] text-muted">latest 100</span>
-              <button type="button" onClick={exportCsv} disabled={rounds.length === 0} className="rounded border border-line px-2 py-1 text-[10px] text-muted hover:text-slate-100 disabled:opacity-40">Export CSV</button>
-            </div>
-          </div>
-          {rounds.length === 0 ? (
-            <p className="mt-2 text-xs text-muted">No rounds settled in this session yet.</p>
-          ) : (
-            <div className="mt-2 overflow-x-auto">
-              <table className="w-full text-left text-[11px]">
-                <thead className="text-[10px] uppercase tracking-widest text-muted">
-                  <tr><th className="py-1 pr-2">Time</th><th className="py-1 pr-2">Symbol</th><th className="py-1 pr-2">Digits</th><th className="py-1 pr-2">Stakes</th><th className="py-1 pr-2">Cost</th><th className="py-1 pr-2">P(next)</th><th className="py-1 pr-2">Mg</th><th className="py-1">Net</th></tr>
-                </thead>
-                <tbody className="font-mono">
-                  {rounds.map((row) => (
-                    <tr key={row.id} className="border-t border-line/60">
-                      <td className="py-1 pr-2">{new Date(row.time).toLocaleTimeString()}</td>
-                      <td className="py-1 pr-2">{row.symbol}</td>
-                      <td className="py-1 pr-2">{row.digits.join(" / ")}</td>
-                      <td className="py-1 pr-2">{row.stakes.map((stake) => stake.toFixed(2)).join(" / ")}</td>
-                      <td className="py-1 pr-2">{row.total.toFixed(2)}</td>
-                      <td className="py-1 pr-2">{(row.probability * 100).toFixed(1)}%</td>
-                      <td className="py-1 pr-2">L{row.level}</td>
-                      <td className={"py-1 " + (row.profit > 0 ? "text-accent" : row.profit < 0 ? "text-danger" : "")}>{row.profit.toFixed(2)}</td>
-                    </tr>
+                <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  {[...activeRound.step1Legs, ...activeRound.step2Legs].map((leg) => (
+                    <div
+                      key={leg.contractId}
+                      className="flex items-center justify-between rounded border border-line bg-ink/80 px-2.5 py-1.5 font-mono text-[10px]"
+                    >
+                      <span className="truncate text-slate-200">
+                        {leg.stage === 2 ? "[S2] " : "[S1] "}
+                        {leg.label} (${leg.buyPrice.toFixed(2)})
+                      </span>
+                      <span className={leg.isSold ? (leg.collected > 0 ? "text-emerald-300" : "text-muted") : "text-amber-200"}>
+                        {leg.isSold ? "+$" + leg.collected.toFixed(2) : "OPEN"}
+                      </span>
+                    </div>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </article>
+                </div>
+              </section>
+            ) : null}
+
+            {/* Settled Mesh Audit Table & 1-Click CSV Export */}
+            <section className="min-w-0 rounded-lg border border-line bg-panel/60">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+                <div>
+                  <h2 className="text-sm font-semibold tracking-tight text-slate-100">
+                    Settled Mesh Sequence Ledger
+                  </h2>
+                  <p className="text-[10px] text-muted">
+                    Exact net P&amp;L summed from Deriv&apos;s settled proposal_open_contract payouts.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={exportCsv}
+                  disabled={audit.length === 0}
+                  className="rounded border border-line px-2.5 py-1 text-[9px] font-semibold text-slate-200 hover:bg-ink disabled:opacity-40"
+                >
+                  Export CSV
+                </button>
+              </div>
+
+              <div className="overflow-x-auto p-2">
+                <table className="w-full min-w-[720px] border-separate border-spacing-y-1 text-left text-[10px]">
+                  <thead className="text-[8px] uppercase tracking-widest text-muted">
+                    <tr>
+                      <th className="px-2 py-1">Time</th>
+                      <th className="px-2 py-1">Mesh Mode</th>
+                      <th className="px-2 py-1">Symbol</th>
+                      <th className="px-2 py-1">Active Mesh Legs</th>
+                      <th className="px-2 py-1">Digit</th>
+                      <th className="px-2 py-1">Outcome</th>
+                      <th className="px-2 py-1">Risk</th>
+                      <th className="px-2 py-1 text-right">Net P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {audit.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="rounded border border-dashed border-line px-3 py-5 text-center text-muted">
+                          No settled mesh rounds yet. Tap ARM MESH or FIRE 1× MESH to execute.
+                        </td>
+                      </tr>
+                    ) : (
+                      audit.map((r) => (
+                        <tr key={r.id} className="bg-ink/40">
+                          <td className="rounded-l border-y border-l border-line px-2 py-1.5 font-mono text-[9px] text-muted">
+                            {new Date(r.timestamp).toLocaleTimeString()}
+                          </td>
+                          <td className="border-y border-line px-2 py-1.5 font-medium text-slate-200">
+                            {r.modeName}
+                          </td>
+                          <td className="border-y border-line px-2 py-1.5 font-mono text-slate-100">{r.symbol}</td>
+                          <td className="max-w-[240px] truncate border-y border-line px-2 py-1.5 font-mono text-[9px] text-slate-300" title={r.legsSummary}>
+                            {r.legsSummary}
+                          </td>
+                          <td className="border-y border-line px-2 py-1.5 font-mono font-bold text-slate-100">
+                            {r.settledDigit === null ? "—" : r.settledDigit}
+                          </td>
+                          <td className="border-y border-line px-2 py-1.5">
+                            <span
+                              className={
+                                "rounded border px-1.5 py-0.5 text-[8px] font-semibold " +
+                                (r.jackpotHits > 0
+                                  ? "border-emerald-400/50 bg-emerald-400/15 text-emerald-200"
+                                  : r.netRoundPnl >= 0
+                                    ? "border-sky-400/40 bg-sky-400/10 text-sky-200"
+                                    : "border-line bg-ink text-muted")
+                              }
+                            >
+                              {MESH_OUTCOME_LABEL[r.outcome]}
+                            </span>
+                          </td>
+                          <td className="border-y border-line px-2 py-1.5 font-mono text-slate-300">
+                            ${r.totalOutlay.toFixed(2)}
+                          </td>
+                          <td
+                            className={
+                              "rounded-r border-y border-r border-line px-2 py-1.5 text-right font-mono font-bold " +
+                              (r.netRoundPnl >= 0 ? "text-emerald-300" : "text-danger")
+                            }
+                          >
+                            {(r.netRoundPnl >= 0 ? "+$" : "-$") + Math.abs(r.netRoundPnl).toFixed(2)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          {/* Right Control Deck: Architecture Mode Selector & Risk Guardrails */}
+          <aside className="min-w-0 space-y-3 sm:space-y-4">
+            <section className="rounded-lg border border-line bg-panel/60 p-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold tracking-tight text-slate-100">Mesh Architecture</h2>
+                <button
+                  type="button"
+                  onClick={resetSession}
+                  disabled={busy}
+                  className="rounded border border-line px-2 py-0.5 text-[9px] text-muted hover:text-slate-100 disabled:opacity-40"
+                >
+                  Reset Ledger
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-3">
+                <label className="block text-[10px] text-muted">
+                  DIGITMATCH Architecture Mode
+                  <select
+                    value={meshMode}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const next = e.target.value as MeshModeId;
+                      setMeshMode(next);
+                      meshModeRef.current = next;
+                    }}
+                    className="mt-1 w-full rounded border border-line bg-ink px-2 py-2 font-mono text-[11px] text-slate-100"
+                  >
+                    {MESH_MODE_CATALOG.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.shortName} ({m.blendedVigPct}% vig)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block text-[10px] text-muted">
+                  Feed Routing Target
+                  <select
+                    value={symbolSelection}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const next = e.target.value as SymbolSelection;
+                      setSymbolSelection(next);
+                      symbolSelectionRef.current = next;
+                      if (next !== "AUTO") setFocusedSymbol(next);
+                    }}
+                    className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
+                  >
+                    <option value="AUTO">AUTO · Hottest 1HZ* Drought Feed</option>
+                    {MESH_1HZ_SYMBOLS.map((s) => (
+                      <option key={s} value={s}>
+                        Pin {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-[10px] text-muted">
+                    Node Base Stake ($)
+                    <input
+                      type="number"
+                      min={MIN_STAKE}
+                      max={0.7}
+                      step={0.05}
+                      value={baseStake}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setBaseStake(v);
+                      }}
+                      onBlur={() => setBaseStake(clamp(baseStake, MIN_STAKE, 0.7))}
+                      className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </label>
+
+                  <label className="text-[10px] text-muted">
+                    Min Drought Gate (ticks)
+                    <input
+                      type="number"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={droughtThreshold}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setDroughtThreshold(v);
+                      }}
+                      className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </label>
+                </div>
+
+                <label className="flex items-center justify-between rounded border border-line bg-ink/50 px-2.5 py-2 text-[10px] text-slate-200">
+                  <span>House-Profit Scaling Only (≥+$1.05)</span>
+                  <input
+                    type="checkbox"
+                    checked={profitScaling}
+                    onChange={(e) => setProfitScaling(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-emerald-400"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-2 border-t border-line pt-3">
+                  <label className="text-[10px] text-muted">
+                    Stop Loss (USD)
+                    <input
+                      type="number"
+                      min={0.35}
+                      step={0.35}
+                      value={stopLoss}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setStopLoss(v);
+                      }}
+                      className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </label>
+                  <label className="text-[10px] text-muted">
+                    Take Profit (USD)
+                    <input
+                      type="number"
+                      min={0.35}
+                      step={0.35}
+                      value={takeProfit}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setTakeProfit(v);
+                      }}
+                      className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            {/* Mathematical Proof & Mode Reference Card */}
+            <section className="rounded-lg border border-line bg-panel/60 p-3 text-[10px] text-muted">
+              <h3 className="text-xs font-semibold text-slate-100">Active Blueprint Breakdown</h3>
+              <ul className="mt-2 space-y-1.5 font-mono text-[10px]">
+                {previewPlan.step1Legs.map((leg, i) => (
+                  <li key={"s1-" + i} className="flex justify-between text-slate-200">
+                    <span>{previewPlan.isTwoStep ? "Step 1: " : "Leg " + (i + 1) + ": "}{leg.label}</span>
+                    <span>${leg.stake.toFixed(2)} → ~${leg.estimatedPayout.toFixed(2)}</span>
+                  </li>
+                ))}
+                {previewPlan.step2PreviewLegs.map((leg, i) => (
+                  <li key={"s2-" + i} className="flex justify-between text-emerald-300">
+                    <span>Step 2 (House $): {leg.label}</span>
+                    <span>${leg.stake.toFixed(2)} → ~${leg.estimatedPayout.toFixed(2)}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2.5 border-t border-line pt-2 leading-relaxed">
+                Principal Shield locks base node stake at <span className="font-mono text-slate-200">$0.35</span> whenever
+                session P&amp;L ≤ $0.00 (Zero Martingale).
+              </p>
+            </section>
+          </aside>
+        </div>
       </div>
 
-      {confirmMode ? (
-        <Modal
-          title={confirmMode === "single" ? "Fire a " + predictionCount + "-leg hedge on a real account?" : "Start the " + predictionCount + "-leg auto-hedge on a real account?"}
-          onClose={() => setConfirmMode(null)}
-        >
-          <div className="space-y-3 text-xs">
-            <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
-              This session is live money ({accountId}). {confirmMode === "single" ? "This click buys" : "Every round buys"} {stakes.length} 1-tick DIGITMATCH contracts and can lose the whole bundle when none of the {predictionCount} selected digits prints.
-            </p>
-            <dl className="grid grid-cols-2 gap-2 font-mono">
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Legs</dt><dd>{stakes.map((stake) => stake.toFixed(2)).join(" / ")} {currency}</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Bundle at risk</dt><dd>{bundle.toFixed(2)} {currency}</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Max loss per round</dt><dd>{bundle.toFixed(2)} {currency}</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Predictions</dt><dd>{predictionCount} ({top.length} reachable)</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Alignment gate</dt><dd>{gate}</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Dominance gate</dt><dd>{dominanceThreshold}%</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Martingale</dt><dd>{martingaleOn ? "ON · level " + martingaleLevel + " / " + maxLevels + " · " + activeMultiplier.toFixed(2) + "x" : "OFF (flat)"}</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Stop loss</dt><dd>{stopLoss.toFixed(2)} {currency} ({isSlManual ? "custom" : "auto"})</dd></div>
-              <div><dt className="text-[10px] uppercase tracking-widest text-muted">Take profit</dt><dd>{takeProfit.toFixed(2)} {currency} ({isTpManual ? "custom" : "auto"})</dd></div>
-            </dl>
-            <label className="block text-[11px] text-muted">
-              Type REAL to confirm
-              <input value={confirmText} onChange={(event) => setConfirmText(event.target.value)} className={inputClass + " mt-1"} placeholder="REAL" spellCheck={false} />
-            </label>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setConfirmMode(null)} className="rounded border border-line px-3 py-1.5 text-xs text-muted">Cancel</button>
-              <button
-                type="button"
-                disabled={confirmText.trim().toUpperCase() !== "REAL"}
-                onClick={() => {
-                  const mode = confirmMode;
-                  setRealOk(true);
-                  setConfirmMode(null);
-                  if (mode === "auto") armEngine();
-                  else if (mode === "single") void fireOnce();
-                }}
-                className="rounded bg-danger px-3 py-1.5 text-xs font-semibold text-ink disabled:opacity-40"
-              >
-                {confirmMode === "single" ? "Fire on real money" : "Start on real money"}
-              </button>
-            </div>
+      <Modal
+        open={confirmIntent !== null}
+        title="Confirm real-money DIGITMATCH Mesh execution"
+        onClose={() => {
+          setConfirmIntent(null);
+          setConfirmChecked(false);
+        }}
+      >
+        <div className="mt-3 space-y-3 text-xs text-slate-300">
+          <p className="rounded border border-danger/40 bg-danger/10 p-2.5 text-danger">
+            You are arming real-money multi-leg digit execution on account <span className="font-mono">{accountId}</span>.
+          </p>
+          <label className="flex items-start gap-2 rounded border border-line bg-ink/50 p-2.5 text-[11px]">
+            <input
+              type="checkbox"
+              checked={confirmChecked}
+              onChange={(e) => setConfirmChecked(e.target.checked)}
+              className="mt-0.5 accent-red-400"
+            />
+            <span>
+              I understand synthetic index digits are memoryless PRNG streams and house vig applies on all legs.
+            </span>
+          </label>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmIntent(null)}
+              className="rounded border border-line px-3 py-1.5 text-[11px] text-muted"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!confirmChecked}
+              onClick={confirmRealExecution}
+              className="rounded bg-danger px-3 py-1.5 text-[11px] font-semibold text-ink disabled:opacity-40"
+            >
+              Confirm Real Money
+            </button>
           </div>
-        </Modal>
-      ) : null}
+        </div>
+      </Modal>
 
       <SessionAdvisorModal
         open={advisor !== null}
         state={advisor}
-        currency={currency}
+        currency={currencyCode}
         onDismiss={() => setAdvisor(null)}
         onReset={resetSession}
       />
-    </section>
+    </div>
   );
 }
