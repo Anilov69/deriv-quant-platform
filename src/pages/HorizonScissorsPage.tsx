@@ -2210,7 +2210,7 @@ export default function HorizonScissorsPage({
                 </div>
 
                 <label className="block text-[10px] text-muted">
-                  Auto entry score floor (% of outlay + skew)
+                  Auto entry alpha floor (% vs spread baseline)
                   <input
                     type="number"
                     min={-10}

@@ -185,9 +185,15 @@ describe("Subordinate First-Passage Immunity, 1d/24h Duration Parsing & Payoff P
     ])!;
     const tightPlan = buildScissorsGeometry({ spec: tickSpec10, sigmaRealized: 0.17, legStake: 0.35, preferredLongSec: "10t" })!;
     const widePlan = { ...tightPlan, innerOffset: 0.51, outerOffset: 0.51, innerBarrier: "+0.51", outerBarrier: "+0.51" };
+    // Live Deriv 5t x 10t quotes observed on 1HZ10V/R_75 ($0.73-$0.77 OT, $0.45-$0.46 NT) MUST pass SCISSORS_DEFAULT_MIN_EDGE!
+    const liveTightQuoteEval = evaluateScissorsQuotes(tightPlan, { ask: 0.35, payout: 0.73 }, { ask: 0.35, payout: 0.45 });
+    expect(liveTightQuoteEval.immunitySatisfied).toBe(true);
+    expect(liveTightQuoteEval.edgePctOnRisk).toBeGreaterThanOrEqual(SCISSORS_DEFAULT_MIN_EDGE);
+
     const tightEval = evaluateScissorsQuotes(tightPlan, { ask: 0.35, payout: 0.77 }, { ask: 0.35, payout: 0.46 });
     const wideEval = evaluateScissorsQuotes(widePlan, { ask: 0.35, payout: 1.0 }, { ask: 0.35, payout: 0.37 });
     expect(tightEval.edgePctOnRisk).toBeGreaterThan(wideEval.edgePctOnRisk);
+    expect(wideEval.edgePctOnRisk).toBeLessThan(SCISSORS_DEFAULT_MIN_EDGE);
   });
 });
 

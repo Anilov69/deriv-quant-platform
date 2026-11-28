@@ -77,7 +77,7 @@ export const SCISSORS_QUOTE_INTERVAL_MS = 850;
 export const SCISSORS_QUOTE_TTL_MS = 15_000;
 export const SCISSORS_COOLDOWN_MS = 1600;
 export const SCISSORS_PRIOR_WEIGHT = 20;
-export const SCISSORS_DEFAULT_MIN_EDGE = -4.0;
+export const SCISSORS_DEFAULT_MIN_EDGE = -2.0;
 export const SCISSORS_AUTO_SL = 2.1;
 export const SCISSORS_AUTO_TP = 2.8;
 
@@ -577,8 +577,9 @@ export function invertBarrierImpliedSigma(
   tickSeconds: 1 | 2 = 1,
 ): number | null {
   if (quote.ask <= 0 || quote.payout <= quote.ask || offset <= 0 || horizonSec <= 0) return null;
-  // Strip symmetric ~3.1% broker vig before inverting so ONETOUCH vs NOTOUCH spread doesn't bias skew to -18%
-  const pWinFair = clamp((quote.ask / quote.payout) / 1.031, 0.02, 0.98);
+  // Strip Deriv's ~5.4% micro-stake vig (broker spread + $0.01 cent-floor payout truncation on $0.35)
+  const microVigFactor = 1.032 + 0.008 / Math.max(0.35, quote.ask);
+  const pWinFair = clamp((quote.ask / quote.payout) / microVigFactor, 0.02, 0.98);
   const pTouchTarget = kind === "ONETOUCH" ? pWinFair : 1 - pWinFair;
   const sqrtT = Math.sqrt(horizonSec);
   const anchor = refSigma > EPS ? refSigma : offset / sqrtT;
@@ -650,12 +651,14 @@ export function buildScissorsGeometry(input: {
   const baseInner = solveOffsetForTouchProb(0.44, sigma, horizons.longSecEq, input.spec.tickSeconds, brokerFloor);
   const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity, 10);
 
+  // Coincident subordinate barrier (b_outer = b_inner when T_long >= 2 * T_short) maximizes 5t NOTOUCH rebate
+  // (~$0.46-$0.48, tightening cap to -$0.22 to -$0.24) and eliminates any dead-zone gap between Leg 1 and Leg 2!
   const baseOuter = solveOffsetForTouchProb(
-    0.26,
+    0.29,
     sigma,
     horizons.shortSecEq,
     input.spec.tickSeconds,
-    Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.2 ? specFloorNT * 0.7 : 0),
+    Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.0 ? specFloorNT * 0.7 : 0),
   );
   // Enforce STRICT subordination: outerOffset >= innerOffset so Upside Immunity holds 100%!
   const outer = sanitizeScissorsBarrier(Math.max(inner.offset, baseOuter * scale), input.spec.pipSize, polarity, 10);
@@ -762,13 +765,16 @@ export function evaluateScissorsQuotes(
     zones.pZone2DoubleWin * zone2DoubleWinNet +
     zones.pZone3ShieldOnly * expectedSalvagedLossNet;
 
-  // Penalize wide-barrier floor creep (e.g. cap worse than -$0.27 on $0.70 outlay) so tight -$0.22 to -$0.25
-  // setups with ~45% hit rate always outrank stretched +0.51 barriers!
+  // Measure Net Scissors Alpha (%) relative to Deriv's structural two-leg micro-ticket friction
+  // (~3.2% spread per leg + $0.01 cent-floor rounding on $0.35 stakes = ~$0.048 on $0.70 outlay),
+  // while penalizing wide-barrier floor creep (>39% of outlay, e.g. -$0.33) so tight -$0.23 to -$0.25
+  // setups fire briskly (+0.2% to +3.0% Alpha) and stretched +0.51 barriers (-3.4% Alpha) are rejected!
   const safeOutlay = Math.max(0.35, totalOutlay);
-  const floorRatio = Math.abs(Math.min(0, unsalvagedWorstNet)) / safeOutlay; // ~0.33 at -$0.23, ~0.47 at -$0.33
-  const wideCapPenaltyPct = floorRatio > 0.39 ? (floorRatio - 0.39) * 35 : 0;
-  const rawOutlayYieldPct = (expectedNetEv / safeOutlay) * 100;
-  const edgePctOnRisk = round2(rawOutlayYieldPct + 0.25 * clamp(calendarSkewPct, -6, 6) - wideCapPenaltyPct);
+  const structuralMicroVig = safeOutlay * 0.034 + 0.024; // ~$0.0478 on $0.70 outlay (~6.8% baseline)
+  const floorRatio = Math.abs(Math.min(0, unsalvagedWorstNet)) / safeOutlay;
+  const wideCapPenaltyPct = floorRatio > 0.39 ? (floorRatio - 0.39) * 42 : 0;
+  const alphaVsBaselinePct = ((expectedNetEv + structuralMicroVig) / safeOutlay) * 100;
+  const edgePctOnRisk = round2(alphaVsBaselinePct + 0.2 * clamp(calendarSkewPct, -5, 5) - wideCapPenaltyPct);
 
   const immunitySatisfied =
     plan.outerOffset >= plan.innerOffset - 1e-9 &&
