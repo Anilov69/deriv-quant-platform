@@ -1,20 +1,30 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ContractOffer, Tick } from "@/deriv";
+import QuantDeskPage from "@/pages/QuantDeskPage";
 import {
   QUANT_AUTO_STOP_LOSS,
   QUANT_AUTO_TAKE_PROFIT,
+  bayesianShrunkVolatility,
+  buildMultiHorizonCandidates,
   buildQuantTradePlan,
   classifyQuantRegime,
   computeQuantFeatures,
+  computeQuantGreeks,
+  corridorStayProbability,
   edgeDriftBreaker,
   estimateQuantRealizedProbability,
   extractQuantCapabilities,
   formatQuantDuration,
+  invertImpliedVolatility,
+  quantAutoStopLoss,
+  quantAutoTakeProfit,
   quantKellyFraction,
   quantQuoteMetrics,
   quantStakeCap,
-  quantAutoStopLoss,
-  quantAutoTakeProfit,
+  sanitizeDualBarriers,
+  sanitizeSingleBarrier,
   shouldHarvest,
   sizeQuantStake,
   type QuantCapabilities,
@@ -77,6 +87,30 @@ function capabilities(): QuantCapabilities {
     offer("PUT", "1t", "10t"),
   ]);
 }
+
+describe("QuantDeskPage runtime SSR render check", () => {
+  it("renders cleanly without any TDZ or canvas runtime error", () => {
+    const html = renderToStaticMarkup(
+      createElement(QuantDeskPage, {
+        sessionRef: { current: null },
+        connected: false,
+        accounts: [{ id: "VRTC9999", currency: "USD", kind: "demo", label: "Demo" }],
+        accountId: "VRTC9999",
+        accountKind: "demo",
+        balance: 13.0,
+        currency: "USD",
+        onConnect: () => undefined,
+        onAccountChange: () => undefined,
+        onNotice: () => undefined,
+        bindContractListener: () => undefined,
+        bindNavigationGuard: () => undefined,
+      }),
+    );
+    expect(html).toContain("THE QUANT DESK");
+    expect(html).toContain("Stochastic Probability Cone");
+    expect(html).toContain("Auto-Horizon Optimizer");
+  });
+});
 
 describe("quant feature extractor", () => {
   it("computes all four features over a rolling 150-tick window", () => {
@@ -142,11 +176,18 @@ describe("Bayesian regime router", () => {
     expect(signal?.preferredContracts).toEqual(["NOTOUCH", "PUT"]);
   });
 
-  it("routes expansion after compression to ONETOUCH in the impulse direction", () => {
+  it("routes expansion after compression or 3-tick breakout impulse to ONETOUCH", () => {
     const signal = classifyQuantRegime(features({ priorAtrRatio: 0.6, impulseVsAtr: 3.2, impulse: 0.8, atrRatio: 1, hurst: 0.5 }), "1HZ50V");
     expect(signal?.regime).toBe(4);
     expect(signal?.contract).toBe("ONETOUCH");
     expect(signal?.direction).toBe(1);
+
+    const impulse3Sig = classifyQuantRegime(
+      features({ impulse3: -0.9, impulse3VsAtr: 1.85, efficiency3: 0.82, atrRatio: 1.05, hurst: 0.5 }),
+      "1HZ75V",
+    );
+    expect(impulse3Sig?.regime).toBe(4);
+    expect(impulse3Sig?.direction).toBe(-1);
   });
 
   it("does not classify before a full 100-tick Hurst window", () => {
@@ -154,25 +195,69 @@ describe("Bayesian regime router", () => {
   });
 });
 
-describe("contract capability router", () => {
-  it("extracts the fastest valid duration and default barrier for each weapon", () => {
+describe("contract capability router & multi-horizon solver", () => {
+  it("extracts fastest valid duration plus multi-unit windows across NOTOUCH, RANGE, UPORDOWN", () => {
     const caps = extractQuantCapabilities([
       offer("CALL", "5t", "10t"),
       offer("CALL", "1t", "3t"),
       offer("NOTOUCH", "1m", "3m", "-0.40"),
       offer("NOTOUCH", "5s", "30s", "+0.20"),
+      offer("RANGE", "5t", "20t", "+0.50"),
+      offer("UPORDOWN", "5t", "15t", "+0.40"),
     ]);
     expect(caps.CALL?.duration).toEqual({ value: 1, unit: "t" });
     expect(caps.CALL?.maxDuration.value).toBe(10);
     expect(caps.NOTOUCH?.duration).toEqual({ value: 5, unit: "s" });
     expect(caps.NOTOUCH?.barrierOffset).toBeCloseTo(0.2, 6);
+    expect(caps.RANGE?.windows?.t?.max).toBe(20);
+    expect(caps.UPORDOWN?.windows?.t?.min).toBe(5);
     expect(caps.PUT).toBeUndefined();
+  });
+
+  it("generates 12t/15t/15s quiet theta candidates and 5t/8t gamma breakout candidates", () => {
+    const multiCaps = extractQuantCapabilities([
+      offer("NOTOUCH", "5t", "20t", "+0.45"),
+      offer("NOTOUCH", "15s", "60s", "+0.80"),
+      offer("RANGE", "5t", "20t", "+0.55"),
+      offer("ONETOUCH", "5t", "15t", "+0.35"),
+      offer("UPORDOWN", "5t", "15t", "+0.40"),
+    ]);
+    const history = makeTicks(Array.from({ length: 150 }, (_, idx) => 1000 + (idx % 2 === 0 ? 0.08 : -0.08)));
+    const vacSig = classifyQuantRegime(features({ atrRatio: 0.58, hurst: 0.36, atr15: 0.15 }), "1HZ100V")!;
+    const vacCandidates = buildMultiHorizonCandidates({
+      symbol: "1HZ100V",
+      features: features({ atrRatio: 0.58, hurst: 0.36, atr15: 0.15 }),
+      signal: vacSig,
+      capabilities: multiCaps,
+      history,
+      horizonMode: "auto",
+    });
+    expect(vacCandidates.length).toBeGreaterThanOrEqual(2);
+    expect(vacCandidates[0].duration).toBe(12);
+    expect(vacCandidates.some((c) => c.contract === "RANGE" && c.barrier2 !== null)).toBe(true);
+
+    const locked15s = buildMultiHorizonCandidates({
+      symbol: "1HZ100V",
+      features: features({ atrRatio: 0.58, hurst: 0.36, atr15: 0.15 }),
+      signal: vacSig,
+      capabilities: multiCaps,
+      history,
+      horizonMode: "15s",
+    });
+    expect(locked15s[0]?.duration).toBe(15);
+    expect(locked15s[0]?.unit).toBe("s");
   });
 
   it("ignores an absolute contracts_for barrier instead of asking for a huge move", () => {
     const absolute = extractQuantCapabilities([offer("NOTOUCH", "1t", "10t", "+1234.50")]);
     const signal = classifyQuantRegime(features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }), "1HZ100V");
-    const plan = buildQuantTradePlan({ symbol: "1HZ100V", features: features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }), signal: signal!, capabilities: absolute, history: makeTicks([1000, 1000]) });
+    const plan = buildQuantTradePlan({
+      symbol: "1HZ100V",
+      features: features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }),
+      signal: signal!,
+      capabilities: absolute,
+      history: makeTicks([1000, 1000]),
+    });
     expect(plan?.barrier).toBe("+0.10");
   });
 
@@ -181,7 +266,13 @@ describe("contract capability router", () => {
     const history = makeTicks(sparks);
     const signal = classifyQuantRegime(features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }), "1HZ100V");
     expect(signal).not.toBeNull();
-    const plan = buildQuantTradePlan({ symbol: "1HZ100V", features: features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }), signal: signal!, capabilities: capabilities(), history });
+    const plan = buildQuantTradePlan({
+      symbol: "1HZ100V",
+      features: features({ atrRatio: 0.5, hurst: 0.3, atr15: 0.1 }),
+      signal: signal!,
+      capabilities: capabilities(),
+      history,
+    });
     expect(plan?.contract).toBe("NOTOUCH");
     expect(plan?.duration).toBe(10);
     expect(plan?.unit).toBe("t");
@@ -193,7 +284,13 @@ describe("contract capability router", () => {
   it("forces the locked-drift weapon onto the 5-tick horizon", () => {
     const history = makeTicks(Array.from({ length: 150 }, (_, index) => 1000 + index * 0.1));
     const signal = classifyQuantRegime(features({ efficiency30: 0.8, hurst: 0.7, change30: 4 }), "1HZ50V");
-    const plan = buildQuantTradePlan({ symbol: "1HZ50V", features: features({ efficiency30: 0.8, hurst: 0.7, change30: 4 }), signal: signal!, capabilities: capabilities(), history });
+    const plan = buildQuantTradePlan({
+      symbol: "1HZ50V",
+      features: features({ efficiency30: 0.8, hurst: 0.7, change30: 4 }),
+      signal: signal!,
+      capabilities: capabilities(),
+      history,
+    });
     expect(plan?.duration).toBe(5);
     expect(plan?.unit).toBe("t");
     expect(plan?.barrier).toBeNull();
@@ -202,15 +299,77 @@ describe("contract capability router", () => {
   it("returns null when the routed weapon is not in contracts_for", () => {
     const noTouch = extractQuantCapabilities([offer("CALL", "1t", "5t")]);
     const signal: QuantRegimeSignal = {
-      regime: 1, key: "vacuum", label: "VOLATILITY VACUUM", contract: "NOTOUCH",
-      preferredContracts: ["NOTOUCH"], direction: 0, posterior: 0.9, condition: "test",
+      regime: 1,
+      key: "vacuum",
+      label: "VOLATILITY VACUUM",
+      contract: "NOTOUCH",
+      preferredContracts: ["NOTOUCH"],
+      direction: 0,
+      posterior: 0.9,
+      condition: "test",
     };
-    const plan = buildQuantTradePlan({ symbol: "1HZ100V", features: features(), signal, capabilities: noTouch, history: makeTicks([1000, 1001]) });
+    const plan = buildQuantTradePlan({
+      symbol: "1HZ100V",
+      features: features(),
+      signal,
+      capabilities: noTouch,
+      history: makeTicks([1000, 1001]),
+    });
     expect(plan).toBeNull();
   });
 });
 
-describe("implied vs realized edge", () => {
+describe("implied vol inversion, Bayesian shrinkage, barrier hygiene, and discrete Greeks", () => {
+  it("inverts implied volatility accurately across NOTOUCH, ONETOUCH, and RANGE", () => {
+    const trueSigma = 0.25;
+    const T = 12;
+    const offset = 1.1;
+    const stayP = corridorStayProbability(trueSigma, T, offset);
+    const recoveredRangeVol = invertImpliedVolatility("RANGE", stayP, T, offset, 0.2);
+    expect(recoveredRangeVol).not.toBeNull();
+    expect(recoveredRangeVol!).toBeCloseTo(trueSigma, 3);
+
+    const recoveredNoTouch = invertImpliedVolatility("NOTOUCH", 0.72, 10, 0.8, 0.2);
+    expect(recoveredNoTouch).toBeGreaterThan(0);
+  });
+
+  it("shrinks finite-sample quiet streaks toward the nominal anchor with N_0 = 20", () => {
+    const history = [
+      ...Array.from({ length: 125 }, (_, i) => 1000 + (i % 2 === 0 ? 0.25 : -0.25)),
+      ...Array.from({ length: 25 }, () => 1000),
+    ];
+    const vol = bayesianShrunkVolatility(history, "1HZ100V", 20);
+    expect(vol.sigmaFast).toBeLessThan(0.05);
+    expect(vol.sigmaRealized).toBeGreaterThan(0.15); // protected by N_0=20 prior weight!
+  });
+
+  it("enforces >= 20*pipSize barrier hygiene and prevents malformed double signs", () => {
+    expect(sanitizeSingleBarrier("-+0.42", 0.01, "-", true).barrier).toBe("-0.42");
+    expect(sanitizeSingleBarrier("0.05", 0.01, "+", true).barrier).toBe("+0.20");
+    expect(sanitizeDualBarriers("-+0.12", 0.01)).toEqual({
+      barrier: "+0.20",
+      barrier2: "-0.20",
+      offset: 0.2,
+    });
+  });
+
+  it("computes positive Theta on NOTOUCH inside corridor and standardized barrier distance", () => {
+    const greeks = computeQuantGreeks({
+      kind: "NOTOUCH",
+      spot: 1000,
+      entrySpot: 1000,
+      barrierOffset: 0.8,
+      direction: 1,
+      sigmaRealized: 0.2,
+      sigmaImplied: 0.24,
+      remainingTicks: 12,
+      payout: 0.7,
+      pipSize: 0.01,
+    });
+    expect(greeks.thetaPerTick).toBeGreaterThan(0);
+    expect(greeks.barrierSigmaDist).toBeCloseTo(0.8 / (0.2 * Math.sqrt(12)), 1);
+  });
+
   it("uses ask / payout for implied probability and the exact positive-EV formula", () => {
     const metrics = quantQuoteMetrics({ ask: 0.35, payout: 0.7 }, 0.6);
     expect(metrics.pImplied).toBeCloseTo(0.5, 8);
@@ -219,14 +378,48 @@ describe("implied vs realized edge", () => {
 
   it("reports a negative edge when realized probability is below implied", () => {
     const metrics = quantQuoteMetrics({ ask: 0.35, payout: 0.7 }, 0.4);
+    expect(metrics.pImplied).toBeCloseTo(0.5, 8);
     expect(metrics.evPct).toBeCloseTo(-20, 8);
   });
 });
 
-describe("fractional Kelly sizing", () => {
+describe("Principal Shield & Quarter-Kelly sizing", () => {
   it("computes the full Kelly fraction and applies one quarter", () => {
     expect(quantKellyFraction(0.6, 0.7, 0.35)).toBeCloseTo(0.2, 8);
     expect(sizeQuantStake({ mode: "kelly", balance: 100, quote: { ask: 0.35, payout: 0.7 }, pRealized: 0.6, fixedStake: 0.35 })).toBe(1.5);
+  });
+
+  it("enforces $0.35 Principal Shield when sessionPnl <= 0 and unlocks Quarter-Kelly at >= +$0.50", () => {
+    expect(
+      sizeQuantStake({
+        mode: "kelly",
+        balance: 13,
+        quote: { ask: 0.35, payout: 0.75 },
+        pRealized: 0.68,
+        fixedStake: 1.0,
+        sessionPnl: 0,
+      }),
+    ).toBe(0.35);
+    expect(
+      sizeQuantStake({
+        mode: "kelly",
+        balance: 13,
+        quote: { ask: 0.35, payout: 0.75 },
+        pRealized: 0.68,
+        fixedStake: 1.0,
+        sessionPnl: -0.7,
+      }),
+    ).toBe(0.35);
+    expect(
+      sizeQuantStake({
+        mode: "kelly",
+        balance: 13,
+        quote: { ask: 0.35, payout: 0.75 },
+        pRealized: 0.68,
+        fixedStake: 0.35,
+        sessionPnl: 1.2,
+      }),
+    ).toBeGreaterThan(0.35);
   });
 
   it("clamps a negative Kelly edge to the minimum stake", () => {
@@ -243,14 +436,33 @@ describe("fractional Kelly sizing", () => {
   });
 });
 
-describe("early-exit and session guards", () => {
-  it("harvests only after the capture target and four-cent floor", () => {
+describe("asymmetric early-exit, Trailing Peak-Floor Lock, and final-tick guards", () => {
+  it("harvests NOTOUCH/RANGE after capture target and blocks sells at remainingTicks <= 1 or remainingSeconds <= 2", () => {
     const base = { enabled: true, targetCapturePct: 65, buyPrice: 0.35, payout: 1, isValidToSell: true, isSold: false };
     expect(shouldHarvest({ ...base, bidPrice: 0.8 })).toBe(true);
     expect(shouldHarvest({ ...base, bidPrice: 0.7 })).toBe(false);
+    expect(shouldHarvest({ ...base, bidPrice: 0.85, remainingTicks: 1 })).toBe(false);
+    expect(shouldHarvest({ ...base, bidPrice: 0.85, remainingSeconds: 2 })).toBe(false);
     expect(shouldHarvest({ ...base, enabled: false, bidPrice: 0.9 })).toBe(false);
     expect(shouldHarvest({ ...base, isValidToSell: false, bidPrice: 0.9 })).toBe(false);
     expect(shouldHarvest({ ...base, buyPrice: 0.35, payout: 0.39, bidPrice: 0.38, targetCapturePct: 10 })).toBe(false);
+  });
+
+  it("lets ONETOUCH/UPORDOWN runners climb past +35% and harvests on pullback to 78% of peak", () => {
+    const breakout = {
+      enabled: true,
+      targetCapturePct: 62,
+      buyPrice: 0.35,
+      payout: 1.35, // maxNetProfit = 1.00
+      isValidToSell: true,
+      isSold: false,
+      contract: "ONETOUCH" as const,
+      remainingTicks: 4,
+    };
+    // Climbing runner at +55% profit (peak = 0.55): do NOT clip early!
+    expect(shouldHarvest({ ...breakout, bidPrice: 0.9, peakBidProfit: 0.55 })).toBe(false);
+    // Pullback from +55% peak down to +40% (<= 0.55 * 0.78 = 0.429): lock profit!
+    expect(shouldHarvest({ ...breakout, bidPrice: 0.75, peakBidProfit: 0.55 })).toBe(true);
   });
 
   it("keeps the spec's $2.10 auto stop and $3.00 auto target", () => {
@@ -270,7 +482,13 @@ describe("early-exit and session guards", () => {
   it("formats the routed duration and clamps realized probabilities", () => {
     expect(formatQuantDuration(5, "t")).toBe("5t");
     const value = estimateQuantRealizedProbability({
-      kind: "NOTOUCH", regime: 1, direction: 0, history: makeTicks([1000]), duration: 1, unit: "t", barrierOffset: 0.5,
+      kind: "NOTOUCH",
+      regime: 1,
+      direction: 0,
+      history: makeTicks([1000]),
+      duration: 1,
+      unit: "t",
+      barrierOffset: 0.5,
       features: features(),
     });
     expect(value).toBe(0.6);
