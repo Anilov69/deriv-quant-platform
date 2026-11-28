@@ -118,6 +118,8 @@ interface BurstLeg {
   contract: LegRequest["contract"];
   barrier: string;
   symbol: string;
+  collected: number;
+  settledPayload?: ContractPayload;
 }
 
 interface ActiveBurst {
@@ -167,6 +169,8 @@ interface ContractPayload {
   is_sold?: unknown;
   profit?: unknown;
   status?: unknown;
+  sell_price?: unknown;
+  payout?: unknown;
 }
 
 interface SettlementWaiter {
@@ -278,7 +282,7 @@ function crossMomentumTarget(symbols: readonly string[], cards: Record<string, C
   const decimals = card?.decimals ?? 2;
   const pipSize = Number((10 ** -decimals).toFixed(decimals));
   const atr15 = bestAtr15 > 0 ? bestAtr15 : Math.max(pipSize * 20, quotesAtr15(cache[bestSymbol] ?? []));
-  const offset = Math.max(pipSize * 20, atr15 * 1.8);
+  const offset = Math.max(pipSize * 25, atr15 * 2.0);
   return { symbol: bestSymbol, atr15, direction: bestDirection, offset, decimals };
 }
 
@@ -501,14 +505,18 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       let net = round2(current.legs.reduce((sum, leg) => sum + leg.profit, 0));
       if (current.mode === "cross_physics_smash") {
         const step2Legs = current.legs.filter((leg) => leg.step === 2);
-        net = round2(step2Legs.reduce((sum, leg) => sum + leg.payout - leg.stake, 0) - current.baseStake);
+        net = round2(step2Legs.reduce((sum, leg) => sum + (leg.status === "won" ? leg.collected : 0), 0) - current.baseStake);
       }
       const stepResults: StepResult[] = ["-", "-", "-"];
       for (let step = 1; step <= 3; step += 1) {
         const stepLegs = current.legs.filter((leg) => leg.step === step);
         if (stepLegs.length === 0) continue;
         const wins = stepLegs.filter((leg) => leg.status === "won").length;
-        stepResults[step - 1] = wins === stepLegs.length ? "WIN" : wins === 0 ? "LOSS" : "PARTIAL";
+        if (current.mode === "cross_physics_smash" && step === 2) {
+          stepResults[1] = wins === 2 ? "WIN" : wins === 1 ? "PARTIAL" : "LOSS";
+        } else {
+          stepResults[step - 1] = wins === stepLegs.length ? "WIN" : wins === 0 ? "LOSS" : "PARTIAL";
+        }
       }
       if (outcome === "ROLL_ABORTED" && stepResults[current.step - 1] === "-") stepResults[current.step - 1] = "ABORT";
       const first = current.legs.find((leg) => leg.step === 1);
@@ -519,7 +527,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         step1MissesRef.current += 1;
         setStep1Misses(step1MissesRef.current);
       }
-      peakStepRef.current = Math.max(peakStepRef.current, Math.max(current.step, current.legs.length));
+      peakStepRef.current = Math.min(current.totalSteps, Math.max(peakStepRef.current, Math.max(current.step, current.legs.length)));
       setPeakStep(peakStepRef.current);
       pnlRef.current = round2(pnlRef.current + net);
       setPnl(pnlRef.current);
@@ -638,7 +646,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
       current = { ...current, step, stepStake: outlay, stepPayout: 0 };
       burstRef.current = current;
       setBurst(current);
-      peakStepRef.current = Math.max(peakStepRef.current, step);
+      peakStepRef.current = Math.min(base.totalSteps, Math.max(peakStepRef.current, step));
       setPeakStep(peakStepRef.current);
       setPhase("BURST LOCKED ON " + symbol + " · STEP " + step + " OF " + current.totalSteps + " - requesting quote");
 
@@ -658,6 +666,14 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         let quote;
         try {
           quote = await session.quote(payload as never);
+          if (request.contract === "ONETOUCH" && Number(quote.payout) < request.stake * 2.60 && typeof payload.barrier === "string") {
+            const parsed = Number.parseFloat(payload.barrier);
+            if (Number.isFinite(parsed)) {
+              const decimals = cardsRef.current[String(payload.symbol)]?.decimals ?? 2;
+              payload.barrier = formatBarrierOffset(Math.abs(parsed) * 1.45, decimals, parsed >= 0 ? 1 : -1);
+              quote = await session.quote(payload as never);
+            }
+          }
         } catch (error) {
           if (request.contract === "ONETOUCH" && /away from the spot/i.test(errorText(error)) && typeof payload.barrier === "string") {
             const parsed = Number.parseFloat(payload.barrier);
@@ -700,6 +716,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
           contract: item.request.contract,
           barrier: item.request.barrier,
           symbol,
+          collected: 0,
         };
         current = { ...current, legs: [...current.legs, leg] };
         return { contractId, item, settlement: waitForSettlement(contractId) };
@@ -743,19 +760,19 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         const rawProfit = Number(data.profit);
         const statusText = String(data.status ?? "").toLowerCase();
         const won = (Number.isFinite(rawProfit) && rawProfit > 0) || statusText === "won";
-        const profit =
-          Number.isFinite(rawProfit) && rawProfit !== 0
-            ? round2(rawProfit)
-            : won
-              ? round2(entry.item.payout - entry.item.request.stake)
-              : -entry.item.request.stake;
+        const sellPrice = Number(data.sell_price);
+        const proposalPayout = Number(data.payout);
+        const collected = won
+          ? round2(Number.isFinite(sellPrice) && sellPrice > 0 ? sellPrice : Number.isFinite(proposalPayout) && proposalPayout > 0 ? proposalPayout : entry.item.payout)
+          : 0;
+        const profit = won ? round2(collected - entry.item.request.stake) : -entry.item.request.stake;
         activeIdsRef.current.delete(entry.contractId);
         const leg = current.legs.find((item) => item.contractId === entry.contractId);
         if (leg?.watchId) void session.forget(leg.watchId);
         current = {
           ...current,
           legs: current.legs.map((item) =>
-            item.contractId === entry.contractId ? { ...item, profit: round2(profit), status: won ? "won" : "lost" } : item,
+            item.contractId === entry.contractId ? { ...item, profit: round2(profit), status: won ? "won" : "lost", collected, settledPayload: data } : item,
           ),
         };
         legStatuses.push(won);
@@ -828,7 +845,7 @@ export default function ParoliSniperPage(props: Props): ReactElement {
           const pipSize = Number((10 ** -decimals).toFixed(decimals));
           const cache = crossQuoteCacheRef.current[target.symbol] ?? [];
           const atr15 = quotesAtr15(cache);
-          const baseTouch = Math.max(pipSize * 20, atr15 * 1.8);
+          const baseTouch = Math.max(pipSize * 25, atr15 * 2.0);
           const direction = target.kind === "over" ? 1 : -1;
           step2RequestsForMode = step2RequestsForMode.map((request) =>
             request.contract === "ONETOUCH"
@@ -846,8 +863,9 @@ export default function ParoliSniperPage(props: Props): ReactElement {
         if (!aliveRef.current) return;
 
         if (current.mode === "cross_physics_smash") {
-          const digitWon = step2.legStatuses[0] ?? false;
-          const touchWon = step2.legStatuses[1] ?? false;
+          const step2Legs = current.legs.filter((leg) => leg.step === 2);
+          const digitWon = step2Legs[0]?.status === "won";
+          const touchWon = step2Legs[1]?.status === "won";
           if (digitWon && touchWon) finalizeBurst(current, "CROSS_PHYSICS_DOUBLE_SMASH");
           else if (!digitWon && touchWon) finalizeBurst(current, "BARRIER_RESCUE_WIN");
           else if (digitWon && !touchWon) finalizeBurst(current, "DIGIT_CUSHION_WIN");
@@ -2047,7 +2065,8 @@ export default function ParoliSniperPage(props: Props): ReactElement {
                 </div>
                 <div className="rounded border border-line bg-ink/50 px-2 py-1.5">
                   <p className="text-[8px] uppercase tracking-widest text-muted">Peak step</p>
-                  <p className="mt-0.5 font-mono text-sm text-slate-200">{peakStep} / {steps}</p>
+                  <p className="mt-0.5 font-mono text-sm text-slate-200">{peakStep} / {progressionMode === "cross_physics_smash" || progressionMode === "tri_cushion" || progressionMode === "widening_funnel" || progressionMode === "paroli_cushion" ? 2 : steps}</p>
+                  {(progressionMode === "cross_physics_smash" || progressionMode === "tri_cushion") ? <p className="mt-0.5 text-[8px] text-muted">2 steps · house-money split</p> : null}
                 </div>
                 <div className="rounded border border-line bg-ink/50 px-2 py-1.5">
                   <p className="text-[8px] uppercase tracking-widest text-muted">Bursts logged</p>
