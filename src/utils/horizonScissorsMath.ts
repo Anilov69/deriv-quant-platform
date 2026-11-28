@@ -42,27 +42,27 @@ export interface ScissorsMarket {
   label: string;
   family: ScissorsFamily;
   tickSeconds: 1 | 2;
+  defaultPip: number;
   nominalAnnualVol: number;
 }
 
 /**
  * 10/10 Continuous Synthetic Volatility Indices that natively support BOTH
  * ONETOUCH and NOTOUCH on Deriv's Options API:
- * - Five 1-second Volatility Indices (1HZ10V-1HZ100V, dt = 1s)
- * - Five Standard 2-second Volatility Indices (R_10-R_100, dt = 2s)
- * (Replaces JD10-JD100, where Deriv does not offer Touch/No-Touch contracts.)
+ * - Five 1-second Volatility Indices (1HZ10V-1HZ100V, dt = 1s, pip = 0.01)
+ * - Five Standard 2-second Volatility Indices (R_10/R_25 pip = 0.001, R_50/R_75 pip = 0.0001, R_100 pip = 0.01)
  */
 export const SCISSORS_UNIVERSE: readonly ScissorsMarket[] = [
-  { symbol: "1HZ10V", label: "1HZ10V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.1 },
-  { symbol: "1HZ25V", label: "1HZ25V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.25 },
-  { symbol: "1HZ50V", label: "1HZ50V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.5 },
-  { symbol: "1HZ75V", label: "1HZ75V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 0.75 },
-  { symbol: "1HZ100V", label: "1HZ100V", family: "1s-vol", tickSeconds: 1, nominalAnnualVol: 1.0 },
-  { symbol: "R_10", label: "R_10", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.1 },
-  { symbol: "R_25", label: "R_25", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.25 },
-  { symbol: "R_50", label: "R_50", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.5 },
-  { symbol: "R_75", label: "R_75", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 0.75 },
-  { symbol: "R_100", label: "R_100", family: "2s-vol", tickSeconds: 2, nominalAnnualVol: 1.0 },
+  { symbol: "1HZ10V", label: "1HZ10V", family: "1s-vol", tickSeconds: 1, defaultPip: 0.01, nominalAnnualVol: 0.1 },
+  { symbol: "1HZ25V", label: "1HZ25V", family: "1s-vol", tickSeconds: 1, defaultPip: 0.01, nominalAnnualVol: 0.25 },
+  { symbol: "1HZ50V", label: "1HZ50V", family: "1s-vol", tickSeconds: 1, defaultPip: 0.01, nominalAnnualVol: 0.5 },
+  { symbol: "1HZ75V", label: "1HZ75V", family: "1s-vol", tickSeconds: 1, defaultPip: 0.01, nominalAnnualVol: 0.75 },
+  { symbol: "1HZ100V", label: "1HZ100V", family: "1s-vol", tickSeconds: 1, defaultPip: 0.01, nominalAnnualVol: 1.0 },
+  { symbol: "R_10", label: "R_10", family: "2s-vol", tickSeconds: 2, defaultPip: 0.001, nominalAnnualVol: 0.1 },
+  { symbol: "R_25", label: "R_25", family: "2s-vol", tickSeconds: 2, defaultPip: 0.001, nominalAnnualVol: 0.25 },
+  { symbol: "R_50", label: "R_50", family: "2s-vol", tickSeconds: 2, defaultPip: 0.0001, nominalAnnualVol: 0.5 },
+  { symbol: "R_75", label: "R_75", family: "2s-vol", tickSeconds: 2, defaultPip: 0.0001, nominalAnnualVol: 0.75 },
+  { symbol: "R_100", label: "R_100", family: "2s-vol", tickSeconds: 2, defaultPip: 0.01, nominalAnnualVol: 1.0 },
 ] as const;
 
 export const SCISSORS_SYMBOLS: readonly string[] = SCISSORS_UNIVERSE.map((m) => m.symbol);
@@ -73,11 +73,11 @@ export const SCISSORS_PROFIT_SCALE_UNLOCK = 0.7;
 export const SCISSORS_SEED_TICKS = 120;
 export const SCISSORS_MIN_WARM_TICKS = 25;
 export const SCISSORS_STAGGER_MS = 220;
-export const SCISSORS_QUOTE_INTERVAL_MS = 950;
+export const SCISSORS_QUOTE_INTERVAL_MS = 850;
 export const SCISSORS_QUOTE_TTL_MS = 15_000;
 export const SCISSORS_COOLDOWN_MS = 1600;
 export const SCISSORS_PRIOR_WEIGHT = 20;
-export const SCISSORS_DEFAULT_MIN_EDGE = -3.5;
+export const SCISSORS_DEFAULT_MIN_EDGE = -4.0;
 export const SCISSORS_AUTO_SL = 2.1;
 export const SCISSORS_AUTO_TP = 2.8;
 
@@ -149,17 +149,32 @@ export function normalQuantile(prob: number): number {
   return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
 }
 
+export function defaultPipForSymbol(symbol: string): number {
+  return scissorsMarketFor(symbol)?.defaultPip ?? 0.01;
+}
+
+function inferPipFromBarrierString(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^[+-]+/, "");
+  const dot = trimmed.indexOf(".");
+  if (dot < 0) return null;
+  const decimals = trimmed.length - dot - 1;
+  if (decimals <= 0 || decimals > 6) return null;
+  return Number(Math.pow(10, -decimals).toFixed(decimals));
+}
+
 /**
  * Barrier Hygiene: sanitizes raw offset via Math.abs(parseFloat(String(raw))) before
- * prefixing + or - (never "-+0.42"), enforcing offset >= pipSize * 20 (never 0.0005).
+ * prefixing + or - (never "-+0.42"), enforcing offset >= pipSize * minPipMultiple.
  */
 export function sanitizeScissorsBarrier(
   rawOffset: unknown,
   pipSize: number,
   polarity: ScissorsPolarity,
+  minPipMultiple = 10,
 ): { barrier: string; offset: number } {
   const safePip = Number.isFinite(pipSize) && pipSize > 0 ? pipSize : 0.01;
-  const minFloor = safePip * 20;
+  const minFloor = safePip * Math.max(2, minPipMultiple);
   const stripped = String(rawOffset ?? "").trim().replace(/^[+-]+/, "");
   const parsed = Math.abs(Number.parseFloat(stripped));
   const clamped = Number.isFinite(parsed) && parsed > 0 ? Math.max(minFloor, parsed) : minFloor;
@@ -219,7 +234,8 @@ function parseOfferedBarrierOffset(raw: string | null | undefined): number {
  * and pip_size for ONETOUCH and NOTOUCH from contracts_for.available.
  */
 export function extractScissorsSpec(symbol: string, offers: readonly ContractOffer[]): ScissorsSymbolSpec | null {
-  let pipSize = 0.01;
+  let pipSize = defaultPipForSymbol(symbol);
+  let explicitPipFound = false;
   let minStake = SCISSORS_BASE_STAKE;
   let defaultPolarity: ScissorsPolarity = 1;
   const tickSeconds = tickSecondsForSymbol(symbol);
@@ -229,7 +245,13 @@ export function extractScissorsSpec(symbol: string, offers: readonly ContractOff
   for (const offer of offers) {
     const type = offer.contractType.toUpperCase();
     if (type !== "ONETOUCH" && type !== "NOTOUCH") continue;
-    if (offer.pipSize > 0) pipSize = offer.pipSize;
+    if (offer.pipSize > 0) {
+      pipSize = explicitPipFound ? Math.min(pipSize, offer.pipSize) : offer.pipSize;
+      explicitPipFound = true;
+    } else if (!explicitPipFound) {
+      const inferred = inferPipFromBarrierString(offer.barrier);
+      if (inferred !== null) pipSize = Math.min(pipSize, inferred);
+    }
     if (offer.minContractStake && offer.minContractStake > 0) {
       minStake = Math.max(minStake, offer.minContractStake);
     }
@@ -543,8 +565,8 @@ export function computeScissorsZoneProbabilities(
 }
 
 /**
- * Inverts live ONETOUCH and NOTOUCH proposal quotes into discrete-corrected implied volatilities
- * to measure the exact Calendar Volatility Skew: sigma_imp(NT_short) - sigma_imp(OT_long).
+ * Inverts live ONETOUCH and NOTOUCH proposal quotes into vig-adjusted, discrete-corrected
+ * implied volatilities to measure true Calendar Volatility Skew without symmetric spread distortion.
  */
 export function invertBarrierImpliedSigma(
   kind: "ONETOUCH" | "NOTOUCH",
@@ -555,8 +577,9 @@ export function invertBarrierImpliedSigma(
   tickSeconds: 1 | 2 = 1,
 ): number | null {
   if (quote.ask <= 0 || quote.payout <= quote.ask || offset <= 0 || horizonSec <= 0) return null;
-  const pWinMkt = clamp(quote.ask / quote.payout, 0.02, 0.98);
-  const pTouchTarget = kind === "ONETOUCH" ? pWinMkt : 1 - pWinMkt;
+  // Strip symmetric ~3.1% broker vig before inverting so ONETOUCH vs NOTOUCH spread doesn't bias skew to -18%
+  const pWinFair = clamp((quote.ask / quote.payout) / 1.031, 0.02, 0.98);
+  const pTouchTarget = kind === "ONETOUCH" ? pWinFair : 1 - pWinFair;
   const sqrtT = Math.sqrt(horizonSec);
   const anchor = refSigma > EPS ? refSigma : offset / sqrtT;
   let lo = Math.max(1e-9, anchor * 0.05);
@@ -612,29 +635,30 @@ export function buildScissorsGeometry(input: {
   if (!horizons) return null;
   const polarity = input.polarityOverride ?? input.spec.defaultPolarity;
   const sigma = Math.max(input.spec.pipSize * 2, input.sigmaRealized);
-  const scale = clamp(input.calibratedScale ?? 1.0, 0.35, 4.5);
+  const scale = clamp(input.calibratedScale ?? 1.0, 0.45, 2.4);
 
   const specFloorOT = input.spec.oneTouch[horizons.longUnit]?.defaultBarrierOffset ?? 0;
   const specFloorNT = input.spec.noTouch[horizons.shortUnit]?.defaultBarrierOffset ?? 0;
+  const minPipFloor = input.spec.pipSize * 10;
   const brokerFloor = Math.max(
-    input.spec.pipSize * 20,
+    minPipFloor,
     input.minBarrierFloor ?? 0,
-    // Respect Deriv's published minimum barrier floor if within reasonable range
-    specFloorOT > 0 && specFloorOT <= sigma * Math.sqrt(horizons.longSecEq) * 3.5 ? specFloorOT * 0.75 : 0,
+    specFloorOT > 0 && specFloorOT <= sigma * Math.sqrt(horizons.longSecEq) * 2.5 ? specFloorOT * 0.7 : 0,
   );
 
-  const baseInner = solveOffsetForTouchProb(0.425, sigma, horizons.longSecEq, input.spec.tickSeconds, brokerFloor);
-  const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity);
+  // Target ~44% discrete touch probability (~2.14x = $0.75 on $0.35, tight -$0.23 to -$0.25 shield floor!)
+  const baseInner = solveOffsetForTouchProb(0.44, sigma, horizons.longSecEq, input.spec.tickSeconds, brokerFloor);
+  const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity, 10);
 
   const baseOuter = solveOffsetForTouchProb(
     0.26,
     sigma,
     horizons.shortSecEq,
     input.spec.tickSeconds,
-    Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.5 ? specFloorNT * 0.75 : 0),
+    Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.2 ? specFloorNT * 0.7 : 0),
   );
   // Enforce STRICT subordination: outerOffset >= innerOffset so Upside Immunity holds 100%!
-  const outer = sanitizeScissorsBarrier(Math.max(inner.offset, baseOuter * scale), input.spec.pipSize, polarity);
+  const outer = sanitizeScissorsBarrier(Math.max(inner.offset, baseOuter * scale), input.spec.pipSize, polarity, 10);
 
   const safeStake = round2(Math.max(input.spec.minStake, input.legStake));
   const key = [
@@ -697,8 +721,9 @@ export function evaluateScissorsQuotes(
   const zone1SurgeNet = round2(quoteOT.payout - totalOutlay);
   const zone2DoubleWinNet = round2(quoteOT.payout + quoteNT.payout - totalOutlay);
   const unsalvagedWorstNet = round2(quoteNT.payout - totalOutlay);
-  // Phase-2 optimal stopping recovers ~30% of Leg 1's ask on adverse-drift salvage + trailing MTM harvest
-  const expectedSalvageRecovery = round2(quoteOT.ask * 0.3);
+  // Deriv only enables mid-flight sell resale (is_valid_to_sell = 1) on timed ("s"/"m") legs, NEVER on 5t-10t tick legs!
+  const resaleSupported = plan.longUnit !== "t";
+  const expectedSalvageRecovery = resaleSupported ? round2(quoteOT.ask * 0.26) : 0;
   const expectedSalvagedLossNet = round2(Math.min(0, unsalvagedWorstNet + expectedSalvageRecovery));
 
   const zones = computeScissorsZoneProbabilities(
@@ -737,11 +762,13 @@ export function evaluateScissorsQuotes(
     zones.pZone2DoubleWin * zone2DoubleWinNet +
     zones.pZone3ShieldOnly * expectedSalvagedLossNet;
 
-  // Express net edge as % of gross outlay ($0.70) plus calendar-skew edge bonus so standard
-  // ~2.5%-3.2% broker vig evaluates cleanly around -1.5% to +2.5% instead of blocking execution.
+  // Penalize wide-barrier floor creep (e.g. cap worse than -$0.27 on $0.70 outlay) so tight -$0.22 to -$0.25
+  // setups with ~45% hit rate always outrank stretched +0.51 barriers!
   const safeOutlay = Math.max(0.35, totalOutlay);
+  const floorRatio = Math.abs(Math.min(0, unsalvagedWorstNet)) / safeOutlay; // ~0.33 at -$0.23, ~0.47 at -$0.33
+  const wideCapPenaltyPct = floorRatio > 0.39 ? (floorRatio - 0.39) * 35 : 0;
   const rawOutlayYieldPct = (expectedNetEv / safeOutlay) * 100;
-  const edgePctOnRisk = round2(rawOutlayYieldPct + 0.2 * clamp(calendarSkewPct, -8, 8));
+  const edgePctOnRisk = round2(rawOutlayYieldPct + 0.25 * clamp(calendarSkewPct, -6, 6) - wideCapPenaltyPct);
 
   const immunitySatisfied =
     plan.outerOffset >= plan.innerOffset - 1e-9 &&

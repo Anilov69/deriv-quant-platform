@@ -37,6 +37,7 @@ import {
   clamp,
   computeScissorsSettledResult,
   decimalsForPip,
+  defaultPipForSymbol,
   estimateShrunkSigma,
   evaluateScissorsExit,
   evaluateScissorsQuotes,
@@ -226,7 +227,7 @@ function emptyRow(market: (typeof SCISSORS_UNIVERSE)[number]): ScannerRowView {
     samples: 0,
     ready: false,
     spot: null,
-    pipSize: 0.01,
+    pipSize: market.defaultPip,
     sigmaRealized: null,
     plan: null,
     eval: null,
@@ -311,6 +312,7 @@ export default function HorizonScissorsPage({
   const calibratedScaleRef = useRef<Map<string, number>>(new Map());
   const minBarrierFloorRef = useRef<Map<string, number>>(new Map());
   const forceTickLongRef = useRef<Set<string>>(new Set());
+  const lastTradedAtRef = useRef<Map<string, number>>(new Map());
   const errorsRef = useRef<Map<string, string>>(new Map());
   const streamsRef = useRef<Map<string, string>>(new Map());
   const activeStreamsRef = useRef<Set<string>>(new Set());
@@ -386,7 +388,7 @@ export default function HorizonScissorsPage({
         samples: vol.samples,
         ready: vol.ready,
         spot: vol.samples > 0 ? vol.spot : null,
-        pipSize: spec?.pipSize ?? 0.01,
+        pipSize: spec?.pipSize ?? defaultPipForSymbol(market.symbol),
         sigmaRealized: vol.ready ? vol.sigma : null,
         plan: displayPlan,
         eval: quoteValid ? cached.evaluation : null,
@@ -469,6 +471,8 @@ export default function HorizonScissorsPage({
         return { quoteOT, quoteNT, evaluation };
       };
 
+      const initialScale = calibratedScaleRef.current.get(basePlan.symbol) ?? 1.0;
+      const unscaledRefOffset = Math.max(basePlan.pipSize * 4, basePlan.innerOffset / Math.max(0.1, initialScale));
       let workingPlan = basePlan;
       let res: { quoteOT: Quote; quoteNT: Quote; evaluation: ScissorsQuoteEvaluation } | null = null;
 
@@ -476,8 +480,9 @@ export default function HorizonScissorsPage({
         res = await priceAttempt(workingPlan);
       } catch (err) {
         const msg = errorText(err);
-        // 1. If Deriv rejects intraday "s" duration on this symbol, seamlessly fall back to 10t tick ONETOUCH!
         const spec = specsRef.current.get(workingPlan.symbol);
+
+        // 1. If Deriv rejects intraday "s" duration on this symbol, seamlessly fall back to 10t tick ONETOUCH!
         if (workingPlan.longUnit === "s" && spec?.oneTouch.t && /duration|trading is not offered|expiry/i.test(msg)) {
           forceTickLongRef.current.add(workingPlan.symbol);
           const tickFallback = buildScissorsGeometry({
@@ -496,14 +501,58 @@ export default function HorizonScissorsPage({
           }
         }
 
-        // 2. If Deriv rejects barrier distance ("away from the spot", "barrier is out of acceptable range", etc.)
-        if (!res && /barrier|spot|range/i.test(msg)) {
+        // 2A. Barrier TOO WIDE ("This contract offers no return" on NOTOUCH): tighten barrier inward!
+        if (!res && /offers no return|no return|payout.*less|maximum/i.test(msg)) {
+          const tighterRaw = Math.max(workingPlan.pipSize * 4, workingPlan.innerOffset * 0.45);
+          const tighterInner = sanitizeScissorsBarrier(tighterRaw, workingPlan.pipSize, workingPlan.polarity, 4);
+          const tighterOuter = sanitizeScissorsBarrier(tighterInner.offset, workingPlan.pipSize, workingPlan.polarity, 4);
+          minBarrierFloorRef.current.delete(workingPlan.symbol);
+          calibratedScaleRef.current.set(
+            workingPlan.symbol,
+            clamp(tighterInner.offset / Math.max(1e-8, unscaledRefOffset), 0.35, 2.2),
+          );
+          workingPlan = {
+            ...workingPlan,
+            innerBarrier: tighterInner.barrier,
+            innerOffset: tighterInner.offset,
+            outerBarrier: tighterOuter.barrier,
+            outerOffset: tighterOuter.offset,
+            key: workingPlan.key + "|tn",
+          };
+          try {
+            res = await priceAttempt(workingPlan);
+          } catch {
+            // Second step tighten if still wide (e.g., ultra-low spot R_50)
+            const ultraTight = sanitizeScissorsBarrier(
+              Math.max(workingPlan.pipSize * 3, tighterInner.offset * 0.45),
+              workingPlan.pipSize,
+              workingPlan.polarity,
+              3,
+            );
+            calibratedScaleRef.current.set(
+              workingPlan.symbol,
+              clamp(ultraTight.offset / Math.max(1e-8, unscaledRefOffset), 0.2, 2.2),
+            );
+            workingPlan = {
+              ...workingPlan,
+              innerBarrier: ultraTight.barrier,
+              innerOffset: ultraTight.offset,
+              outerBarrier: ultraTight.barrier,
+              outerOffset: ultraTight.offset,
+              key: workingPlan.key + "|tn2",
+            };
+            res = await priceAttempt(workingPlan);
+          }
+        }
+
+        // 2B. Barrier TOO TIGHT ("away from the spot", "barrier is out of acceptable range", etc.): widen outward!
+        if (!res && /barrier|spot|range|close/i.test(msg)) {
           const hintedMin = parseBrokerMinBarrierHint(msg);
           const nextFloor =
             hintedMin !== null
-              ? hintedMin * 1.06
+              ? hintedMin * 1.05
               : Math.max(
-                  workingPlan.innerOffset * 1.9,
+                  workingPlan.innerOffset * 1.65,
                   spec?.oneTouch[workingPlan.longUnit]?.defaultBarrierOffset ?? 0,
                   spec?.noTouch[workingPlan.shortUnit]?.defaultBarrierOffset ?? 0,
                 );
@@ -511,11 +560,12 @@ export default function HorizonScissorsPage({
             workingPlan.symbol,
             Math.max(minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0, nextFloor),
           );
-          const widerInner = sanitizeScissorsBarrier(nextFloor, workingPlan.pipSize, workingPlan.polarity);
+          const widerInner = sanitizeScissorsBarrier(nextFloor, workingPlan.pipSize, workingPlan.polarity, 4);
           const widerOuter = sanitizeScissorsBarrier(
-            Math.max(widerInner.offset, workingPlan.outerOffset * 1.9),
+            Math.max(widerInner.offset, workingPlan.outerOffset * 1.65),
             workingPlan.pipSize,
             workingPlan.polarity,
+            4,
           );
           workingPlan = {
             ...workingPlan,
@@ -531,44 +581,63 @@ export default function HorizonScissorsPage({
         if (!res) throw err;
       }
 
-      // 3. Exact Implied-Volatility Auto-Calibration: if Leg 1 ONETOUCH payout doesn't finance BOTH stakes
-      //    (zone1SurgeNet < -0.01), use Deriv's own inverted implied sigma to solve the exact barrier where
-      //    ONETOUCH pays ~2.18x ($0.76 on $0.35), guaranteeing 100% Zero-Double-Loss Immunity!
-      if (res.evaluation.zone1SurgeNet < -0.01) {
-        const impliedSigma = res.evaluation.sigmaImpliedOT ?? workingPlan.sigmaRealized * 1.35;
-        const floor = Math.max(workingPlan.pipSize * 20, minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0);
-        const solvedOffset = solveOffsetForTouchProb(
-          0.42,
+      // 3. Two-Sided Sweet-Spot Pinning (Eliminates +0.31 -> +0.51 Barrier Creep!):
+      //    - If too tight (zone1SurgeNet < -0.01): widen to ~43.5% touch prob (~$0.75-$0.78 OT payout).
+      //    - If crept too wide (zone1SurgeNet > 18% of outlay, e.g. >+$0.13 on $0.70 where NT floor degrades to -$0.32):
+      //      pull barrier BACK INWARD toward the tight ~$0.23-$0.25 shield floor sweet spot!
+      const tooTight = res.evaluation.zone1SurgeNet < -0.01;
+      const tooWide =
+        res.evaluation.zone1SurgeNet > res.evaluation.totalOutlay * 0.18 &&
+        Math.abs(res.evaluation.unsalvagedWorstNet) > res.evaluation.totalOutlay * 0.38;
+
+      if (tooTight || tooWide) {
+        const impliedSigma = res.evaluation.sigmaImpliedOT ?? workingPlan.sigmaRealized;
+        const floor = Math.max(workingPlan.pipSize * 8, minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0);
+        const rawSolved = solveOffsetForTouchProb(
+          0.44,
           impliedSigma,
           workingPlan.longSecEq,
           workingPlan.tickSeconds,
-          Math.max(floor, workingPlan.innerOffset * 1.24),
+          floor,
         );
-        const adjInner = sanitizeScissorsBarrier(solvedOffset, workingPlan.pipSize, workingPlan.polarity);
+        const targetOffset = tooTight
+          ? Math.max(floor, rawSolved, workingPlan.innerOffset * 1.18)
+          : Math.max(floor, Math.min(rawSolved, workingPlan.innerOffset * 0.82));
+
+        const adjInner = sanitizeScissorsBarrier(targetOffset, workingPlan.pipSize, workingPlan.polarity, 8);
         const adjOuter = sanitizeScissorsBarrier(
-          Math.max(adjInner.offset, workingPlan.outerOffset),
+          tooTight ? Math.max(adjInner.offset, workingPlan.outerOffset) : adjInner.offset,
           workingPlan.pipSize,
           workingPlan.polarity,
+          8,
         );
-        const calibratedPlan: ScissorsGeometryPlan = {
-          ...workingPlan,
-          innerBarrier: adjInner.barrier,
-          innerOffset: adjInner.offset,
-          outerBarrier: adjOuter.barrier,
-          outerOffset: adjOuter.offset,
-          key: workingPlan.key + "|cal",
-        };
-        try {
-          const retry = await priceAttempt(calibratedPlan);
-          if (retry.evaluation.zone1SurgeNet >= res.evaluation.zone1SurgeNet) {
-            const prevScale = calibratedScaleRef.current.get(workingPlan.symbol) ?? 1.0;
-            const ratio = clamp((adjInner.offset / Math.max(1e-6, workingPlan.innerOffset)) * prevScale, 0.4, 4.5);
-            calibratedScaleRef.current.set(workingPlan.symbol, ratio);
-            workingPlan = calibratedPlan;
-            res = retry;
+        if (Math.abs(adjInner.offset - workingPlan.innerOffset) >= workingPlan.pipSize) {
+          const calibratedPlan: ScissorsGeometryPlan = {
+            ...workingPlan,
+            innerBarrier: adjInner.barrier,
+            innerOffset: adjInner.offset,
+            outerBarrier: adjOuter.barrier,
+            outerOffset: adjOuter.offset,
+            key: workingPlan.key + "|cal",
+          };
+          try {
+            const retry = await priceAttempt(calibratedPlan);
+            const improved = tooTight
+              ? retry.evaluation.zone1SurgeNet >= res.evaluation.zone1SurgeNet
+              : retry.evaluation.immunitySatisfied &&
+                Math.abs(retry.evaluation.unsalvagedWorstNet) <= Math.abs(res.evaluation.unsalvagedWorstNet);
+            if (improved) {
+              // Anchor strictly against unscaledRefOffset so scale NEVER compounds upward across ticks!
+              calibratedScaleRef.current.set(
+                workingPlan.symbol,
+                clamp(adjInner.offset / Math.max(1e-8, unscaledRefOffset), 0.45, 2.2),
+              );
+              workingPlan = calibratedPlan;
+              res = retry;
+            }
+          } catch {
+            // Keep valid initial quote if broker rejected the adjustment
           }
-        } catch {
-          // Keep original quote if broker capped outer barrier ceiling
         }
       }
 
@@ -976,6 +1045,7 @@ export default function HorizonScissorsPage({
 
       activeSeqRef.current = null;
       setActiveSeq(null);
+      lastTradedAtRef.current.set(seq.symbol, Date.now());
       quotesRef.current.delete(seq.symbol);
       recomputePlan(seq.symbol);
 
@@ -1202,9 +1272,16 @@ export default function HorizonScissorsPage({
     const immuneEntries = freshEntries.filter(
       ([, q]) => q.evaluation.immunitySatisfied && q.evaluation.exposureBounded,
     );
+    const routingScore = (sym: string, q: CachedScissorsQuote): number => {
+      const sinceLastMs = now - (lastTradedAtRef.current.get(sym) ?? 0);
+      // Apply a 1.8% recency tie-breaker for 28s so execution rotates across all 10 Volatility indices
+      const recencyPenalty = sinceLastMs < 28_000 ? 1.8 * (1 - sinceLastMs / 28_000) : 0;
+      return q.evaluation.edgePctOnRisk - recencyPenalty;
+    };
+
     const qualified = immuneEntries
       .filter(([, q]) => q.evaluation.edgePctOnRisk >= minEdgeRef.current)
-      .sort((a, b) => b[1].evaluation.edgePctOnRisk - a[1].evaluation.edgePctOnRisk);
+      .sort((a, b) => routingScore(b[0], b[1]) - routingScore(a[0], a[1]));
 
     if (qualified.length > 0) {
       void executeScissors(qualified[0][0], "auto");

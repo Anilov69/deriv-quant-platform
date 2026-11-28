@@ -95,7 +95,22 @@ describe("Page 09 HorizonScissorsPage SSR render & 10-market Volatility Universe
 describe("Subordinate First-Passage Immunity, 1d/24h Duration Parsing & Payoff Partition", () => {
   it("parses cross-unit intraday offers (15s to 1d / 24h) and prefers fast 5t x 10t ticks when intraday starts at 2m", () => {
     expect(sanitizeScissorsBarrier("-+0.42", 0.01, -1)).toEqual({ barrier: "-0.42", offset: 0.42 });
-    expect(sanitizeScissorsBarrier("0.0005", 0.01, 1)).toEqual({ barrier: "+0.20", offset: 0.2 });
+    expect(sanitizeScissorsBarrier("0.0005", 0.01, 1)).toEqual({ barrier: "+0.10", offset: 0.1 });
+
+    // Verify R_50 uses 0.0001 defaultPip even when contracts_for omits pipSize (pipSize: 0)
+    const r50NoPip = extractScissorsSpec("R_50", [
+      offer("NOTOUCH", "5t", "10t", "+0.0215", 0, 0.35, "R_50"),
+      offer("ONETOUCH", "5t", "10t", "+0.0215", 0, 0.35, "R_50"),
+    ]);
+    expect(r50NoPip).not.toBeNull();
+    expect(r50NoPip!.pipSize).toBe(0.0001);
+    const r50LowSpotPlan = buildScissorsGeometry({
+      spec: r50NoPip!,
+      sigmaRealized: 0.0068, // R_50 around spot ~76.54
+      legStake: 0.35,
+      preferredLongSec: "auto",
+    })!;
+    expect(r50LowSpotPlan.innerOffset).toBeLessThan(0.05); // Never forced to +0.20!
 
     // Case 1: Deriv returns "15s" to "1d" intraday ONETOUCH
     const intradaySpec = extractScissorsSpec("1HZ100V", [
@@ -162,6 +177,17 @@ describe("Subordinate First-Passage Immunity, 1d/24h Duration Parsing & Payoff P
     expect(evaluation.immunitySatisfied).toBe(true);
     expect(evaluation.exposureBounded).toBe(true);
     expect(evaluation.edgePctOnRisk).toBeGreaterThanOrEqual(SCISSORS_DEFAULT_MIN_EDGE);
+
+    // Verify tight-cap sweet spot (-$0.25 cap) strictly outranks crept wide barrier ($1.00 OT / $0.37 NT, -$0.33 cap) on 5t x 10t
+    const tickSpec10 = extractScissorsSpec("1HZ10V", [
+      offer("NOTOUCH", "5t", "10t", "+0.33", 0.01, 0.35, "1HZ10V"),
+      offer("ONETOUCH", "5t", "10t", "+0.33", 0.01, 0.35, "1HZ10V"),
+    ])!;
+    const tightPlan = buildScissorsGeometry({ spec: tickSpec10, sigmaRealized: 0.17, legStake: 0.35, preferredLongSec: "10t" })!;
+    const widePlan = { ...tightPlan, innerOffset: 0.51, outerOffset: 0.51, innerBarrier: "+0.51", outerBarrier: "+0.51" };
+    const tightEval = evaluateScissorsQuotes(tightPlan, { ask: 0.35, payout: 0.77 }, { ask: 0.35, payout: 0.46 });
+    const wideEval = evaluateScissorsQuotes(widePlan, { ask: 0.35, payout: 1.0 }, { ask: 0.35, payout: 0.37 });
+    expect(tightEval.edgePctOnRisk).toBeGreaterThan(wideEval.edgePctOnRisk);
   });
 });
 
