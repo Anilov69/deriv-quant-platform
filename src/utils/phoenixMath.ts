@@ -152,6 +152,63 @@ export function phoenixEntryGate(
   return { allowed: true, reason: "3-TICK IMPULSE CONFIRMED", impulseMove, efficiencyRatio3 };
 }
 
+export interface PhoenixSignalEvaluation {
+  ready: boolean;
+  reason: string;
+  gearToRun: 1 | 2 | 3 | 4;
+  direction: "LONG" | "SHORT";
+  touchOffset: number;
+}
+
+export function evaluatePhoenixSignal(
+  symbol: string,
+  ticks: readonly number[],
+  contractsMeta: unknown,
+  selectedGear: 1 | 2 | 3,
+  autoRegimeRouter: boolean,
+): PhoenixSignalEvaluation {
+  void symbol;
+  void contractsMeta;
+  if (ticks.length < 16) {
+    return { ready: false, reason: "Warming feed · need 16 ticks", gearToRun: selectedGear, direction: "LONG", touchOffset: 0 };
+  }
+  const spot = ticks[ticks.length - 1];
+  const spot3TicksAgo = ticks[ticks.length - 4];
+  const impulseMove = spot - spot3TicksAgo;
+  const recent = ticks.slice(-4);
+  let path = 0;
+  for (let index = 1; index < recent.length; index += 1) path += Math.abs(recent[index] - recent[index - 1]);
+  const efficiencyRatio3 = path > 0 ? Math.abs(impulseMove) / path : 0;
+  const changes15 = ticks.slice(-16).map((value, index, values) => index > 0 ? Math.abs(value - values[index - 1]) : 0).filter((value) => value > 0);
+  const atr15 = changes15.length > 0 ? changes15.reduce((sum, value) => sum + value, 0) / changes15.length : 0;
+  const changes100 = ticks.slice(-101).map((value, index, values) => index > 0 ? Math.abs(value - values[index - 1]) : 0).filter((value) => value > 0);
+  const atr100 = changes100.length > 0 ? changes100.reduce((sum, value) => sum + value, 0) / changes100.length : 0;
+  const decimals = decimalsFromLatestQuote(spot);
+  const pipSize = pipSizeFromDecimals(decimals);
+  const touchOffset = Math.max(pipSize * 20, atr15 * 1.8);
+  const expansion = atr100 > 0 && atr15 >= atr100 * 0.90;
+  const compression = atr100 > 0 ? atr15 / atr100 : 1;
+  if (autoRegimeRouter && compression <= 0.60) {
+    return { ready: true, reason: "AUTO ROUTER · RANGE BOX READY", gearToRun: 4, direction: impulseMove >= 0 ? "LONG" : "SHORT", touchOffset };
+  }
+  if (!expansion) {
+    return { ready: false, reason: "WAITING FOR 1.55x ATR IMPULSE · VOLATILITY EXPANSION REQUIRED", gearToRun: selectedGear, direction: impulseMove >= 0 ? "LONG" : "SHORT", touchOffset };
+  }
+  if (Math.abs(impulseMove) < atr15 * 1.55 || efficiencyRatio3 < 0.65) {
+    return { ready: false, reason: "WAITING FOR 1.55x ATR IMPULSE", gearToRun: selectedGear, direction: impulseMove >= 0 ? "LONG" : "SHORT", touchOffset };
+  }
+  if (atr15 * 5 < touchOffset) {
+    return { ready: false, reason: "IMPULSE BLOCKED · TOUCH OUT OF REACH", gearToRun: selectedGear, direction: impulseMove >= 0 ? "LONG" : "SHORT", touchOffset };
+  }
+  return {
+    ready: true,
+    reason: "IMPULSE READY · TOUCH REACHABLE",
+    gearToRun: selectedGear,
+    direction: impulseMove >= 0 ? "LONG" : "SHORT",
+    touchOffset,
+  };
+}
+
 export function chooseImpulseDirection(spotMove: number, previousSpot: number, spot: number): "LONG" | "SHORT" {
   if (spotMove !== 0) return spotMove > 0 ? "LONG" : "SHORT";
   if (previousSpot === spot) return "LONG";

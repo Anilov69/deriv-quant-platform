@@ -17,6 +17,7 @@ import {
   decimalsFromLatestQuote,
   formatBarrierOffset,
   phoenixEntryGate,
+  evaluatePhoenixSignal,
   parsePhoenixDuration,
   pipSizeFromDecimals,
   syntheticTouchOffset,
@@ -250,9 +251,20 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
   const radarSubsRef = useRef<Map<string, string>>(new Map<string, string>());
   const reqIdCounterRef = useRef(0);
   const cooldownTimerRef = useRef<number | undefined>(undefined);
+  const isArmedRef = useRef(false);
+  const primarySymbolRef = useRef(selectedSymbol);
+  const secondarySymbolRef = useRef(secondarySymbol);
+  const selectedGearRef = useRef<PhoenixGear>(primaryGear);
+  const autoRegimeRouterRef = useRef(autoRouter);
+  const baseStakeRef = useRef(baseStake);
+  const turboStakeRef = useRef(turboStake);
+  const peakLockRef = useRef(trailingLock);
+  const stagnationTicksRef = useRef(stagnationTicks);
+  const isSubmittingRef = useRef(false);
+  const submissionWatchdogRef = useRef<number | undefined>(undefined);
   const gearRef = useRef<PhoenixGear>(1);
   const runDecisionRef = useRef({ gear: 1 as PhoenixGear, reason: "Warming", reachable: false });
-  const fireRoundRef = useRef<(direction: "LONG" | "SHORT", symbol: string) => void>(() => undefined);
+  const fireRoundRef = useRef<(direction: "LONG" | "SHORT", symbol: string, gearOverride?: PhoenixGear) => void>(() => undefined);
   const resolveBarrierRef = useRef<(
     symbol: string,
     contractType: "TURBOSLONG" | "TURBOSSHORT" | "ONETOUCH" | "NOTOUCH" | "VANILLA" | "VANILLALONGCALL" | "VANILLALONGPUT",
@@ -275,6 +287,10 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
   }, [sessionRef]);
 
   useEffect(() => {
+    isArmedRef.current = armed;
+  }, [armed]);
+
+  useEffect(() => {
     connectedRef.current = connected;
     accountIdRef.current = accountId;
     currencyRef.current = currency;
@@ -292,6 +308,14 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
     takeProfitRef.current = takeProfit;
     touchOffsetRef.current = touchOffset;
     koOffsetRef.current = koOffset;
+    primarySymbolRef.current = selectedSymbol;
+    secondarySymbolRef.current = secondarySymbol;
+    selectedGearRef.current = primaryGear;
+    autoRegimeRouterRef.current = autoRouter;
+    baseStakeRef.current = baseStake;
+    turboStakeRef.current = turboStake;
+    peakLockRef.current = trailingLock;
+    stagnationTicksRef.current = stagnationTicks;
   }, [accountId, autoRouter, baseStake, connected, currency, dangerShield, dangerTriggerPct, koOffset, primaryGear, secondarySymbol, selectedSymbol, stagnationTicks, stopLoss, takeProfit, touchOffset, trailingLock, turboStake]);
 
   useEffect(() => {
@@ -322,6 +346,7 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
 
   const stopEngine = useCallback((label: string) => {
     armedRef.current = false;
+    isArmedRef.current = false;
     setArmed(false);
     setPhase(label);
   }, []);
@@ -502,6 +527,7 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
     }
     try {
       ++reqIdCounterRef.current;
+      setPhase("Fetching contracts_for for " + symbol + "...");
       // Deriv contracts_for discovery intentionally sends only the symbol.
       const offers = await session.contractsFor(symbol);
       if (!aliveRef.current) return;
@@ -707,17 +733,23 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
         setRound(nextRound);
       }
 
-      if (armedRef.current && !execRef.current && !coolingRef.current) {
-        const quoteDecimals = decimalsFromLatestQuote(quote);
-        const exactOffset = cleanBarrierOffset(resolveBarrierRef.current(symbol, "ONETOUCH", "touch", quote, atr15Live), quoteDecimals);
-        const barrierOffset = exactOffset > 0
-          ? exactOffset
-          : syntheticTouchOffset(atr15Live, pipSizeFromDecimals(quoteDecimals), quoteDecimals);
-        const gate = phoenixEntryGate(quotes, atr15Live, atr100Live, barrierOffset);
-        if (!gate.allowed) {
-          setPhase(gate.reason + " · " + symbol);
-        } else {
-          fireRoundRef.current(gate.impulseMove >= 0 ? "LONG" : "SHORT", symbol);
+      if (isArmedRef.current && !execRef.current && !coolingRef.current) {
+        const contractsMeta = capabilityCacheRef.current[symbol];
+        if (!contractsMeta?.ready) {
+          setPhase("Fetching contracts_for for " + symbol + "...");
+          void discoverCapabilities(symbol);
+          return;
+        }
+        const signal = evaluatePhoenixSignal(
+          symbol,
+          quotes,
+          contractsMeta,
+          selectedGearRef.current as 1 | 2 | 3,
+          autoRegimeRouterRef.current,
+        );
+        setPhase(signal.reason + " · " + symbol);
+        if (signal.ready) {
+          fireRoundRef.current(signal.direction, symbol, signal.gearToRun);
         }
       }
     };
@@ -818,6 +850,14 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
   }, [resolveBarrier]);
 
   const placeBundle = useCallback(async (symbol: string, gear: PhoenixGear, requests: PhoenixLegRequest[]): Promise<void> => {
+    isSubmittingRef.current = true;
+    if (submissionWatchdogRef.current !== undefined) window.clearTimeout(submissionWatchdogRef.current);
+    submissionWatchdogRef.current = window.setTimeout(() => {
+      if (isSubmittingRef.current) {
+        isSubmittingRef.current = false;
+        setPhase("Proposal timeout — re-armed");
+      }
+    }, 10_000);
     const session = sessionRef.current;
     if (!session) throw new Error("No Deriv session.");
     const payloadRequests = requests.map((request) => {
@@ -975,23 +1015,40 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
       const watchId = await session.watch(leg.contractId);
       leg.watchId = watchId;
     }));
+    isSubmittingRef.current = false;
+    if (submissionWatchdogRef.current !== undefined) {
+      window.clearTimeout(submissionWatchdogRef.current);
+      submissionWatchdogRef.current = undefined;
+    }
   }, [sessionRef]);
 
   useEffect(() => {
     placeBundleRef.current = placeBundle;
   }, [placeBundle]);
 
-  const fireRound = useCallback(async (direction: "LONG" | "SHORT" = "LONG", symbol = selectedRef.current): Promise<void> => {
-    if (!connectedRef.current || execRef.current || coolingRef.current || roundRef.current || activePhoenixIdsRef.current.size > 0) return;
+  const fireRound = useCallback(async (direction: "LONG" | "SHORT" = "LONG", symbol = primarySymbolRef.current, gearOverride?: PhoenixGear): Promise<void> => {
+    if (!connectedRef.current) { setPhase("Waiting for Deriv connection · " + symbol); return; }
+    if (isSubmittingRef.current) { setPhase("Waiting for proposal quote · submission in flight · " + symbol); return; }
+    if (execRef.current || coolingRef.current || roundRef.current || activePhoenixIdsRef.current.size > 0) {
+      setPhase("Lock busy: " + (activePhoenixIdsRef.current.size > 0 ? activePhoenixIdsRef.current.size + " active round" : "execution/cooldown lock") + " · " + symbol);
+      return;
+    }
     const session = sessionRef.current;
-    if (!session) { onConnect(); return; }
+    if (!session) { setPhase("Waiting for Phoenix Deriv session · " + symbol); onConnect(); return; }
     const symbolMetrics = feedMetricsRef.current[symbol];
     const spotNow = symbolMetrics?.spot ?? spot;
     const atr15Now = symbolMetrics?.atr15 ?? atr15;
     const atr100Now = symbolMetrics?.atr100 ?? atr100;
-    const touchOffsetNow = symbol === selectedRef.current ? touchOffsetRef.current : Math.max(atr15Now * 1.8, 0);
-    const symbolDecision = routePhoenixGear(primaryGearRef.current, autoRouterRef.current, atr15Now, atr100Now, touchOffsetNow);
-    const gear = symbolDecision.gear;
+    const touchOffsetNow = symbol === primarySymbolRef.current ? touchOffsetRef.current : Math.max(atr15Now * 1.8, 0);
+    const quotes = tickCacheRef.current[symbol] ?? [];
+    const evaluation = evaluatePhoenixSignal(
+      symbol,
+      quotes,
+      capabilityCacheRef.current[symbol],
+      selectedGearRef.current as 1 | 2 | 3,
+      autoRegimeRouterRef.current,
+    );
+    const gear = gearOverride ?? evaluation.gearToRun;
     gearRef.current = gear;
     const id = ++roundSeqRef.current;
     const current: PhoenixRound = {
@@ -1104,12 +1161,16 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
   }, [atr15, atr100, connectedRef, onConnect, onNotice, placeBundle, resolveBarrier, runDecision, spot, touchOffset]);
 
   useEffect(() => {
-    fireRoundRef.current = (direction, symbol) => { void fireRound(direction, symbol); };
+    fireRoundRef.current = ((direction, symbol, gearOverride) => { void fireRound(direction, symbol, gearOverride); }) as typeof fireRoundRef.current;
   }, [fireRound]);
 
   const armEngine = useCallback(() => {
     if (!connectedRef.current) { onConnect(); return; }
+    isSubmittingRef.current = false;
+    activePhoenixIdsRef.current.clear();
+    if (submissionWatchdogRef.current !== undefined) window.clearTimeout(submissionWatchdogRef.current);
     armedRef.current = true;
+    isArmedRef.current = true;
     setArmed(true);
     setPhase("Phoenix armed · " + runDecision.reason);
   }, [onConnect, runDecision.reason]);
@@ -1120,7 +1181,13 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
   }, [armEngine, stopEngine]);
 
   const resetSession = useCallback(() => {
-    if (execRef.current || roundRef.current || activePhoenixIdsRef.current.size > 0) return;
+    isSubmittingRef.current = false;
+    activePhoenixIdsRef.current.clear();
+    execRef.current = false;
+    roundRef.current = null;
+    setRound(null);
+    setExecuting(false);
+    if (submissionWatchdogRef.current !== undefined) window.clearTimeout(submissionWatchdogRef.current);
     stopEngine("Session reset · Phoenix idle");
     pnlRef.current = 0;
     setPnl(0);
@@ -1219,7 +1286,13 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
                 {[selectedSymbol, ...(secondarySymbol !== "NONE" && secondarySymbol !== selectedSymbol ? [secondarySymbol] : [])].map((symbol, index) => {
                   const metric = feedTelemetry[symbol];
                   const gate = metric
-                    ? phoenixEntryGate(metric.quotes, metric.atr15, metric.atr100, Math.max(Math.abs(touchOffset), metric.atr15 * 1.8))
+                    ? evaluatePhoenixSignal(
+                        symbol,
+                        metric.quotes,
+                        capabilityCacheRef.current[symbol],
+                        selectedGearRef.current as 1 | 2 | 3,
+                        autoRegimeRouterRef.current,
+                      )
                     : null;
                   return (
                     <div key={symbol} className="flex items-center justify-between gap-2 rounded border border-line bg-ink/50 px-2 py-1.5">
@@ -1227,8 +1300,8 @@ export default function PhoenixEnginePage(props: Props): ReactElement {
                         <p className="text-[8px] uppercase tracking-widest text-muted">{index === 0 ? "Primary" : "Secondary"} · {symbol}</p>
                         <p className="mt-0.5 font-mono text-[9px] text-slate-300">{metric ? "ATR15 " + metric.atr15.toFixed(5) + " / ATR100 " + metric.atr100.toFixed(5) : "Warming feed…"}</p>
                       </div>
-                      <span className={"rounded border px-1.5 py-0.5 text-[8px] font-semibold " + (gate?.allowed ? "border-emerald-400/40 text-emerald-300" : "border-amber-400/40 text-amber-200")}>
-                        {gate?.allowed ? "IMPULSE READY" : gate?.reason ?? "WARMING"}
+                      <span className={"rounded border px-1.5 py-0.5 text-[8px] font-semibold " + (gate?.ready ? "border-emerald-400/40 text-emerald-300" : "border-amber-400/40 text-amber-200")}>
+                        {gate?.ready ? "IMPULSE READY" : gate?.reason ?? "WARMING"}
                       </span>
                     </div>
                   );
