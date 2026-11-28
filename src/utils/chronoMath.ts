@@ -75,6 +75,28 @@ export const CHRONO_SYMBOLS = [
   "R_10", "R_25", "R_50", "R_75", "R_100",
 ] as const;
 
+export function chronoDefaultPipFor(symbol: string): number {
+  if (symbol === "R_50" || symbol === "R_75") return 0.0001;
+  if (symbol === "R_10" || symbol === "R_25") return 0.001;
+  return 0.01;
+}
+
+export function chronoDecimalsForPip(pip: number): number {
+  if (!Number.isFinite(pip) || pip <= 0) return 2;
+  const text = pip.toFixed(8).replace(/0+$/, "");
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : Math.min(6, Math.max(0, text.length - dot - 1));
+}
+
+export function sanitizeChronoBarrier(rawOffset: number, pip: number, sign: "+" | "-"): string {
+  const safePip = Number.isFinite(pip) && pip > 0 ? pip : 0.01;
+  const minOffset = safePip * 12;
+  const clean = Math.max(minOffset, Math.abs(Number.isFinite(rawOffset) ? rawOffset : minOffset));
+  const decimals = chronoDecimalsForPip(safePip);
+  const rounded = Math.max(minOffset, Math.round(clean / safePip) * safePip);
+  return sign + rounded.toFixed(decimals);
+}
+
 export const CHRONO_MIN_STAKE = 0.35;
 export const CHRONO_MIN_ACCUMULATOR_STAKE = 0.35;
 export const CHRONO_DEFAULT_VAULT_THRESHOLD = 0.36;
@@ -166,30 +188,40 @@ export function chooseChronoWeapon(
   };
 }
 
-export function staggeredAnchorRequest(direction: "bullish" | "bearish"): ChronoLegRequest {
+export function staggeredAnchorRequest(direction: "bullish" | "bearish", baseStake = 0.45): ChronoLegRequest {
+  const stake = round2(Math.max(CHRONO_MIN_STAKE, baseStake));
   return {
     contractType: direction === "bullish" ? "CALL" : "PUT",
-    stake: 0.45,
+    stake,
     duration: 5,
     durationUnit: "t",
-    label: (direction === "bullish" ? "CALL" : "PUT") + " $0.45 T=0 anchor",
+    label: (direction === "bullish" ? "CALL" : "PUT") + " $" + stake.toFixed(2) + " T=0 anchor",
   };
 }
 
-export function staggeredTrapRequest(direction: "bullish" | "bearish"): ChronoLegRequest {
+export function staggeredTrapRequest(direction: "bullish" | "bearish", trapStake = 0.35): ChronoLegRequest {
+  const stake = round2(Math.max(CHRONO_MIN_STAKE, trapStake));
   return {
     contractType: direction === "bullish" ? "PUT" : "CALL",
-    stake: 0.35,
+    stake,
     duration: 5,
     durationUnit: "t",
-    label: (direction === "bullish" ? "PUT" : "CALL") + " $0.35 T=2 peak trap",
+    label: (direction === "bullish" ? "PUT" : "CALL") + " $" + stake.toFixed(2) + " T=2 peak trap",
   };
 }
 
-export function virtualProbeRequests(direction: "bullish" | "bearish", notouchBarrier: string, onetouchBarrier: string): ChronoLegRequest[] {
+export function virtualProbeRequests(
+  _direction: "bullish" | "bearish",
+  notouchBarrier: string,
+  onetouchBarrier: string,
+  shieldStake = 0.45,
+  probeStake = 0.35,
+): ChronoLegRequest[] {
+  const s1 = round2(Math.max(CHRONO_MIN_STAKE, shieldStake));
+  const s2 = round2(Math.max(CHRONO_MIN_STAKE, probeStake));
   return [
-    { contractType: "NOTOUCH", stake: 0.45, duration: 5, durationUnit: "t", barrier: notouchBarrier, label: "NOTOUCH $0.45 impulse-direction protection" },
-    { contractType: "ONETOUCH", stake: 0.35, duration: 5, durationUnit: "t", barrier: onetouchBarrier, label: "ONETOUCH $0.35 snap-back probe" },
+    { contractType: "NOTOUCH", stake: s1, duration: 5, durationUnit: "t", barrier: notouchBarrier, label: "NOTOUCH $" + s1.toFixed(2) + " impulse-direction protection" },
+    { contractType: "ONETOUCH", stake: s2, duration: 5, durationUnit: "t", barrier: onetouchBarrier, label: "ONETOUCH $" + s2.toFixed(2) + " snap-back probe" },
   ];
 }
 
@@ -202,10 +234,10 @@ export function accumulatorRequest(
   const safeRate = round2(clamp(growthRate, 0.01, 0.05));
   return {
     contractType: "ACCU",
-    stake: 0.35,
-    growthRate: 0.05,
-    limitTakeProfit: takeProfitMultiple,
-    label: "ACCU 5% $0.35 house-profit cannon",
+    stake: safeStake,
+    growthRate: safeRate,
+    limitTakeProfit: round2(Math.max(0.1, safeStake * takeProfitMultiple * 2.8)),
+    label: "ACCU " + Math.round(safeRate * 100) + "% $" + safeStake.toFixed(2) + " house-profit cannon",
   };
 }
 
