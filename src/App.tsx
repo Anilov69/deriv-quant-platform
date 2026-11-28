@@ -15,6 +15,7 @@ import TimeCollarPage from "@/pages/TimeCollarPage";
 import QuantDeskPage from "@/pages/QuantDeskPage";
 import PhoenixEnginePage from "@/pages/PhoenixEnginePage";
 import ChronoVaultPage from "@/pages/ChronoVaultPage";
+import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
 import {
   digitsFrom,
   entropyBits,
@@ -39,7 +40,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -52,6 +53,7 @@ function readRoute(): Route {
   if (path === "quant-desk") return "quant";
   if (path === "phoenix-engine") return "phoenix";
   if (path === "chrono-vault") return "chrono";
+  if (path === "horizon-scissors") return "scissors";
   return "home";
 }
 
@@ -177,7 +179,9 @@ export default function App(): ReactElement {
   const quantContractRef = useRef<((payload: unknown) => void) | null>(null);
   const phoenixContractRef = useRef<((payload: unknown) => void) | null>(null);
   const chronoContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const scissorsContractRef = useRef<((payload: unknown) => void) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
+  const scissorsNavigationGuardRef = useRef<(() => string | null) | null>(null);
 
   useEffect(() => {
     routeRef.current = route;
@@ -190,6 +194,14 @@ export default function App(): ReactElement {
         const blocked = quantNavigationGuardRef.current?.() ?? null;
         if (blocked) {
           window.history.replaceState(null, "", "#/quant-desk");
+          setNotice({ tone: "bad", text: blocked });
+          return;
+        }
+      }
+      if (next !== "scissors" && routeRef.current === "scissors") {
+        const blocked = scissorsNavigationGuardRef.current?.() ?? null;
+        if (blocked) {
+          window.history.replaceState(null, "", "#/horizon-scissors");
           setNotice({ tone: "bad", text: blocked });
           return;
         }
@@ -227,6 +239,7 @@ export default function App(): ReactElement {
       quantContractRef.current?.(payload);
       phoenixContractRef.current?.(payload);
       chronoContractRef.current?.(payload);
+      scissorsContractRef.current?.(payload);
       if (routeRef.current !== "home") return;
       const next = toContract(payload);
       setPositions((previous) => {
@@ -302,6 +315,14 @@ export default function App(): ReactElement {
 
   const bindQuantNavigationGuard = useCallback((handler: (() => string | null) | null) => {
     quantNavigationGuardRef.current = handler;
+  }, []);
+
+  const bindScissorsContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
+    scissorsContractRef.current = handler;
+  }, []);
+
+  const bindScissorsNavigationGuard = useCallback((handler: (() => string | null) | null) => {
+    scissorsNavigationGuardRef.current = handler;
   }, []);
 
   const switchAccount = useCallback((next: string) => {
@@ -586,6 +607,9 @@ export default function App(): ReactElement {
           <a href="#/chrono-vault" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "chrono" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
             Chrono-Vault
           </a>
+          <a href="#/horizon-scissors" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "scissors" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
+            Horizon Scissors
+          </a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
@@ -784,6 +808,21 @@ export default function App(): ReactElement {
           onAccountChange={switchAccount}
           onNotice={notify}
           bindContractListener={bindChronoContractListener}
+        />
+      ) : route === "scissors" ? (
+        <HorizonScissorsPage
+          sessionRef={sessionRef}
+          connected={live}
+          accounts={accounts}
+          accountId={accountId}
+          accountKind={accountKind}
+          balance={balance}
+          currency={currency}
+          onConnect={() => setAuthOpen(true)}
+          onAccountChange={switchAccount}
+          onNotice={notify}
+          bindContractListener={bindScissorsContractListener}
+          bindNavigationGuard={bindScissorsNavigationGuard}
         />
       ) : (
         <>
