@@ -287,6 +287,7 @@ export default function GapEnginePage(props: Props): ReactElement {
   const quotesRef = useRef<Map<string, CachedGapQuote>>(new Map());
   const minBarrierFloorRef = useRef<Map<string, number>>(new Map());
   const barrierScaleRef = useRef<Map<string, number>>(new Map());
+  const horizonTierRef = useRef<Map<string, number>>(new Map());
   const notesRef = useRef<Map<string, string>>(new Map());
   const subIdsRef = useRef<Map<string, string>>(new Map());
   const streamGenRef = useRef<number>(0);
@@ -377,7 +378,12 @@ export default function GapEnginePage(props: Props): ReactElement {
       const caps = capsRef.current.get(m.symbol);
       const plan = plansRef.current.get(m.symbol) ?? null;
       const cached = quotesRef.current.get(m.symbol) ?? null;
-      const quoteFresh = cached !== null && now - cached.fetchedAt <= GAP_QUOTE_TTL_MS;
+      const modeNow = filterModeRef.current;
+      const quoteFresh =
+        cached !== null &&
+        plan !== null &&
+        now - cached.fetchedAt <= GAP_QUOTE_TTL_MS &&
+        (modeNow === "all" || cached.plan.archetype === modeNow);
       return {
         symbol: m.symbol,
         label: m.label,
@@ -422,6 +428,7 @@ export default function GapEnginePage(props: Props): ReactElement {
         filterMode: filterModeRef.current,
         minBarrierFloor: minBarrierFloorRef.current.get(symbol),
         barrierScale: barrierScaleRef.current.get(symbol),
+        horizonTier: horizonTierRef.current.get(symbol) ?? 0,
       });
 
       if (plan) {
@@ -437,18 +444,23 @@ export default function GapEnginePage(props: Props): ReactElement {
   useEffect(() => {
     for (const sym of GAP_SYMBOLS) {
       recomputeSymbolPlan(sym);
+      const nextPlan = plansRef.current.get(sym);
+      const cached = quotesRef.current.get(sym);
+      if (!nextPlan || (cached && filterMode !== "all" && cached.plan.archetype !== filterMode)) {
+        quotesRef.current.delete(sym);
+      }
     }
     publishMatrixRows();
   }, [baseStake, filterMode, minEvPct, profitScaling, publishMatrixRows, recomputeSymbolPlan]);
 
-  // Quote with two-way barrier / payout hygiene so Deriv never leaves unhandled API rejections
+  // Quote with two-way barrier + horizon escalation hygiene so NOTOUCH, JD*, and ONETOUCH all hit sweet-spot payouts
   const fetchHygieneGapQuote = useCallback(
     async (basePlan: GapCandidatePlan): Promise<CachedGapQuote | null> => {
       const session = sessionRef.current;
       if (!session || !connectedRef.current) return null;
 
-      const regimeStat = regimeOutcomeRef.current[basePlan.archetype];
       const evaluateCandidate = async (candidate: GapCandidatePlan): Promise<CachedGapQuote> => {
+        const regimeStat = regimeOutcomeRef.current[candidate.archetype];
         const req: QuoteRequest = {
           symbol: candidate.symbol,
           contract: candidate.contractType,
@@ -475,41 +487,60 @@ export default function GapEnginePage(props: Props): ReactElement {
         };
       };
 
-      try {
-        const first = await evaluateCandidate(basePlan);
-        // If NOTOUCH / Barrier yield is ultra-thin (< 8% max net return), tighten barrier slightly or extend tick horizon
+      const escalateThinNotouch = async (initial: CachedGapQuote): Promise<CachedGapQuote> => {
         if (
-          first.valuation.netMultiple < 1.08 &&
-          basePlan.contractType !== "ONETOUCH" &&
-          basePlan.barrierSign !== null
+          initial.plan.contractType !== "NOTOUCH" ||
+          initial.plan.family === "jump" ||
+          (initial.valuation.netMultiple >= 1.18 && initial.valuation.maxNetProfit >= 0.06)
         ) {
-          const curScale = barrierScaleRef.current.get(basePlan.symbol) ?? 1.0;
-          const nextScale = clampGap(curScale * 0.84, 0.58, 2.5);
-          barrierScaleRef.current.set(basePlan.symbol, nextScale);
-          const floor = minBarrierFloorRef.current.get(basePlan.symbol) ?? 0;
-          const tightened = sanitizeGapBarrier(
-            basePlan.barrierOffset * 0.84,
-            basePlan.pipSize,
-            basePlan.barrierSign,
-            20,
-            floor,
-          );
-          if (tightened.offset < basePlan.barrierOffset) {
-            try {
-              const retry = await evaluateCandidate({
-                ...basePlan,
-                barrier: tightened.barrier,
-                barrierOffset: tightened.offset,
-              });
-              notesRef.current.delete(basePlan.symbol);
-              return retry;
-            } catch {
-              // Keep valid first quote if broker minimum blocked tighter barrier
+          return initial;
+        }
+        // Broker minimum barrier forced NOTOUCH too far OTM on short ticks ($0.37-$0.40 payout):
+        // step up horizon tier (8t -> 10t -> 15s -> 20s -> 30s) so sqrt(T) brings payout into 1.22x-1.55x!
+        const micro = microsRef.current.get(initial.plan.symbol);
+        const caps = capsRef.current.get(initial.plan.symbol);
+        if (!micro || !caps) return initial;
+
+        let curBest = initial;
+        const startTier = horizonTierRef.current.get(initial.plan.symbol) ?? 0;
+        for (let nextTier = startTier + 1; nextTier <= 4; nextTier += 1) {
+          const steppedPlan = buildGapCandidatePlan({
+            micro,
+            caps,
+            stake: initial.plan.stake,
+            filterMode: "surface_iv_gap",
+            minBarrierFloor: minBarrierFloorRef.current.get(initial.plan.symbol),
+            barrierScale: barrierScaleRef.current.get(initial.plan.symbol),
+            horizonTier: nextTier,
+          });
+          if (
+            !steppedPlan ||
+            (steppedPlan.duration === curBest.plan.duration &&
+              steppedPlan.durationUnit === curBest.plan.durationUnit)
+          ) {
+            continue;
+          }
+          try {
+            const steppedQuote = await evaluateCandidate(steppedPlan);
+            horizonTierRef.current.set(initial.plan.symbol, nextTier);
+            plansRef.current.set(initial.plan.symbol, steppedPlan);
+            curBest = steppedQuote;
+            if (steppedQuote.valuation.netMultiple >= 1.18 && steppedQuote.valuation.maxNetProfit >= 0.06) {
+              break;
             }
+          } catch {
+            break;
           }
         }
+        return curBest;
+      };
+
+      let result: CachedGapQuote | null = null;
+
+      try {
+        const first = await evaluateCandidate(basePlan);
+        result = await escalateThinNotouch(first);
         notesRef.current.delete(basePlan.symbol);
-        return first;
       } catch (err) {
         if (isRateLimit(err)) return null;
         const msg = err instanceof Error ? err.message : String(err);
@@ -517,8 +548,8 @@ export default function GapEnginePage(props: Props): ReactElement {
         if (basePlan.barrierSign !== null) {
           const raisedOffset =
             minHint !== null
-              ? Math.max(minHint + basePlan.pipSize * 2, basePlan.barrierOffset * 1.15)
-              : basePlan.barrierOffset * 1.32;
+              ? Math.max(minHint + basePlan.pipSize * 2, basePlan.barrierOffset * 1.08)
+              : basePlan.barrierOffset * 1.28;
           minBarrierFloorRef.current.set(basePlan.symbol, raisedOffset);
           const widened = sanitizeGapBarrier(
             raisedOffset,
@@ -533,17 +564,54 @@ export default function GapEnginePage(props: Props): ReactElement {
               barrier: widened.barrier,
               barrierOffset: widened.offset,
             });
+            result = await escalateThinNotouch(recovered);
             notesRef.current.delete(basePlan.symbol);
-            return recovered;
           } catch (retryErr) {
             const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
             notesRef.current.set(basePlan.symbol, retryMsg.slice(0, 72));
             return null;
           }
+        } else {
+          notesRef.current.set(basePlan.symbol, msg.slice(0, 72));
+          return null;
         }
-        notesRef.current.set(basePlan.symbol, msg.slice(0, 72));
-        return null;
       }
+
+      // In "All Tri-Gap" mode on continuous symbols, if NOTOUCH doesn't qualify on this tick
+      // while fast volatility is expanding, also evaluate Expansion ONETOUCH and keep the stronger edge
+      if (
+        result &&
+        !result.valuation.qualifies &&
+        filterModeRef.current === "all" &&
+        basePlan.family !== "jump" &&
+        basePlan.archetype === "surface_iv_gap"
+      ) {
+        const micro = microsRef.current.get(basePlan.symbol);
+        const caps = capsRef.current.get(basePlan.symbol);
+        if (micro && caps && micro.expansionRatio >= 1.01 && caps.onetouchTick) {
+          const otPlan = buildGapCandidatePlan({
+            micro,
+            caps,
+            stake: basePlan.stake,
+            filterMode: "expansion_gamma_gap",
+            minBarrierFloor: minBarrierFloorRef.current.get(basePlan.symbol),
+            barrierScale: barrierScaleRef.current.get(basePlan.symbol),
+          });
+          if (otPlan) {
+            try {
+              const otQuoted = await evaluateCandidate(otPlan);
+              if (otQuoted.valuation.evPct > result.valuation.evPct) {
+                plansRef.current.set(basePlan.symbol, otPlan);
+                result = otQuoted;
+              }
+            } catch {
+              // Keep valid NOTOUCH quote
+            }
+          }
+        }
+      }
+
+      return result;
     },
     [sessionRef],
   );
@@ -1102,8 +1170,10 @@ export default function GapEnginePage(props: Props): ReactElement {
           const now = Date.now();
           let bestCandidate: CachedGapQuote | null = null;
           for (const sym of GAP_INTERLEAVED_SYMBOLS) {
+            if (!plansRef.current.has(sym)) continue;
             const c = quotesRef.current.get(sym);
             if (!c || now - c.fetchedAt > GAP_QUOTE_TTL_MS) continue;
+            if (filterModeRef.current !== "all" && c.plan.archetype !== filterModeRef.current) continue;
             if (!c.valuation.qualifies) continue;
             if (!bestCandidate || c.valuation.evPerSec > bestCandidate.valuation.evPerSec) {
               bestCandidate = c;

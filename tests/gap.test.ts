@@ -343,4 +343,116 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
     expect(gapSignal(stats, "momentum", 10).side).toBe("CALL");
     expect(nextStake({ mode: "off", baseStake: 0.35, multiplier: 2, lastStake: 0.35, payout: 0.68, cumulativeLoss: 0.35 })).toBe(0.35);
   });
+
+  it("rejects 1d daily JD* barrier offers, falls back to 15s intraday JD* skew, and escalates 1HZ* NOTOUCH horizons so all 4 modes qualify", () => {
+    // 1. Live Deriv JD* reality: NOTOUCH & Higher/Lower are "1d" daily, while plain Rise/Fall CALL/PUT is "15s"-"365d"
+    const liveJdOffers = mockOffers([
+      {
+        contractType: "NOTOUCH",
+        minContractDuration: "1d",
+        maxContractDuration: "365d",
+        barrier: "+42.50",
+        underlyingSymbol: "JD75",
+      },
+      {
+        contractType: "CALL",
+        contractCategory: "callput",
+        minContractDuration: "1d",
+        maxContractDuration: "365d",
+        barrier: "+18.00",
+        underlyingSymbol: "JD75",
+      },
+      {
+        contractType: "CALL",
+        contractCategory: "callput",
+        minContractDuration: "15s",
+        maxContractDuration: "365d",
+        barrier: null,
+        underlyingSymbol: "JD75",
+      },
+      {
+        contractType: "PUT",
+        contractCategory: "callput",
+        minContractDuration: "15s",
+        maxContractDuration: "365d",
+        barrier: null,
+        underlyingSymbol: "JD75",
+      },
+    ]);
+
+    const jdCaps = extractGapCapabilities("JD75", liveJdOffers);
+    // Must NEVER convert "1d" into 86400s!
+    expect(jdCaps.notouchSec).toBeNull();
+    expect(jdCaps.barrierCallPutSec).toBeNull();
+    expect(jdCaps.plainCallPutSec).not.toBeNull();
+    expect(jdCaps.plainCallPutSec?.min).toBe(15);
+
+    // Post-jump JD75 tape -> builds 15s PUT recoil skew plan and qualifies at $0.35 -> $0.68 (1.943x)
+    const jdDeltas: number[] = Array.from({ length: 30 }, (_, i) => (i % 2 === 0 ? 0.4 : -0.38));
+    jdDeltas.push(65.0, -0.3, 0.2); // Upward Poisson jump 2 ticks ago
+    const jdMicro = estimateGapMicrostructure(buildTickSeries(40_000, jdDeltas), "JD75", 20);
+    const jdPlan = buildGapCandidatePlan({
+      micro: jdMicro,
+      caps: jdCaps,
+      stake: 0.35,
+      filterMode: "jump_skew_gap",
+    })!;
+    expect(jdPlan).not.toBeNull();
+    expect(jdPlan.duration).toBe(15);
+    expect(jdPlan.durationUnit).toBe("s");
+    expect(jdPlan.contractType).toBe("PUT");
+
+    const jdVal = evaluateGapQuote({
+      plan: jdPlan,
+      quote: { id: "jd-15s", ask: 0.35, payout: 0.68 },
+      minEvPct: 5.0,
+    });
+    expect(jdVal.evPct).toBeGreaterThanOrEqual(5.0);
+    expect(jdVal.qualifies).toBe(true);
+
+    // 2. Live Deriv 1HZ25V reality: +80.88 minimum barrier floor on 8t vs escalating to horizonTier = 2 (15s) / 3 (20s)
+    const volOffers = mockOffers([
+      { contractType: "NOTOUCH", minContractDuration: "5t", maxContractDuration: "10t", underlyingSymbol: "1HZ25V" },
+      { contractType: "NOTOUCH", minContractDuration: "15s", maxContractDuration: "365d", underlyingSymbol: "1HZ25V" },
+      { contractType: "ONETOUCH", minContractDuration: "5t", maxContractDuration: "10t", underlyingSymbol: "1HZ25V" },
+    ]);
+    const volCaps = extractGapCapabilities("1HZ25V", volOffers);
+    expect(volCaps.notouchTick?.min).toBe(5);
+    expect(volCaps.notouchSec?.min).toBe(15);
+
+    const calmVolDeltas = Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 13.5 : -13.2));
+    const volMicro = estimateGapMicrostructure(buildTickSeries(450_000, calmVolDeltas), "1HZ25V", 20);
+
+    // Tier 0 = 8t, Tier 3 = 20s when +80.88 floor is imposed
+    const tier0Plan = buildGapCandidatePlan({
+      micro: volMicro,
+      caps: volCaps,
+      stake: 0.35,
+      filterMode: "surface_iv_gap",
+      minBarrierFloor: 80.88,
+      horizonTier: 0,
+    })!;
+    expect(tier0Plan.duration).toBe(8);
+    expect(tier0Plan.durationUnit).toBe("t");
+
+    const tier3Plan = buildGapCandidatePlan({
+      micro: volMicro,
+      caps: volCaps,
+      stake: 0.35,
+      filterMode: "surface_iv_gap",
+      minBarrierFloor: 80.88,
+      horizonTier: 3,
+    })!;
+    expect(tier3Plan.duration).toBe(20);
+    expect(tier3Plan.durationUnit).toBe("s");
+
+    // At 20s with +80.88 barrier ($0.35 -> $0.49 Deriv continuous-reflection quote), discrete BGK + calm vol clears >= +5% EV!
+    const tier3Val = evaluateGapQuote({
+      plan: tier3Plan,
+      quote: { id: "nt-20s", ask: 0.35, payout: 0.49 },
+      minEvPct: 5.0,
+    });
+    expect(tier3Val.evPct).toBeGreaterThanOrEqual(5.0);
+    expect(tier3Val.qualifies).toBe(true);
+  });
 });

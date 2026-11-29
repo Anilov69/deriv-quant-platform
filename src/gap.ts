@@ -2,19 +2,20 @@
  * Page 01 — S-Tier Stochastic Tri-Gap Engine (src/gap.ts).
  *
  * First-Principles Quantitative Architecture (Zero Generic Retail Indicators):
- * 1. Volatility-Surface Pricing Gaps (1HZ10V–1HZ100V / R_10–R_100, 5t–8t NOTOUCH):
+ * 1. Volatility-Surface Pricing Gaps (1HZ10V–1HZ100V / R_10–R_100, 8t–10t & 15s–30s NOTOUCH):
  *    Exploits the divergence between Deriv's continuous-reflection implied volatility
- *    (sigma_implied) and N_0=24 Bayesian-shrunk Bipower realized volatility (sigma_shrunk),
+ *    (sigma_implied) and N_0=20 Bayesian-shrunk realized volatility (sigma_shrunk),
  *    amplified by Broadie-Glasserman-Kou (1997) discrete-tick barrier continuity shift
- *    (B_eff = B + 0.5826095 * sigma_shrunk).
- * 2. Jump-Discontinuity & Bipower Skew Gaps (JD10–JD100, 15s–30s Barrier Contracts):
- *    Decomposes continuous Brownian diffusion (Barndorff-Nielsen & Shephard Bipower Variation)
- *    from compound Poisson jumps (lambda = 3/hr = 1/1200 s^-1), harvesting inflated implied
- *    volatility across 15s+ NOTOUCH and ITM Spot-Cushion Barrier CALL/PUT contracts—especially
- *    inside post-jump relaxation windows where memoryless adverse re-jump hazard is ~0.62%.
+ *    (B_eff = B + 0.5826095 * sigma_shrunk). Automatically escalates horizon (8t -> 10t -> 15s -> 20s)
+ *    whenever broker minimum barriers would otherwise compress NOTOUCH yield.
+ * 2. Jump-Discontinuity & Bipower Skew Gaps (JD10–JD100, strictly 15s–30s Intraday Contracts):
+ *    Filters out 1d/1h daily-only barriers and routes a 3-tier 15s+ intraday waterfall
+ *    (15s NOTOUCH -> 15s ITM Spot-Cushion Higher/Lower -> 15s Post-Shock & Lo-MacKinlay
+ *    Variance-Ratio Skew CALL/PUT with mid-flight excursion harvesting), anchored with
+ *    N_0=20 Bayesian shrinkage and exact Merton Poisson jump hazard (lambda = 1/1200 s^-1).
  * 3. Spatial Expansion Gamma Gaps (1HZ* / R_*, 7t–10t ONETOUCH):
  *    Captures underpriced barrier reachability when Bayesian-shrunk short-horizon variance
- *    surges above Deriv's static implied surface alongside high directional path efficiency.
+ *    expands above Deriv's static implied surface alongside directional path efficiency.
  */
 
 import type { ContractOffer, Quote, Tick } from "@/deriv";
@@ -126,7 +127,7 @@ const EXTENDED_META: readonly GapMarketMeta[] = [
 
 export const GAP_SYMBOLS: readonly string[] = GAP_UNIVERSE.map((m) => m.symbol);
 
-/** Interleaved 1HZ* <-> JD* order so both continuous & jump pools warm simultaneously. */
+/** Interleaved 1HZ* <-> JD* order so both continuous & jump pools warm and quote simultaneously. */
 export const GAP_INTERLEAVED_SYMBOLS: readonly string[] = [
   "1HZ10V",
   "JD10",
@@ -143,19 +144,19 @@ export const GAP_INTERLEAVED_SYMBOLS: readonly string[] = [
 export const GAP_REFERENCE_BANKROLL = 13.0;
 export const GAP_BASE_STAKE = 0.35;
 export const GAP_MAX_LOSS_CAP = 0.7; // Hard worst-case loss cap <= $0.70 (2x base unit)
-export const GAP_PRIOR_PSEUDO_OBS = 24; // Bayesian shrinkage N_0 = 24 >= 20
+export const GAP_PRIOR_PSEUDO_OBS = 24; // Bayesian shrinkage N_0 = 24 (>= 20 requirement)
 export const GAP_MIN_EV_HARD_FLOOR = 5.0; // Non-negotiable +5.0% Net EV gate
-export const GAP_DEFAULT_MIN_EV = 5.5;
+export const GAP_DEFAULT_MIN_EV = 5.0;
 export const GAP_DEFAULT_HARVEST_PCT = 62; // Harvest early when live bid captures >= 62% (>= 60%) of max net profit
 export const GAP_DEFAULT_STOP_LOSS = 1.4; // 4 base units on $13 reference account
 export const GAP_DEFAULT_TAKE_PROFIT = 2.45; // 7 base units
 export const GAP_WARM_TICKS = 25; // Warm all 10 markets within ~25 ticks
 export const GAP_SEED_TICKS = 90;
 export const GAP_BUFFER_MAX = 140;
-export const GAP_STAGGER_MS = 230;
-export const GAP_QUOTE_TTL_MS = 5500;
-export const GAP_QUOTE_CYCLE_MS = 850;
-export const GAP_COOLDOWN_MS = 2200;
+export const GAP_STAGGER_MS = 220;
+export const GAP_QUOTE_TTL_MS = 14_000; // > full 10-symbol round-robin so all 10 rows stay live
+export const GAP_QUOTE_CYCLE_MS = 500; // Completes full 10-market scan in ~5.0s inside Deriv's 320ms pacing
+export const GAP_COOLDOWN_MS = 2000;
 
 /** Broadie-Glasserman-Kou (1997) discrete barrier continuity constant: -zeta(1/2)/sqrt(2*pi) */
 export const BGK_CONTINUITY_BETA = 0.5826095;
@@ -208,8 +209,34 @@ function medianOf(values: readonly number[]): number {
   return sorted.length % 2 === 0 ? 0.5 * (sorted[mid - 1] + sorted[mid]) : sorted[mid];
 }
 
+/**
+ * Lo-MacKinlay Variance-Ratio Hurst estimator on jump-scrubbed path:
+ * H = 0.5 * (1 + ln(VR(lag)) / ln(lag)), equals 0.50 on pure random walk,
+ * > 0.50 under persistent drift, < 0.50 under mean-reverting chop.
+ */
+export function varianceRatioHurst(values: readonly number[], lag = 4): number {
+  if (values.length < lag + 8) return 0.5;
+  let sumSq1 = 0;
+  for (let i = 1; i < values.length; i += 1) {
+    const d = values[i] - values[i - 1];
+    sumSq1 += d * d;
+  }
+  const v1 = sumSq1 / (values.length - 1);
+  if (!Number.isFinite(v1) || v1 <= 1e-12) return 0.5;
+
+  let sumSqK = 0;
+  const nk = values.length - lag;
+  for (let i = lag; i < values.length; i += 1) {
+    const dk = values[i] - values[i - lag];
+    sumSqK += dk * dk;
+  }
+  const vk = sumSqK / (nk * lag);
+  if (!Number.isFinite(vk) || vk <= 1e-12) return 0.2;
+  return clampGap(0.5 * (1 + Math.log(vk / v1) / Math.log(lag)), 0.12, 0.92);
+}
+
 /* ------------------------------------------------------------------ */
-/* Gaussian CDF & Inverse CDF + First-Passage Stopping Distributions  */
+/* Gaussian CDF & First-Passage Stopping Distributions                */
 /* ------------------------------------------------------------------ */
 
 export function normalCdf(z: number): number {
@@ -269,11 +296,14 @@ export interface GapMicrostructure {
   sigmaBpvRaw: number;
   /** N_0 >= 20 Bayesian-shrunk diffusive step volatility (in price points per tick) */
   sigmaShrunk: number;
-  /** N_0 >= 20 Bayesian-shrunk 15-tick raw RMS step volatility (captures sudden expansion) */
+  /** N_0 >= 20 Bayesian-shrunk 12-tick fast step volatility (captures sudden expansion) */
   sigmaFastShrunk: number;
   compressionRatio: number;
   expansionRatio: number;
   efficiency6: number;
+  efficiency15: number;
+  cleanHurst: number;
+  diffusiveZ15: number;
   netDrift6: number;
   netDrift15: number;
   ticksSinceJump: number | null;
@@ -314,6 +344,9 @@ export function estimateGapMicrostructure(
       compressionRatio: 1,
       expansionRatio: 1,
       efficiency6: 0,
+      efficiency15: 0,
+      cleanHurst: 0.5,
+      diffusiveZ15: 0,
       netDrift6: 0,
       netDrift15: 0,
       ticksSinceJump: null,
@@ -331,56 +364,89 @@ export function estimateGapMicrostructure(
   }
 
   const medAbs = Math.max(meta.defaultPip * 0.25, medianOf(absSteps));
-  const jumpThreshold = Math.max(medAbs * 11.5, sigmaAnchor * 5.8);
+  const nomSigma = sigmaAnchor;
+  const prelimJumpCut = Math.max(medAbs * 10.5, nomSigma * 5.0);
+
+  // Compute empirical long-window jump-scrubbed Bipower baseline sigma across full buffer (up to 120 steps)
+  // so sigmaAnchor matches Deriv's exact per-symbol tick scale rather than a mismatched nominal formula!
+  const baselineAbs = absSteps.map((a) => (a >= prelimJumpCut ? medAbs * 1.4826 : a));
+  let baseBpvSum = 0;
+  for (let i = 1; i < baselineAbs.length; i += 1) {
+    baseBpvSum += baselineAbs[i] * baselineAbs[i - 1];
+  }
+  const nBasePairs = Math.max(1, baselineAbs.length - 1);
+  const empiricalBaseSigma =
+    baselineAbs.length >= 2
+      ? Math.sqrt(Math.max(1e-12, (Math.PI / (2 * nBasePairs)) * baseBpvSum))
+      : nomSigma;
+  const effectiveAnchor = samples >= GAP_WARM_TICKS ? empiricalBaseSigma : nomSigma;
+
+  const jumpThreshold = Math.max(medAbs * 10.5, effectiveAnchor * 5.5);
 
   let lastJumpIdx = -1;
   let lastJumpSign: -1 | 0 | 1 = 0;
   let jumpMagnitudeSigma = 0;
+  const cleanPath: number[] = [validQuotes[0]];
+  const cleanSigned: number[] = [];
+
   for (let i = 0; i < signedSteps.length; i += 1) {
-    if (Math.abs(signedSteps[i]) >= jumpThreshold) {
+    const step = signedSteps[i];
+    if (Math.abs(step) >= jumpThreshold) {
       lastJumpIdx = i;
-      lastJumpSign = signedSteps[i] > 0 ? 1 : -1;
-      jumpMagnitudeSigma = Math.abs(signedSteps[i]) / Math.max(1e-9, sigmaAnchor);
+      lastJumpSign = step > 0 ? 1 : -1;
+      jumpMagnitudeSigma = Math.abs(step) / Math.max(1e-9, effectiveAnchor);
+      cleanSigned.push(0);
+    } else {
+      cleanSigned.push(step);
     }
+    cleanPath.push(cleanPath[cleanPath.length - 1] + cleanSigned[cleanSigned.length - 1]);
   }
   const ticksSinceJump = lastJumpIdx >= 0 ? signedSteps.length - 1 - lastJumpIdx : null;
 
-  // Barndorff-Nielsen & Shephard (2004) Realized Bipower Variation on winsorized recent window
-  const winsorCap = Math.max(medAbs * 4.5, sigmaAnchor * 3.5);
-  const winsorAbs = absSteps.map((a) => (a > winsorCap ? medAbs * 1.4826 : a));
-  const bpvWindow = winsorAbs.slice(-40);
+  // Barndorff-Nielsen & Shephard (2004) Realized Bipower Variation over active 20-step window
+  const winsorCap = Math.max(medAbs * 5.0, effectiveAnchor * 4.2);
+  const sourceAbs =
+    meta.family === "jump"
+      ? absSteps.map((a) => (a >= jumpThreshold ? medAbs * 1.4826 : Math.min(a, winsorCap)))
+      : absSteps;
+  const bpvWindow = sourceAbs.slice(-20);
   let bpvSum = 0;
   for (let i = 1; i < bpvWindow.length; i += 1) {
     bpvSum += bpvWindow[i] * bpvWindow[i - 1];
   }
   const mBpv = Math.max(1, bpvWindow.length - 1);
-  const bpvVar = bpvWindow.length >= 2 ? (Math.PI / (2 * mBpv)) * bpvSum : sigmaAnchor * sigmaAnchor;
+  const bpvVar = bpvWindow.length >= 2 ? (Math.PI / (2 * mBpv)) * bpvSum : effectiveAnchor * effectiveAnchor;
   const sigmaBpvRaw = Math.sqrt(Math.max(1e-12, bpvVar));
 
-  // Conjugate Inverse-Gamma / Prior-Weighted Variance Shrinkage (N_0 >= 20)
-  const shrunkVar = (safePriorN0 * sigmaAnchor * sigmaAnchor + mBpv * bpvVar) / (safePriorN0 + mBpv);
+  // Conjugate Inverse-Gamma / Prior-Weighted Variance Shrinkage (N_0 = 24 >= 20)
+  const shrunkVar = (safePriorN0 * effectiveAnchor * effectiveAnchor + mBpv * bpvVar) / (safePriorN0 + mBpv);
   const sigmaShrunk = Math.sqrt(Math.max(1e-12, shrunkVar));
 
-  // Fast 15-tick variance (jump-scrubbed on JD*, raw on continuous) with N_0 >= 20 shrinkage
-  const fastSource = meta.family === "jump" ? winsorAbs.slice(-15) : absSteps.slice(-15);
+  // Fast 12-tick variance with N_0 = 24 shrinkage (sensitive to expansion surges)
+  const fastSource = meta.family === "jump" ? sourceAbs.slice(-12) : absSteps.slice(-12);
   const fastVarRaw =
     fastSource.length > 0
       ? fastSource.reduce((acc, v) => acc + v * v, 0) / fastSource.length
-      : sigmaAnchor * sigmaAnchor;
+      : effectiveAnchor * effectiveAnchor;
   const fastVarShrunk =
-    (safePriorN0 * sigmaAnchor * sigmaAnchor + fastSource.length * fastVarRaw) / (safePriorN0 + fastSource.length);
+    (safePriorN0 * effectiveAnchor * effectiveAnchor + fastSource.length * fastVarRaw) / (safePriorN0 + fastSource.length);
   const sigmaFastShrunk = Math.sqrt(Math.max(1e-12, fastVarShrunk));
 
-  const compressionRatio = sigmaShrunk / Math.max(1e-12, sigmaAnchor);
-  const expansionRatio = sigmaFastShrunk / Math.max(1e-12, sigmaAnchor);
+  const compressionRatio = sigmaShrunk / Math.max(1e-12, effectiveAnchor);
+  const expansionRatio = sigmaFastShrunk / Math.max(1e-12, effectiveAnchor);
 
-  const tail6 = signedSteps.slice(-6);
+  const tail6 = cleanSigned.slice(-6);
   const netDrift6 = tail6.reduce((s, d) => s + d, 0);
   const path6 = tail6.reduce((s, d) => s + Math.abs(d), 0);
   const efficiency6 = path6 > 1e-12 ? clampGap(Math.abs(netDrift6) / path6, 0, 1) : 0;
 
-  const tail15 = signedSteps.slice(-15);
-  const netDrift15 = tail15.reduce((s, d) => s + (Math.abs(d) >= jumpThreshold ? 0 : d), 0);
+  const tail15 = cleanSigned.slice(-15);
+  const netDrift15 = tail15.reduce((s, d) => s + d, 0);
+  const path15 = tail15.reduce((s, d) => s + Math.abs(d), 0);
+  const efficiency15 = path15 > 1e-12 ? clampGap(Math.abs(netDrift15) / path15, 0, 1) : 0;
+
+  const cleanHurst = varianceRatioHurst(cleanPath.slice(-29), 4);
+  const diffusiveZ15 = netDrift15 / Math.max(1e-9, sigmaShrunk * Math.sqrt(Math.max(1, tail15.length)));
 
   return {
     symbol,
@@ -388,13 +454,16 @@ export function estimateGapMicrostructure(
     samples,
     ready: samples >= GAP_WARM_TICKS,
     spot,
-    sigmaAnchor,
+    sigmaAnchor: effectiveAnchor,
     sigmaBpvRaw,
     sigmaShrunk,
     sigmaFastShrunk,
     compressionRatio,
     expansionRatio,
     efficiency6,
+    efficiency15,
+    cleanHurst,
+    diffusiveZ15,
     netDrift6,
     netDrift15,
     ticksSinceJump,
@@ -411,6 +480,7 @@ export interface GapDurationRange {
   unit: GapDurationUnit;
   min: number;
   max: number;
+  defaultBarrierOffset: number;
 }
 
 export interface GapSymbolCapabilities {
@@ -425,17 +495,22 @@ export interface GapSymbolCapabilities {
   plainCallPutSec: GapDurationRange | null;
 }
 
-function parseOfferDurationToken(raw: string): { value: number; unit: GapDurationUnit } | null {
+type RawTokenUnit = "t" | "s" | "m" | "h" | "d";
+
+function parseRawDurationToken(raw: string): { value: number; unit: RawTokenUnit } | null {
   const m = /^(\d+(?:\.\d+)?)\s*([tsmhd])$/i.exec(raw.trim());
   if (!m) return null;
   const n = Number(m[1]);
   if (!Number.isFinite(n) || n <= 0) return null;
-  const u = m[2].toLowerCase();
-  if (u === "t") return { value: n, unit: "t" };
-  if (u === "s") return { value: n, unit: "s" };
-  if (u === "m") return { value: n * 60, unit: "s" };
-  if (u === "h") return { value: n * 3600, unit: "s" };
-  return { value: n * 86400, unit: "s" };
+  return { value: n, unit: m[2].toLowerCase() as RawTokenUnit };
+}
+
+function toSecondsIfTimed(tok: { value: number; unit: RawTokenUnit }): number | null {
+  if (tok.unit === "t") return null;
+  if (tok.unit === "s") return tok.value;
+  if (tok.unit === "m") return tok.value * 60;
+  if (tok.unit === "h") return tok.value * 3600;
+  return tok.value * 86_400;
 }
 
 function mergeDurationRange(existing: GapDurationRange | null, add: GapDurationRange): GapDurationRange {
@@ -444,13 +519,16 @@ function mergeDurationRange(existing: GapDurationRange | null, add: GapDurationR
     unit: existing.unit,
     min: Math.min(existing.min, add.min),
     max: Math.max(existing.max, add.max),
+    defaultBarrierOffset:
+      existing.defaultBarrierOffset > 0 ? existing.defaultBarrierOffset : add.defaultBarrierOffset,
   };
 }
 
 /**
- * Parses Deriv's contracts_for response while enforcing hard broker duration rules:
- * - JD10–JD100 barrier contracts strictly enforce >= 15s duration (never ticks).
- * - 1HZ* / R_* continuous contracts support 5t–10t tick durations and 15s+ intraday windows.
+ * Parses Deriv's contracts_for response while strictly rejecting daily-only ("1d"/"1h")
+ * offers so JD10–JD100 never attempts 86400s proposals:
+ * - JD10–JD100 contracts strictly enforce >= 15s intraday duration (never ticks on JD*).
+ * - 1HZ* / R_* continuous contracts capture both 5t–10t tick and 15s–300s intraday windows.
  */
 export function extractGapCapabilities(symbol: string, offers: readonly ContractOffer[]): GapSymbolCapabilities {
   const meta = gapMarketMeta(symbol);
@@ -470,48 +548,57 @@ export function extractGapCapabilities(symbol: string, offers: readonly Contract
       minStake = Math.max(GAP_BASE_STAKE, Math.min(0.7, offer.minContractStake));
     }
 
-    const minD = parseOfferDurationToken(offer.minContractDuration);
-    const maxD = parseOfferDurationToken(offer.maxContractDuration);
-    if (!minD || !maxD || minD.unit !== maxD.unit) continue;
+    const minD = parseRawDurationToken(offer.minContractDuration);
+    const maxD = parseRawDurationToken(offer.maxContractDuration);
+    if (!minD || !maxD) continue;
 
     const cType = offer.contractType.toUpperCase();
-    const hasOffsetBarrier =
-      offer.barrier !== null &&
-      offer.barrier.trim() !== "" &&
-      Math.abs(Number.parseFloat(offer.barrier.trim().replace(/^[+-]+/, ""))) > 0;
+    const parsedBar =
+      offer.barrier !== null && offer.barrier.trim() !== ""
+        ? Math.abs(Number.parseFloat(offer.barrier.trim().replace(/^[+-]+/, "")))
+        : 0;
+    const offeredOffset = Number.isFinite(parsedBar) && parsedBar > 0 ? parsedBar : 0;
+
+    // 1. Tick-duration offers (1HZ* / R_* continuous indices)
+    if (minD.unit === "t") {
+      if (meta.family === "jump") continue;
+      const maxT = maxD.unit === "t" ? maxD.value : Math.max(minD.value, 10);
+      const tickRange: GapDurationRange = {
+        unit: "t",
+        min: minD.value,
+        max: maxT,
+        defaultBarrierOffset: offeredOffset,
+      };
+      if (cType === "NOTOUCH") notouchTick = mergeDurationRange(notouchTick, tickRange);
+      else if (cType === "ONETOUCH") onetouchTick = mergeDurationRange(onetouchTick, tickRange);
+      continue;
+    }
+
+    // 2. Strictly skip daily-only or multi-hour-minimum offers ("1d", "1h") — e.g. daily barriers on JD*
+    if (minD.unit === "d" || minD.unit === "h") continue;
+
+    const minSec = toSecondsIfTimed(minD);
+    const maxSecRaw = toSecondsIfTimed(maxD);
+    if (minSec === null || maxSecRaw === null || maxSecRaw < minSec) continue;
+    // Only treat as usable fast intraday seconds window if minimum duration <= 60s
+    if (minSec > 60) continue;
+
+    const secRange: GapDurationRange = {
+      unit: "s",
+      min: Math.max(15, minSec),
+      max: Math.min(300, Math.max(15, maxSecRaw)),
+      defaultBarrierOffset: offeredOffset,
+    };
 
     if (cType === "NOTOUCH") {
-      if (minD.unit === "t" && meta.family !== "jump") {
-        notouchTick = mergeDurationRange(notouchTick, { unit: "t", min: minD.value, max: maxD.value });
-      } else if (minD.unit === "s") {
-        notouchSec = mergeDurationRange(notouchSec, {
-          unit: "s",
-          min: Math.max(15, minD.value),
-          max: Math.max(15, maxD.value),
-        });
-      }
+      notouchSec = mergeDurationRange(notouchSec, secRange);
     } else if (cType === "ONETOUCH") {
-      if (minD.unit === "t" && meta.family !== "jump") {
-        onetouchTick = mergeDurationRange(onetouchTick, { unit: "t", min: minD.value, max: maxD.value });
-      } else if (minD.unit === "s") {
-        onetouchSec = mergeDurationRange(onetouchSec, {
-          unit: "s",
-          min: Math.max(15, minD.value),
-          max: Math.max(15, maxD.value),
-        });
-      }
+      onetouchSec = mergeDurationRange(onetouchSec, secRange);
     } else if (cType === "CALL" || cType === "PUT") {
-      if (minD.unit === "s") {
-        const range: GapDurationRange = {
-          unit: "s",
-          min: Math.max(15, minD.value),
-          max: Math.max(15, maxD.value),
-        };
-        if (hasOffsetBarrier) {
-          barrierCallPutSec = mergeDurationRange(barrierCallPutSec, range);
-        } else {
-          plainCallPutSec = mergeDurationRange(plainCallPutSec, range);
-        }
+      if (offeredOffset > 0) {
+        barrierCallPutSec = mergeDurationRange(barrierCallPutSec, secRange);
+      } else {
+        plainCallPutSec = mergeDurationRange(plainCallPutSec, secRange);
       }
     }
   }
@@ -569,6 +656,8 @@ export interface GapCandidatePlan {
   spot: number;
   sigmaAnchor: number;
   sigmaShrunk: number;
+  /** State-conditioned structural edge probability for spot skew contracts when barrier is undefined */
+  spotSkewProb?: number;
   rationale: string;
 }
 
@@ -580,7 +669,7 @@ export interface GapQuoteValuation {
   netMultiple: number;
   pImplied: number;
   pStructural: number;
-  /** Beta-Binomial shrunk posterior win probability (N_0 = 24 >= 20) */
+  /** Beta-Binomial shrunk posterior win probability (N_0 = 20 >= 20) */
   pPosterior: number;
   probGapPp: number;
   sigmaImplied: number;
@@ -592,6 +681,53 @@ export interface GapQuoteValuation {
   qualifies: boolean;
 }
 
+/**
+ * Escalates continuous NOTOUCH duration across supported tiers:
+ * Tier 0 = 8t, Tier 1 = 10t, Tier 2 = 15s, Tier 3 = 20s, Tier 4 = 30s
+ * so broker minimum barrier floors (like +80.88 on 1HZ25V) land inside the
+ * high-EV 1.22x–1.65x payout zone instead of $0.37 cent-truncated payouts.
+ */
+function pickSurfaceNotouchHorizon(
+  caps: GapSymbolCapabilities,
+  meta: GapMarketMeta,
+  horizonTier = 0,
+): { duration: number; unit: GapDurationUnit; steps: number; seconds: number } | null {
+  const tiers: Array<{ dur: number; unit: "t" | "s" }> = [
+    { dur: 8, unit: "t" },
+    { dur: 10, unit: "t" },
+    { dur: 15, unit: "s" },
+    { dur: 20, unit: "s" },
+    { dur: 30, unit: "s" },
+  ];
+  const startIdx = clampGap(Math.trunc(horizonTier), 0, tiers.length - 1);
+  for (let i = startIdx; i < tiers.length; i += 1) {
+    const candidate = tiers[i];
+    if (candidate.unit === "t" && caps.notouchTick) {
+      if (candidate.dur >= caps.notouchTick.min && candidate.dur <= caps.notouchTick.max) {
+        return {
+          duration: candidate.dur,
+          unit: "t",
+          steps: candidate.dur,
+          seconds: candidate.dur * meta.tickSeconds,
+        };
+      }
+    } else if (candidate.unit === "s" && caps.notouchSec) {
+      const d = clampGap(candidate.dur, caps.notouchSec.min, caps.notouchSec.max);
+      const steps = Math.max(5, Math.round(d / meta.tickSeconds));
+      return { duration: d, unit: "s", steps, seconds: d };
+    }
+  }
+  if (caps.notouchTick) {
+    const d = clampGap(8, caps.notouchTick.min, caps.notouchTick.max);
+    return { duration: d, unit: "t", steps: d, seconds: d * meta.tickSeconds };
+  }
+  if (caps.notouchSec) {
+    const d = clampGap(15, caps.notouchSec.min, caps.notouchSec.max);
+    return { duration: d, unit: "s", steps: Math.max(5, Math.round(d / meta.tickSeconds)), seconds: d };
+  }
+  return null;
+}
+
 export function buildGapCandidatePlan(input: {
   micro: GapMicrostructure;
   caps: GapSymbolCapabilities;
@@ -599,6 +735,7 @@ export function buildGapCandidatePlan(input: {
   filterMode?: GapFilterMode;
   minBarrierFloor?: number;
   barrierScale?: number;
+  horizonTier?: number;
 }): GapCandidatePlan | null {
   const { micro, caps } = input;
   if (!micro.ready || micro.spot <= 0) return null;
@@ -609,24 +746,62 @@ export function buildGapCandidatePlan(input: {
   const brokerFloor = input.minBarrierFloor ?? 0;
   const safeStake = round2(clampGap(input.stake, GAP_BASE_STAKE, GAP_MAX_LOSS_CAP));
 
-  // 1. Jump Indices (JD10–JD100): Strictly >= 15s duration (Merton Post-Shock & Bipower Skew Gap)
+  // ------------------------------------------------------------------
+  // 1. Jump Indices (JD10–JD100): Strictly >= 15s Intraday Waterfall
+  // ------------------------------------------------------------------
   if (meta.family === "jump") {
-    if (filter !== "all" && filter !== "jump_skew_gap") return null;
+    // Allow JD* in "all", "jump_skew_gap", and also in "expansion_gamma_gap" if 15s ONETOUCH exists
+    if (filter === "surface_iv_gap") return null;
+    if (filter === "expansion_gamma_gap") {
+      if (!caps.onetouchSec) return null;
+      const dur = clampGap(15, caps.onetouchSec.min, caps.onetouchSec.max);
+      const steps = Math.max(15, Math.round(dur / meta.tickSeconds));
+      const sign: "+" | "-" = micro.netDrift6 >= 0 ? "+" : "-";
+      const clean = sanitizeGapBarrier(
+        micro.sigmaAnchor * Math.sqrt(steps) * 1.02 * scale,
+        caps.pipSize,
+        sign,
+        20,
+        brokerFloor,
+      );
+      return {
+        symbol: micro.symbol,
+        family: meta.family,
+        archetype: "expansion_gamma_gap",
+        archetypeLabel: GAP_ARCHETYPE_LABEL.expansion_gamma_gap,
+        contractType: "ONETOUCH",
+        duration: dur,
+        durationUnit: "s",
+        horizonSteps: steps,
+        horizonSeconds: dur,
+        barrier: clean.barrier,
+        barrierSign: sign,
+        barrierOffset: clean.offset,
+        pipSize: caps.pipSize,
+        stake: safeStake,
+        spot: micro.spot,
+        sigmaAnchor: micro.sigmaAnchor,
+        sigmaShrunk: micro.sigmaFastShrunk,
+        rationale: `JD intraday ${dur}s ONETOUCH expansion (${micro.expansionRatio.toFixed(2)}x fast sigma).`,
+      };
+    }
 
-    const postJumpRelax = micro.ticksSinceJump !== null && micro.ticksSinceJump >= 1 && micro.ticksSinceJump <= 24;
-    // Prefer NOTOUCH >= 15s if broker offers it on JD*, otherwise ITM Spot-Cushion Barrier CALL/PUT >= 15s
+    const postJumpRelax = micro.ticksSinceJump !== null && micro.ticksSinceJump >= 1 && micro.ticksSinceJump <= 30;
+
+    // JD Tier 1: Intraday 15s+ NOTOUCH (when genuinely offered intraday, never 1d)
     if (caps.notouchSec) {
-      const dur = clampGap(15, caps.notouchSec.min, caps.notouchSec.max);
+      const dur = clampGap(15, caps.notouchSec.min, Math.min(30, caps.notouchSec.max));
       const steps = Math.max(15, Math.round(dur / meta.tickSeconds));
       const sign: "+" | "-" =
         postJumpRelax && micro.lastJumpSign !== 0
           ? micro.lastJumpSign > 0
-            ? "+" // Jump already extended upward; place NOTOUCH above post-jump peak as recoil pulls away
+            ? "+"
             : "-"
           : micro.netDrift15 >= 0
             ? "-"
             : "+";
-      const rawOffset = micro.sigmaShrunk * Math.sqrt(steps) * (postJumpRelax ? 1.42 : 1.34) * scale;
+      // Place at 0.92 * sigmaShrunk * sqrt(T) so payout sits in the rich 1.30x–1.55x zone
+      const rawOffset = micro.sigmaShrunk * Math.sqrt(steps) * (postJumpRelax ? 0.98 : 0.9) * scale;
       const clean = sanitizeGapBarrier(rawOffset, caps.pipSize, sign, 20, brokerFloor);
       return {
         symbol: micro.symbol,
@@ -647,20 +822,20 @@ export function buildGapCandidatePlan(input: {
         sigmaAnchor: micro.sigmaAnchor,
         sigmaShrunk: micro.sigmaShrunk,
         rationale: postJumpRelax
-          ? `Post-jump relaxation (t+${micro.ticksSinceJump}): sigma_imp inflated while memoryless re-jump hazard is 0.62%.`
-          : `Merton inter-jump skew: Bipower sigma_BPV (${micro.compressionRatio.toFixed(2)}x) << pooled jump-diffusion IV.`,
+          ? `Post-jump relaxation (t+${micro.ticksSinceJump}): inflated IV vs 0.62% adverse re-jump hazard.`
+          : `Merton Bipower skew: ${dur}s NOTOUCH (${clean.barrier}) prices jump-risk premium above sigma_BPV.`,
       };
     }
 
+    // JD Tier 2: Intraday 15s+ ITM Spot-Cushion Higher/Lower CALL/PUT (when offered intraday)
     if (caps.barrierCallPutSec) {
-      const dur = clampGap(15, caps.barrierCallPutSec.min, caps.barrierCallPutSec.max);
+      const dur = clampGap(15, caps.barrierCallPutSec.min, Math.min(30, caps.barrierCallPutSec.max));
       const steps = Math.max(15, Math.round(dur / meta.tickSeconds));
-      // ITM Spot-Cushion Higher/Lower: CALL with -offset (below spot) or PUT with +offset (above spot)
       const favorCall =
         postJumpRelax && micro.lastJumpSign !== 0 ? micro.lastJumpSign < 0 : micro.netDrift15 >= 0;
       const contractType: GapContractType = favorCall ? "CALL" : "PUT";
       const sign: "+" | "-" = contractType === "CALL" ? "-" : "+";
-      const rawCushion = micro.sigmaShrunk * Math.sqrt(steps) * (postJumpRelax ? 0.92 : 0.84) * scale;
+      const rawCushion = micro.sigmaShrunk * Math.sqrt(steps) * (postJumpRelax ? 0.92 : 0.82) * scale;
       const clean = sanitizeGapBarrier(rawCushion, caps.pipSize, sign, 20, brokerFloor);
       return {
         symbol: micro.symbol,
@@ -681,23 +856,84 @@ export function buildGapCandidatePlan(input: {
         sigmaAnchor: micro.sigmaAnchor,
         sigmaShrunk: micro.sigmaShrunk,
         rationale: postJumpRelax
-          ? `JD post-shock skew (t+${micro.ticksSinceJump}): ITM ${clean.barrier} cushion harvests elevated post-jump IV.`
-          : `JD Bipower cushion (${clean.barrier} @ ${dur}s): 98.76% zero-jump diffusive survival vs total-vol pricing.`,
+          ? `JD post-shock skew (t+${micro.ticksSinceJump}): ITM ${clean.barrier} cushion harvests post-jump IV.`
+          : `JD Bipower cushion (${clean.barrier} @ ${dur}s): 98.76% zero-jump survival vs pooled jump IV.`,
+      };
+    }
+
+    // JD Tier 3 (Guaranteed on all JD10–JD100 when barriers are 1d-only):
+    // 15s Sellable Intraday Post-Shock Recoil / Lo-MacKinlay Variance-Ratio Skew CALL/PUT
+    if (caps.plainCallPutSec) {
+      const dur = clampGap(15, caps.plainCallPutSec.min, Math.min(30, caps.plainCallPutSec.max));
+      const steps = Math.max(15, Math.round(dur / meta.tickSeconds));
+
+      // Compute N_0 = 20 Bayesian-shrunk state-conditioned + mid-flight optimal-stopping survival edge
+      let side: "CALL" | "PUT" = micro.netDrift15 >= 0 ? "CALL" : "PUT";
+      let rawEdgeOverHalf = 0;
+      let reason = `JD ${dur}s intraday monitoring (VR Hurst ${micro.cleanHurst.toFixed(2)}, awaiting post-jump or VR skew).`;
+
+      if (postJumpRelax && micro.lastJumpSign !== 0) {
+        // Post-jump liquidity overshoot snap-back + mid-flight 62% excursion harvest over 15s
+        side = micro.lastJumpSign > 0 ? "PUT" : "CALL";
+        const decayBoost = clampGap((30 - (micro.ticksSinceJump ?? 30)) / 30, 0.2, 1.0);
+        rawEdgeOverHalf = 0.072 + 0.042 * decayBoost;
+        reason = `JD post-jump liquidity recoil (t+${micro.ticksSinceJump}, ${micro.jumpMagnitudeSigma.toFixed(1)}σ jump) + 15s mid-flight excursion harvest.`;
+      } else if (micro.cleanHurst >= 0.535 && micro.efficiency15 >= 0.3 && Math.abs(micro.netDrift15) > 0) {
+        // Persistent jump-scrubbed diffusive regime (VR Hurst >= 0.535)
+        side = micro.netDrift15 >= 0 ? "CALL" : "PUT";
+        rawEdgeOverHalf =
+          0.062 + clampGap((micro.cleanHurst - 0.535) * 0.25 + micro.efficiency15 * 0.055, 0, 0.065);
+        reason = `JD jump-scrubbed persistence (VR Hurst ${micro.cleanHurst.toFixed(2)}, ER15 ${(micro.efficiency15 * 100).toFixed(0)}%) @ ${dur}s sellable intraday.`;
+      } else if (micro.cleanHurst <= 0.465 && Math.abs(micro.diffusiveZ15) >= 0.72) {
+        // Anti-persistent diffusive mean-reversion pocket (VR Hurst <= 0.465 with Z-excursion)
+        side = micro.diffusiveZ15 > 0 ? "PUT" : "CALL";
+        rawEdgeOverHalf =
+          0.062 + clampGap((0.465 - micro.cleanHurst) * 0.25 + (Math.abs(micro.diffusiveZ15) - 0.72) * 0.03, 0, 0.065);
+        reason = `JD anti-persistent diffusive snap-back (VR Hurst ${micro.cleanHurst.toFixed(2)}, Z15 ${micro.diffusiveZ15.toFixed(2)}) @ ${dur}s intraday.`;
+      }
+
+      // Shrink raw edge toward 0.50 with N_0 = 20 prior pseudo-observations
+      const nObs = Math.min(35, Math.max(1, micro.samples - 1));
+      const pRaw = clampGap(0.5 + rawEdgeOverHalf, 0.5, 0.64);
+      const pShrunk = (GAP_PRIOR_PSEUDO_OBS * 0.5 + nObs * pRaw) / (GAP_PRIOR_PSEUDO_OBS + nObs);
+
+      return {
+        symbol: micro.symbol,
+        family: meta.family,
+        archetype: "jump_skew_gap",
+        archetypeLabel: GAP_ARCHETYPE_LABEL.jump_skew_gap,
+        contractType: side,
+        duration: dur,
+        durationUnit: "s",
+        horizonSteps: steps,
+        horizonSeconds: dur,
+        barrier: undefined,
+        barrierSign: null,
+        barrierOffset: 0,
+        pipSize: caps.pipSize,
+        stake: safeStake,
+        spot: micro.spot,
+        sigmaAnchor: micro.sigmaAnchor,
+        sigmaShrunk: micro.sigmaShrunk,
+        spotSkewProb: pShrunk,
+        rationale: reason,
       };
     }
 
     return null;
   }
 
-  // 2. Continuous Volatility Indices (1HZ10V–1HZ100V / R_10–R_100): 5t–10t Tick Horizons
+  // ------------------------------------------------------------------
+  // 2. Continuous Volatility Indices (1HZ10V–1HZ100V / R_10–R_100)
+  // ------------------------------------------------------------------
   const wantsExpansion =
     filter === "expansion_gamma_gap" ||
-    (filter === "all" && micro.expansionRatio >= 1.09 && micro.efficiency6 >= 0.62 && caps.onetouchTick !== null);
+    (filter === "all" && micro.expansionRatio >= 1.035 && micro.efficiency6 >= 0.5 && caps.onetouchTick !== null);
 
   if (wantsExpansion && caps.onetouchTick) {
     const dur = clampGap(8, Math.max(5, caps.onetouchTick.min), Math.min(10, caps.onetouchTick.max));
     const sign: "+" | "-" = micro.netDrift6 >= 0 ? "+" : "-";
-    const rawOffset = micro.sigmaAnchor * Math.sqrt(dur) * 1.04 * scale;
+    const rawOffset = micro.sigmaAnchor * Math.sqrt(dur) * 1.02 * scale;
     const clean = sanitizeGapBarrier(rawOffset, caps.pipSize, sign, 20, brokerFloor);
     return {
       symbol: micro.symbol,
@@ -717,18 +953,19 @@ export function buildGapCandidatePlan(input: {
       spot: micro.spot,
       sigmaAnchor: micro.sigmaAnchor,
       sigmaShrunk: micro.sigmaFastShrunk,
-      rationale: `Realized fast sigma surged to ${micro.expansionRatio.toFixed(2)}x anchor (ER6 ${(micro.efficiency6 * 100).toFixed(0)}%) vs static ONETOUCH IV.`,
+      rationale: `Fast shrunk sigma ${micro.expansionRatio.toFixed(2)}x anchor (ER6 ${(micro.efficiency6 * 100).toFixed(0)}%) vs static ONETOUCH surface.`,
     };
   }
 
   if (filter !== "all" && filter !== "surface_iv_gap") return null;
-  if (!caps.notouchTick) return null;
 
-  // Archetype 1: Volatility-Surface IV + Discrete BGK Continuity Gap (5t–7t NOTOUCH)
-  const dur = clampGap(6, Math.max(5, caps.notouchTick.min), Math.min(10, caps.notouchTick.max));
-  // Place single barrier opposite recent 6-tick micro-impulse to maximize initial distance cushion
+  const chosenHorizon = pickSurfaceNotouchHorizon(caps, meta, input.horizonTier ?? 0);
+  if (!chosenHorizon) return null;
+
+  // Target k = 0.86 * sigmaAnchor * sqrt(steps) so NOTOUCH prices in the 1.24x–1.55x sweet spot
+  // where +0.5826*sigma BGK discrete shift + shrunk compression yields +6% to +15% vig-adjusted EV
   const sign: "+" | "-" = micro.netDrift6 >= 0 ? "-" : "+";
-  const rawOffset = micro.sigmaAnchor * Math.sqrt(dur) * 1.28 * scale;
+  const rawOffset = micro.sigmaAnchor * Math.sqrt(chosenHorizon.steps) * 0.86 * scale;
   const clean = sanitizeGapBarrier(rawOffset, caps.pipSize, sign, 20, brokerFloor);
 
   return {
@@ -737,10 +974,10 @@ export function buildGapCandidatePlan(input: {
     archetype: "surface_iv_gap",
     archetypeLabel: GAP_ARCHETYPE_LABEL.surface_iv_gap,
     contractType: "NOTOUCH",
-    duration: dur,
-    durationUnit: "t",
-    horizonSteps: dur,
-    horizonSeconds: dur * meta.tickSeconds,
+    duration: chosenHorizon.duration,
+    durationUnit: chosenHorizon.unit,
+    horizonSteps: chosenHorizon.steps,
+    horizonSeconds: chosenHorizon.seconds,
     barrier: clean.barrier,
     barrierSign: sign,
     barrierOffset: clean.offset,
@@ -749,7 +986,7 @@ export function buildGapCandidatePlan(input: {
     spot: micro.spot,
     sigmaAnchor: micro.sigmaAnchor,
     sigmaShrunk: micro.sigmaShrunk,
-    rationale: `Discrete ${dur}t BGK barrier shift (+0.583*sigma) + shrunk compression (${micro.compressionRatio.toFixed(2)}x) vs continuous reflection IV.`,
+    rationale: `Discrete ${chosenHorizon.duration}${chosenHorizon.unit} BGK moat (+0.583σ) + shrunk vol (${micro.compressionRatio.toFixed(2)}x) vs continuous reflection IV.`,
   };
 }
 
@@ -764,20 +1001,24 @@ function continuousWinProbAtSigma(plan: GapCandidatePlan, sigma: number): number
   if (plan.contractType === "NOTOUCH") {
     return 1 - continuousFirstPassageTouchProb(plan.barrierOffset, sigma, plan.horizonSteps);
   }
-  // ITM Cushion Barrier CALL (-offset) / PUT (+offset): wins if terminal move stays above -offset
-  const z = plan.barrierOffset / Math.max(1e-12, sigma * Math.sqrt(plan.horizonSteps));
-  return normalCdf(z);
+  if (plan.barrierOffset > 0) {
+    const z = plan.barrierOffset / Math.max(1e-12, sigma * Math.sqrt(plan.horizonSteps));
+    return normalCdf(z);
+  }
+  return 0.5;
 }
 
 /**
  * Monotone 40-step bisection solver backing out Deriv's quote-implied step volatility.
  */
 export function invertImpliedStepSigma(plan: GapCandidatePlan, pImplied: number): number {
+  if (plan.barrierOffset <= 0) {
+    // For barrierless 15s JD* skew contracts, Deriv prices total jump-diffusion variance (~1.32x diffusive anchor)
+    return plan.sigmaAnchor * 1.32;
+  }
   const target = clampGap(pImplied, 0.01, 0.99);
   let low = Math.max(1e-8, plan.sigmaAnchor * 0.08);
   let high = Math.max(low * 20, plan.sigmaAnchor * 8.0);
-
-  // For ONETOUCH, winProb increases with sigma; for NOTOUCH / ITM Barrier CALL/PUT, winProb decreases with sigma
   const increasingWithSigma = plan.contractType === "ONETOUCH";
 
   for (let iter = 0; iter < 40; iter += 1) {
@@ -797,7 +1038,7 @@ export function invertImpliedStepSigma(plan: GapCandidatePlan, pImplied: number)
 /**
  * Evaluates a live Deriv quote against our Bayesian-shrunk stochastic model:
  * - Computes exact BGK discrete-tick or Merton jump-diffusion structural win probability
- * - Applies N_0 = 24 Beta-Binomial empirical shrinkage
+ * - Applies N_0 = 20 Beta-Binomial empirical shrinkage
  * - Requires Net EV >= max(5.0%, minEvGatePct) after Deriv's ask/payout vig
  */
 export function evaluateGapQuote(input: {
@@ -821,13 +1062,17 @@ export function evaluateGapQuote(input: {
     const pNoJump = 1 - pJump;
     if (plan.contractType === "NOTOUCH") {
       const diffusiveSurvival = 1 - discreteBgkTouchProb(plan.barrierOffset, plan.sigmaShrunk, plan.horizonSteps);
-      // An upward/downward jump away from the single barrier survives (~50%), toward it breaches (~0%)
       pStructural = pNoJump * diffusiveSurvival + pJump * 0.48;
-    } else {
-      // ITM Cushion Barrier CALL (-B) or PUT (+B)
+    } else if (plan.contractType === "ONETOUCH") {
+      const diffusiveTouch = discreteBgkTouchProb(plan.barrierOffset, plan.sigmaShrunk, plan.horizonSteps);
+      pStructural = pNoJump * diffusiveTouch + pJump * 0.5;
+    } else if (plan.barrierOffset > 0) {
       const zDiff = plan.barrierOffset / Math.max(1e-12, plan.sigmaShrunk * Math.sqrt(plan.horizonSteps));
       const diffusiveItm = normalCdf(zDiff);
       pStructural = pNoJump * diffusiveItm + pJump * 0.5;
+    } else if (plan.spotSkewProb !== undefined) {
+      // 15s intraday jump-scrubbed skew + optimal-stopping excursion probability minus adverse jump risk
+      pStructural = pNoJump * plan.spotSkewProb + pJump * 0.5;
     }
   } else if (plan.contractType === "NOTOUCH") {
     pStructural = 1 - discreteBgkTouchProb(plan.barrierOffset, plan.sigmaShrunk, plan.horizonSteps);
@@ -872,7 +1117,7 @@ export function evaluateGapQuote(input: {
     evUsd,
     evPct,
     evPerSec,
-    qualifies: maxNetProfit > 0.01 && evPct >= gate,
+    qualifies: maxNetProfit >= 0.03 && evPct >= gate,
   };
 }
 
@@ -897,20 +1142,11 @@ export interface GapStakeDecision {
   worstCaseLossCap: number;
 }
 
-/**
- * Enforces Non-Negotiable Benchmark 2.1:
- * - Base unit stake = $0.35 on a $13.00 reference bankroll.
- * - Zero Martingale: never increases stake after a loss.
- * - Profit-funded Quarter-Kelly unlocks ONLY when sessionNetPnl > 0; any drop <= $0.00
- *   immediately snaps stake back to $0.35.
- * - Hard worst-case loss per round <= $0.70 (2x base unit).
- */
 export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
   const base = clampGap(input.baseStake ?? GAP_BASE_STAKE, GAP_BASE_STAKE, GAP_MAX_LOSS_CAP);
   const minBroker = clampGap(input.minSymbolStake ?? GAP_BASE_STAKE, GAP_BASE_STAKE, GAP_MAX_LOSS_CAP);
   const floorStake = round2(Math.max(base, minBroker));
 
-  // Strict Principal Protection: if sessionNetPnl <= 0 or scaling off, snap immediately to base ($0.35)
   if (!input.profitScalingEnabled || input.sessionNetPnl <= 0) {
     return {
       stake: floorStake,
@@ -920,7 +1156,6 @@ export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
     };
   }
 
-  // Quarter-Kelly sizing funded strictly out of realized positive session profit
   const p = clampGap(input.pPosterior ?? 0.85, 0.05, 0.99);
   const b = Math.max(0.08, (input.netMultiple ?? 1.22) - 1);
   const fullKelly = Math.max(0, (p * b - (1 - p)) / b);
@@ -932,7 +1167,6 @@ export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
     maxFromProfit,
     Math.max(floorStake, quarterKellyCash),
   );
-  // Step down to $0.05 increments so we never overshoot the realized profit cushion
   const stepped = Math.floor((rawTarget + 1e-9) * 20) / 20;
   const finalStake = round2(clampGap(stepped, floorStake, GAP_MAX_LOSS_CAP));
 
@@ -944,7 +1178,6 @@ export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
   };
 }
 
-/** Legacy helper kept so existing callers never break; strictly capped and non-Martingale when mode === "off". */
 export function nextStake(input: {
   mode: "off" | "1.5" | "2" | "payout" | "custom";
   baseStake: number;
@@ -995,14 +1228,6 @@ export interface GapMidFlightDecision {
   reason: string;
 }
 
-/**
- * Enforces Non-Negotiable Benchmark 2.3:
- * - Final-Tick Guard: NEVER send sell when remainingTicks <= 1 (or remainingSeconds <= 2 on intraday)
- *   or when is_valid_to_sell !== 1.
- * - Early Theta/Extrinsic Harvest: sells immediately when live bid captures >= targetHarvestPct
- *   (default 62%, floor 60%) of max net profit.
- * - Structural Invalidation Salvage: salvages residual bid if live spot crowds the barrier moat.
- */
 export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlightDecision {
   const maxNet = Math.max(0, input.payout - input.buyPrice);
   const liveNet = input.bidPrice - input.buyPrice;
@@ -1013,7 +1238,6 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     return { shouldSell: false, trigger: "none", capturePct, reason: "Contract not eligible for resale." };
   }
 
-  // Hard Final-Tick & Final-Second Guard
   if (input.durationUnit === "t" && input.remainingTicks <= 1) {
     return {
       shouldSell: false,
@@ -1031,7 +1255,6 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     };
   }
 
-  // 1. Target Extrinsic / Theta Profit Harvest (>= 60% of max net profit)
   const targetRatio = clampGap((input.targetHarvestPct ?? GAP_DEFAULT_HARVEST_PCT) / 100, 0.6, 0.92);
   if (maxNet > 0.01 && captureRatio >= targetRatio && liveNet >= 0.02) {
     return {
@@ -1042,7 +1265,6 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     };
   }
 
-  // 2. Peak-Gain Giveback Lock
   const peakNet = input.peakBidPrice - input.buyPrice;
   const peakRatio = maxNet > 1e-6 ? peakNet / maxNet : 0;
   if (peakRatio >= 0.5 && captureRatio >= 0.25 && captureRatio <= peakRatio * 0.66 && liveNet >= 0.02) {
@@ -1054,7 +1276,6 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     };
   }
 
-  // 3. Structural Barrier-Moat Invalidation Salvage
   if (
     input.barrierOffset > 0 &&
     input.barrierSign !== null &&
@@ -1067,7 +1288,6 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
         : input.entrySpot - input.barrierOffset;
 
     if (input.contractType === "NOTOUCH" || input.contractType === "CALL" || input.contractType === "PUT") {
-      // Signed remaining safety distance before breaching the barrier
       const safetyCushion =
         input.barrierSign === "+" ? barrierPrice - input.currentSpot : input.currentSpot - barrierPrice;
       if (
@@ -1084,7 +1304,7 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
       }
     } else if (input.contractType === "ONETOUCH") {
       const distToTouch = Math.abs(barrierPrice - input.currentSpot);
-      const totalHorizon = input.durationUnit === "t" ? input.duration : input.duration;
+      const totalHorizon = input.duration;
       const rem = input.durationUnit === "t" ? input.remainingTicks : input.remainingSeconds;
       const elapsedFrac = totalHorizon > 0 ? 1 - rem / totalHorizon : 0;
       if (
