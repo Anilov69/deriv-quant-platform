@@ -10,6 +10,9 @@ export interface ScissorsCanvasState {
   entrySpot: number;
   innerOffset: number;
   outerOffset: number;
+  separationRatio?: number;
+  otStake?: number;
+  ntStake?: number;
   shortDuration: number;
   shortUnit: ScissorsDurationUnit;
   longDuration: number;
@@ -151,6 +154,14 @@ export default function ScissorsPhaseCanvas({ state }: Props): ReactElement {
         ctx.fillRect(xOrigin, yOuter, xShieldEnd - xOrigin, Math.max(0, padT + plotH - yOuter));
       }
 
+      // Highlight Stage-1 Strict Separation Pocket [B_inner, B_outer) x [0, T_short] (early Golden 2x corridor!)
+      if (Math.abs(yInner - yOuter) >= 1.5) {
+        ctx.fillStyle = "rgba(16, 185, 129, 0.18)";
+        const pocketTop = Math.min(yInner, yOuter);
+        const pocketH = Math.abs(yInner - yOuter);
+        ctx.fillRect(xOrigin, pocketTop, xShieldEnd - xOrigin, pocketH);
+      }
+
       // Highlight Zone II (Golden Double-Harvest Window [T_short, T_long] beyond B_inner!)
       ctx.fillStyle = "rgba(16, 185, 129, 0.13)";
       if (pol > 0) {
@@ -281,6 +292,9 @@ export default function ScissorsPhaseCanvas({ state }: Props): ReactElement {
 
       // Top HUD inside Canvas
       const winSimPct = (((countZone1 + countZone2) / SIM_PATHS) * 100).toFixed(1);
+      const kDisp =
+        snap.separationRatio ??
+        (snap.outerOffset > 0 ? Number((snap.innerOffset / snap.outerOffset).toFixed(2)) : 1);
       ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
       ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "left";
@@ -290,7 +304,9 @@ export default function ScissorsPhaseCanvas({ state }: Props): ReactElement {
           formatScissorsDuration(snap.shortDuration, snap.shortUnit) +
           ") × OT(" +
           formatScissorsDuration(snap.longDuration, snap.longUnit) +
-          ") · Green Paths " +
+          ") · k=" +
+          kDisp.toFixed(2) +
+          " · Green " +
           winSimPct +
           "% · Skew " +
           (snap.calendarSkewPct >= 0 ? "+" : "") +

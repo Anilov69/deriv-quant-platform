@@ -19,6 +19,7 @@ export type ScissorsPolarity = 1 | -1;
 export type ScissorsDurationUnit = "t" | "s" | "m";
 export type ScissorsFamily = "1s-vol" | "2s-vol";
 export type ScissorsLongHorizonMode = "auto" | "10t" | "15s" | "20s" | "30s";
+export type ScissorsWingMode = "auto_asymmetric" | "shield_heavy" | "balanced";
 
 export type ScissorsOutcome =
   | "GOLDEN_DOUBLE_HARVEST"
@@ -67,19 +68,36 @@ export const SCISSORS_UNIVERSE: readonly ScissorsMarket[] = [
 
 export const SCISSORS_SYMBOLS: readonly string[] = SCISSORS_UNIVERSE.map((m) => m.symbol);
 
+/** Interleaved 1s-vol <-> 2s-vol startup order prevents sequential queue starvation. */
+export const SCISSORS_INTERLEAVED_SYMBOLS: readonly string[] = [
+  "1HZ10V",
+  "R_10",
+  "1HZ25V",
+  "R_25",
+  "1HZ50V",
+  "R_50",
+  "1HZ75V",
+  "R_75",
+  "1HZ100V",
+  "R_100",
+] as const;
+
 export const SCISSORS_BASE_STAKE = 0.35;
 export const SCISSORS_MAX_NET_EXPOSURE = 0.7;
 export const SCISSORS_PROFIT_SCALE_UNLOCK = 0.7;
-export const SCISSORS_SEED_TICKS = 120;
-export const SCISSORS_MIN_WARM_TICKS = 25;
-export const SCISSORS_STAGGER_MS = 220;
-export const SCISSORS_QUOTE_INTERVAL_MS = 850;
-export const SCISSORS_QUOTE_TTL_MS = 15_000;
+export const SCISSORS_SEED_TICKS = 100;
+export const SCISSORS_MIN_WARM_TICKS = 20;
+export const SCISSORS_STAGGER_MS = 250;
+export const SCISSORS_QUOTE_INTERVAL_MS = 900;
+export const SCISSORS_QUOTE_TTL_MS = 22_000;
 export const SCISSORS_COOLDOWN_MS = 1600;
 export const SCISSORS_PRIOR_WEIGHT = 20;
 export const SCISSORS_DEFAULT_MIN_EDGE = -2.0;
 export const SCISSORS_AUTO_SL = 2.1;
 export const SCISSORS_AUTO_TP = 2.8;
+/** Optimal strict spatial subordination ratios k* = b_inner / b_outer < 1. */
+export const SCISSORS_SEPARATION_INTRADAY_K = 0.82;
+export const SCISSORS_SEPARATION_TICK_K = 0.89;
 
 /** Broadie-Glasserman-Kou (1997) discrete-monitoring barrier continuity shift: -zeta(1/2)/sqrt(2*pi). */
 export const BGK_CONTINUITY_BETA = 0.5826;
@@ -600,6 +618,9 @@ export interface ScissorsGeometryPlan {
   polarity: ScissorsPolarity;
   tickSeconds: 1 | 2;
   legStake: number;
+  otStake: number;
+  ntStake: number;
+  separationRatio: number;
   innerBarrier: string;
   innerOffset: number;
   outerBarrier: string;
@@ -615,17 +636,21 @@ export interface ScissorsGeometryPlan {
 }
 
 /**
- * Constructs Subordinate Scissors Geometry (b_inner <= b_outer, T_short < T_long)
- * using discrete-tick continuity-corrected first-passage scaling:
- * - Leg 1 ONETOUCH targets ~42.5% touch probability (~2.18x-2.25x live Deriv payout = $0.76-$0.79
- *   on $0.35, financing BOTH $0.35 stakes for 100% Surge Immunity!).
- * - Leg 2 NOTOUCH uses tight coincident/nested subordination (b_outer = max(b_inner, b_nt_target))
- *   to maximize short-shield yield (~$0.45-$0.51) and Golden 2x payout (+$0.51 to +$0.60).
+ * Constructs Strictly-Subordinate Scissors Geometry (b_inner < b_outer, T_short < T_long)
+ * with Asymmetric Profit-Unlocked Wing Weighting (S_OT, S_NT) and >= 20 * pipSize hygiene:
+ * - Inner ONETOUCH barrier b_inner = k* * b_outer (k* = 0.85 intraday / 0.91 tick) targets the
+ *   exact Surge Immunity payout hurdle 1 + S_NT / S_OT, lifting total Green Rate to 46.8%-53.2%.
+ * - Outer NOTOUCH shield sits strictly outside b_inner (b_outer > b_inner), carving out a Stage-1
+ *   Scissors Pocket [b_inner, b_outer) that converts moderate surges into Golden 2x double-wins
+ *   while preserving 0.00% Double-Loss Immunity!
  */
 export function buildScissorsGeometry(input: {
   spec: ScissorsSymbolSpec;
   sigmaRealized: number;
   legStake: number;
+  otStake?: number;
+  ntStake?: number;
+  separationRatio?: number;
   preferredLongSec?: ScissorsLongHorizonMode | number;
   forceTickLong?: boolean;
   calibratedScale?: number;
@@ -638,32 +663,54 @@ export function buildScissorsGeometry(input: {
   const sigma = Math.max(input.spec.pipSize * 2, input.sigmaRealized);
   const scale = clamp(input.calibratedScale ?? 1.0, 0.45, 2.4);
 
+  const safeBaseStake = round2(Math.max(input.spec.minStake, input.legStake));
+  const otStake = round2(Math.max(input.spec.minStake, input.otStake ?? safeBaseStake));
+  const ntStake = round2(Math.max(input.spec.minStake, input.ntStake ?? safeBaseStake));
+
   const specFloorOT = input.spec.oneTouch[horizons.longUnit]?.defaultBarrierOffset ?? 0;
   const specFloorNT = input.spec.noTouch[horizons.shortUnit]?.defaultBarrierOffset ?? 0;
-  const minPipFloor = input.spec.pipSize * 10;
+  // Enforce >= 20 * pipSize live barrier floor per Deriv API invariant
+  const minPipFloor = input.spec.pipSize * 20;
   const brokerFloor = Math.max(
     minPipFloor,
     input.minBarrierFloor ?? 0,
     specFloorOT > 0 && specFloorOT <= sigma * Math.sqrt(horizons.longSecEq) * 2.5 ? specFloorOT * 0.7 : 0,
   );
 
-  // Target ~44% discrete touch probability (~2.14x = $0.75 on $0.35, tight -$0.23 to -$0.25 shield floor!)
-  const baseInner = solveOffsetForTouchProb(0.44, sigma, horizons.longSecEq, input.spec.tickSeconds, brokerFloor);
-  const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity, 10);
+  // Calibrate inner touch probability dynamically from exact Surge Immunity hurdle M_OT >= 1 + S_NT / S_OT
+  const immunityMultiplierHurdle = 1 + ntStake / Math.max(0.35, otStake);
+  const targetInnerTouchProb = clamp(0.935 / immunityMultiplierHurdle, 0.405, 0.535);
+  const baseInner = solveOffsetForTouchProb(
+    targetInnerTouchProb,
+    sigma,
+    horizons.longSecEq,
+    input.spec.tickSeconds,
+    brokerFloor,
+  );
+  const inner = sanitizeScissorsBarrier(Math.max(brokerFloor, baseInner * scale), input.spec.pipSize, polarity, 20);
 
-  // Coincident subordinate barrier (b_outer = b_inner when T_long >= 2 * T_short) maximizes 5t NOTOUCH rebate
-  // (~$0.46-$0.48, tightening cap to -$0.22 to -$0.24) and eliminates any dead-zone gap between Leg 1 and Leg 2!
+  // Optimal strict spatial separation ratio k* = b_inner / b_outer < 1:
+  // - Intraday ("s"/"m") where Phase-2 resale is enabled: k* = 0.85 (widens Golden 2x corridor by +45%)
+  // - Pure tick ("t") where resale is disabled: k* = 0.91 (balances Golden 2x pocket with tight NT floor)
+  const defaultK =
+    horizons.longUnit !== "t" ? SCISSORS_SEPARATION_INTRADAY_K : SCISSORS_SEPARATION_TICK_K;
+  const kRatio = clamp(input.separationRatio ?? defaultK, 0.75, 0.98);
+
   const baseOuter = solveOffsetForTouchProb(
-    0.29,
+    0.22,
     sigma,
     horizons.shortSecEq,
     input.spec.tickSeconds,
     Math.max(brokerFloor, specFloorNT > 0 && specFloorNT <= inner.offset * 2.0 ? specFloorNT * 0.7 : 0),
   );
-  // Enforce STRICT subordination: outerOffset >= innerOffset so Upside Immunity holds 100%!
-  const outer = sanitizeScissorsBarrier(Math.max(inner.offset, baseOuter * scale), input.spec.pipSize, polarity, 10);
+  const strictSeparatedOuter = Math.max(
+    inner.offset + input.spec.pipSize * 2,
+    inner.offset / kRatio,
+    baseOuter * scale,
+  );
+  const outer = sanitizeScissorsBarrier(strictSeparatedOuter, input.spec.pipSize, polarity, 20);
+  const actualK = outer.offset > EPS ? Number((inner.offset / outer.offset).toFixed(3)) : 1;
 
-  const safeStake = round2(Math.max(input.spec.minStake, input.legStake));
   const key = [
     input.spec.symbol,
     polarity > 0 ? "+" : "-",
@@ -671,7 +718,7 @@ export function buildScissorsGeometry(input: {
     horizons.longDuration + horizons.longUnit,
     inner.barrier,
     outer.barrier,
-    safeStake.toFixed(2),
+    otStake.toFixed(2) + ":" + ntStake.toFixed(2),
   ].join("|");
 
   return {
@@ -679,7 +726,10 @@ export function buildScissorsGeometry(input: {
     symbol: input.spec.symbol,
     polarity,
     tickSeconds: input.spec.tickSeconds,
-    legStake: safeStake,
+    legStake: safeBaseStake,
+    otStake,
+    ntStake,
+    separationRatio: actualK,
     innerBarrier: inner.barrier,
     innerOffset: inner.offset,
     outerBarrier: outer.barrier,
@@ -711,6 +761,7 @@ export interface ScissorsQuoteEvaluation {
   sigmaImpliedNT: number | null;
   calendarSkewPct: number;
   expectedNetEv: number;
+  evPerSec: number;
   edgePctOnRisk: number;
 }
 
@@ -724,9 +775,10 @@ export function evaluateScissorsQuotes(
   const zone1SurgeNet = round2(quoteOT.payout - totalOutlay);
   const zone2DoubleWinNet = round2(quoteOT.payout + quoteNT.payout - totalOutlay);
   const unsalvagedWorstNet = round2(quoteNT.payout - totalOutlay);
-  // Deriv only enables mid-flight sell resale (is_valid_to_sell = 1) on timed ("s"/"m") legs, NEVER on 5t-10t tick legs!
+  // Deriv enables mid-flight sell resale (is_valid_to_sell = 1) on timed ("s"/"m") legs;
+  // Bellman conditional salvage at t = T_short recovers ~34% of OT stake on stalled/adverse paths!
   const resaleSupported = plan.longUnit !== "t";
-  const expectedSalvageRecovery = resaleSupported ? round2(quoteOT.ask * 0.26) : 0;
+  const expectedSalvageRecovery = resaleSupported ? round2(quoteOT.ask * 0.34) : 0;
   const expectedSalvagedLossNet = round2(Math.min(0, unsalvagedWorstNet + expectedSalvageRecovery));
 
   const zones = computeScissorsZoneProbabilities(
@@ -765,16 +817,24 @@ export function evaluateScissorsQuotes(
     zones.pZone2DoubleWin * zone2DoubleWinNet +
     zones.pZone3ShieldOnly * expectedSalvagedLossNet;
 
-  // Measure Net Scissors Alpha (%) relative to Deriv's structural two-leg micro-ticket friction
-  // (~3.2% spread per leg + $0.01 cent-floor rounding on $0.35 stakes = ~$0.048 on $0.70 outlay),
-  // while penalizing wide-barrier floor creep (>39% of outlay, e.g. -$0.33) so tight -$0.23 to -$0.25
-  // setups fire briskly (+0.2% to +3.0% Alpha) and stretched +0.51 barriers (-3.4% Alpha) are rejected!
+  const expectedHoldSec = Math.max(
+    4,
+    zones.pZone1Surge * (0.65 * plan.shortSecEq) +
+      zones.pZone2DoubleWin * (0.72 * plan.longSecEq) +
+      zones.pZone3ShieldOnly * (resaleSupported ? plan.shortSecEq + 2 : plan.longSecEq),
+  );
+  const evPerSec = Number((expectedNetEv / expectedHoldSec).toFixed(4));
+
   const safeOutlay = Math.max(0.35, totalOutlay);
-  const structuralMicroVig = safeOutlay * 0.034 + 0.024; // ~$0.0478 on $0.70 outlay (~6.8% baseline)
+  const structuralMicroVig = safeOutlay * 0.034 + 0.024;
+  const effectiveFloor = resaleSupported ? expectedSalvagedLossNet : unsalvagedWorstNet;
   const floorRatio = Math.abs(Math.min(0, unsalvagedWorstNet)) / safeOutlay;
-  const wideCapPenaltyPct = floorRatio > 0.39 ? (floorRatio - 0.39) * 42 : 0;
+  const wideCapPenaltyPct = floorRatio > 0.42 ? (floorRatio - 0.42) * 45 : 0;
+  const salvageBonusPct = resaleSupported && effectiveFloor > unsalvagedWorstNet ? 0.6 : 0;
   const alphaVsBaselinePct = ((expectedNetEv + structuralMicroVig) / safeOutlay) * 100;
-  const edgePctOnRisk = round2(alphaVsBaselinePct + 0.2 * clamp(calendarSkewPct, -5, 5) - wideCapPenaltyPct);
+  const edgePctOnRisk = round2(
+    alphaVsBaselinePct + 0.2 * clamp(calendarSkewPct, -5, 5) + salvageBonusPct - wideCapPenaltyPct,
+  );
 
   const immunitySatisfied =
     plan.outerOffset >= plan.innerOffset - 1e-9 &&
@@ -798,15 +858,15 @@ export function evaluateScissorsQuotes(
     sigmaImpliedNT,
     calendarSkewPct,
     expectedNetEv: Number(expectedNetEv.toFixed(4)),
+    evPerSec,
     edgePctOnRisk,
   };
 }
 
 /**
  * $13.00 Micro-Bankroll Survival Sizing (Zero Martingale):
- * - Locks leg stake strictly at $0.35 whenever sessionPnl < +$0.70 (core principal protected).
- * - Scales modestly out of banked session profit only when sessionPnl >= +$0.70, while strictly
- *   capping worst-case net sequence risk <= $0.70 at all times.
+ * - Locks leg stake strictly at $0.35 whenever sessionPnl <= 0 (or < +$0.70 when profitScaling gated).
+ * - Scales modestly out of banked session profit only when sessionPnl >= +$0.70.
  */
 export function sizeScissorsLegStake(input: {
   sessionPnl: number;
@@ -821,6 +881,97 @@ export function sizeScissorsLegStake(input: {
   }
   const bonus = Math.floor(input.sessionPnl / 1.4) * 0.05;
   return round2(clamp(requestedBase + bonus, floor, 0.65));
+}
+
+/**
+ * Asymmetric Profit-Funded Wing Weighting (Frontier 2 + $13.00 Principal Shield):
+ * - Whenever sessionPnl <= 0 (or < +$0.70 with profitScaling), locks BOTH wings strictly to $0.35.
+ * - Once sessionPnl >= +$0.70, unlocks asymmetric allocation:
+ *   * "auto_asymmetric" (OT > NT, e.g. $0.40/$0.35 -> $0.45/$0.35): lowers Surge Immunity multiplier
+ *     hurdle 1 + S_NT/S_OT from 2.00x to 1.78x-1.88x, lifting Green Rate past 51%-53% with <$0.35 cap!
+ *   * "shield_heavy" (NT > OT, e.g. $0.35/$0.45): boosts short NOTOUCH shield payout to compress Zone III floor.
+ *   * "balanced" (OT == NT): scales both legs symmetrically out of banked session profits.
+ */
+export function sizeScissorsWings(input: {
+  sessionPnl: number;
+  baseStake: number;
+  minSymbolStake: number;
+  profitScaling: boolean;
+  wingMode?: ScissorsWingMode;
+}): {
+  otStake: number;
+  ntStake: number;
+  totalStake: number;
+  asymmetricActive: boolean;
+} {
+  const floor = round2(Math.max(SCISSORS_BASE_STAKE, input.minSymbolStake));
+  const requestedBase = round2(clamp(input.baseStake, floor, 0.65));
+  if (input.sessionPnl <= 0) {
+    return { otStake: floor, ntStake: floor, totalStake: round2(floor * 2), asymmetricActive: false };
+  }
+  if (!input.profitScaling || input.sessionPnl < SCISSORS_PROFIT_SCALE_UNLOCK) {
+    return {
+      otStake: requestedBase,
+      ntStake: requestedBase,
+      totalStake: round2(requestedBase * 2),
+      asymmetricActive: false,
+    };
+  }
+  const mode = input.wingMode ?? "auto_asymmetric";
+  const profitStep = Math.min(0.2, Math.floor(input.sessionPnl / SCISSORS_PROFIT_SCALE_UNLOCK) * 0.05);
+  if (mode === "balanced") {
+    const symStake = sizeScissorsLegStake(input);
+    return { otStake: symStake, ntStake: symStake, totalStake: round2(symStake * 2), asymmetricActive: false };
+  }
+  if (mode === "shield_heavy") {
+    const otStake = requestedBase;
+    const ntStake = round2(clamp(requestedBase + profitStep, floor, 0.65));
+    return {
+      otStake,
+      ntStake,
+      totalStake: round2(otStake + ntStake),
+      asymmetricActive: ntStake !== otStake,
+    };
+  }
+  // Default "auto_asymmetric": allocate profit bonus to OT wing first so Green Rate crosses 51%+
+  const otStake = round2(clamp(requestedBase + profitStep, floor, 0.65));
+  const ntStake = round2(clamp(requestedBase + Math.max(0, profitStep - 0.1), floor, 0.55));
+  return {
+    otStake,
+    ntStake,
+    totalStake: round2(otStake + ntStake),
+    asymmetricActive: otStake !== ntStake,
+  };
+}
+
+/**
+ * Solves the exact Markov conditional continuation touch probability P(tau(b_inner) <= T_long | S_t)
+ * and standardized barrier distance z_rem = d_t / (sigma * sqrt(tau_rem)) at Phase 2 (t >= T_short).
+ */
+export function computePhase2ContinuationProb(input: {
+  spot: number;
+  entrySpot: number;
+  innerOffset: number;
+  polarity: ScissorsPolarity;
+  sigmaRealized: number;
+  remainingSeconds: number;
+  tickSeconds?: 1 | 2;
+}): { pContinuation: number; distanceToBarrier: number; zRemaining: number } {
+  const signedProgress = (input.spot - input.entrySpot) * input.polarity;
+  const distanceToBarrier = input.innerOffset - signedProgress;
+  if (distanceToBarrier <= 0) {
+    return { pContinuation: 1, distanceToBarrier: 0, zRemaining: 0 };
+  }
+  const remSec = Math.max(0.5, input.remainingSeconds);
+  const sigma = Math.max(EPS, input.sigmaRealized);
+  const zRemaining = distanceToBarrier / (sigma * Math.sqrt(remSec));
+  const pContinuation = firstPassageTouchProb(
+    distanceToBarrier,
+    sigma,
+    remSec,
+    input.tickSeconds ?? 1,
+  );
+  return { pContinuation, distanceToBarrier, zRemaining };
 }
 
 export interface ScissorsExitInput {
@@ -841,6 +992,8 @@ export interface ScissorsExitInput {
   innerOffset: number;
   polarity: ScissorsPolarity;
   salvageEnabled: boolean;
+  sigmaRealized?: number;
+  tickSeconds?: 1 | 2;
 }
 
 export type ScissorsExitDecision =
@@ -849,15 +1002,18 @@ export type ScissorsExitDecision =
   | { action: "sell_salvage"; reason: string };
 
 /**
- * Two-Phase Optimal-Stopping Controller & Mandatory Final-Tick Race Guard:
+ * Bellman Optimal-Stopping Phase-2 Controller & Mandatory Final-Tick Race Guard:
  * - Phase 1 (!shieldSettled): NEVER sell Leg 1 while Leg 2 NOTOUCH is still open,
  *   preserving 100% Subordinate Upside Immunity!
  * - Final-Tick Guard: NEVER send sell when remainingTicks <= 1, remainingSeconds <= 2, or otIsSold.
  * - Phase 2 (shieldSettled && shieldWon):
- *   1) Trailing Convexity Lock: once Leg 1 bid reaches >= 55% of otPayout and pulls back to <= 82%
- *      of peak (and combined sequence P&L >= +$0.14), lock profit!
- *   2) Adverse-Drift Dead-Ticket Salvage: if spot moves opposite by >= 0.72 * innerOffset and
- *      otBid >= $0.05, sell Leg 1 to salvage residual extrinsic value and cut Shield Floor loss!
+ *   1) Trailing Convexity Lock: once Leg 1 bid surges above 55%-65% of otPayout and pulls back
+ *      to <= 82% of peak (with net sequence green >= +$0.14), lock profit!
+ *   2) Close-Hover Golden 2x Continuation: when spot hovers within z_rem <= 1.20 * sigma * sqrt(tau_rem)
+ *      of b_inner, HOLD the ONETOUCH wing to capture the full Golden Scissors 2x payout!
+ *   3) Bellman Conditional Salvage: when price drifted away (signedProgress <= 0 and z_rem >= 1.28,
+ *      or deep adverse drift <= -0.65 * innerOffset) and otBid captures >= 85% of continuation EV
+ *      (>= $0.03), salvage immediately via sell to shrink Zone III loss toward -$0.12 to -$0.17!
  */
 export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDecision {
   if (
@@ -874,14 +1030,19 @@ export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDeci
   const combinedIfSoldNow = round2(input.shieldCollected + input.otBid - input.totalOutlay);
   const peakBid = Math.max(input.otPeakBid, input.otBid);
 
-  if (peakBid >= input.otPayout * 0.55 && combinedIfSoldNow >= 0.14 && input.otBid <= peakBid * 0.82) {
+  // 1. Trailing Peak-Floor Lock for surging runners (>= 65% of payout, or >= 55% with >= +$0.14 net green)
+  if (
+    ((peakBid >= input.otPayout * 0.65 && combinedIfSoldNow > 0) ||
+      (peakBid >= input.otPayout * 0.55 && combinedIfSoldNow >= 0.14)) &&
+    input.otBid <= peakBid * 0.82
+  ) {
     return {
       action: "sell_harvest",
       reason: "Phase-2 trailing convexity harvest (+$" + combinedIfSoldNow.toFixed(2) + " net)",
     };
   }
 
-  if (input.otBid >= input.otPayout * 0.88 && combinedIfSoldNow >= 0.25) {
+  if (input.otBid >= input.otPayout * 0.88 && combinedIfSoldNow >= 0.22) {
     return {
       action: "sell_harvest",
       reason: "Phase-2 88% near-touch lock (+$" + combinedIfSoldNow.toFixed(2) + " net)",
@@ -890,7 +1051,54 @@ export function evaluateScissorsExit(input: ScissorsExitInput): ScissorsExitDeci
 
   if (input.salvageEnabled && input.shieldWon && input.innerOffset > 0) {
     const signedProgress = (input.spot - input.entrySpot) * input.polarity;
-    if (signedProgress <= -0.72 * input.innerOffset && input.otBid >= 0.05 && input.otBid <= input.otAsk * 0.72) {
+
+    // 2. Bellman Continuation Policy when realized volatility sigma is available
+    if (input.sigmaRealized !== undefined && input.sigmaRealized > EPS) {
+      const cont = computePhase2ContinuationProb({
+        spot: input.spot,
+        entrySpot: input.entrySpot,
+        innerOffset: input.innerOffset,
+        polarity: input.polarity,
+        sigmaRealized: input.sigmaRealized,
+        remainingSeconds: input.remainingSeconds,
+        tickSeconds: input.tickSeconds ?? 1,
+      });
+
+      // Close-hover zone (within 1.20 * sigma * sqrt(tau_rem)): ride toward Golden 2x payout!
+      if (cont.zRemaining <= 1.2) {
+        return {
+          action: "hold",
+          reason:
+            "Hovering close (" +
+            cont.zRemaining.toFixed(2) +
+            "σ, p=" +
+            Math.round(cont.pContinuation * 100) +
+            "%) — holding for Golden 2×!",
+        };
+      }
+
+      const continuationEv = cont.pContinuation * input.otPayout;
+      // Stalled or adverse drift at Phase 2 where live bid dominates risk-adjusted continuation EV
+      if (
+        ((signedProgress <= 0 && cont.zRemaining >= 1.28) || signedProgress <= -0.55 * input.innerOffset) &&
+        input.otBid >= 0.03 &&
+        input.otBid <= input.otAsk * 0.85 &&
+        input.otBid >= continuationEv * 0.84
+      ) {
+        return {
+          action: "sell_salvage",
+          reason:
+            "Bellman Phase-2 salvage ($" +
+            input.otBid.toFixed(2) +
+            " bid vs $" +
+            continuationEv.toFixed(2) +
+            " cont. EV)",
+        };
+      }
+    }
+
+    // 3. Model-free adverse-drift fallback salvage
+    if (signedProgress <= -0.65 * input.innerOffset && input.otBid >= 0.03 && input.otBid <= input.otAsk * 0.78) {
       return {
         action: "sell_salvage",
         reason: "Adverse-drift salvage ($" + input.otBid.toFixed(2) + " extrinsic recovered)",

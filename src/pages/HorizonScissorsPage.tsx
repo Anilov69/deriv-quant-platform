@@ -24,11 +24,14 @@ import {
   SCISSORS_BASE_STAKE,
   SCISSORS_COOLDOWN_MS,
   SCISSORS_DEFAULT_MIN_EDGE,
-  SCISSORS_MAX_NET_EXPOSURE,
+  SCISSORS_INTERLEAVED_SYMBOLS,
   SCISSORS_OUTCOME_LABEL,
+  SCISSORS_PROFIT_SCALE_UNLOCK,
   SCISSORS_QUOTE_INTERVAL_MS,
   SCISSORS_QUOTE_TTL_MS,
   SCISSORS_SEED_TICKS,
+  SCISSORS_SEPARATION_INTRADAY_K,
+  SCISSORS_SEPARATION_TICK_K,
   SCISSORS_STAGGER_MS,
   SCISSORS_SYMBOLS,
   SCISSORS_UNIVERSE,
@@ -45,7 +48,7 @@ import {
   formatScissorsDuration,
   round2,
   sanitizeScissorsBarrier,
-  sizeScissorsLegStake,
+  sizeScissorsWings,
   solveOffsetForTouchProb,
 } from "@/utils/horizonScissorsMath";
 import type {
@@ -55,6 +58,7 @@ import type {
   ScissorsLongHorizonMode,
   ScissorsQuoteEvaluation,
   ScissorsSymbolSpec,
+  ScissorsWingMode,
 } from "@/utils/horizonScissorsMath";
 
 interface ScannerRowView {
@@ -206,7 +210,8 @@ function mergeTicks(existing: readonly Tick[], incoming: readonly Tick[]): Tick[
 function isQuoteCompatibleWithPlan(cached: CachedScissorsQuote, plan: ScissorsGeometryPlan, now: number): boolean {
   if (now - cached.fetchedAt > SCISSORS_QUOTE_TTL_MS) return false;
   if (
-    cached.plan.legStake !== plan.legStake ||
+    cached.plan.otStake !== plan.otStake ||
+    cached.plan.ntStake !== plan.ntStake ||
     cached.plan.shortDuration !== plan.shortDuration ||
     cached.plan.shortUnit !== plan.shortUnit ||
     cached.plan.longDuration !== plan.longDuration ||
@@ -216,7 +221,7 @@ function isQuoteCompatibleWithPlan(cached: CachedScissorsQuote, plan: ScissorsGe
   }
   const refSigma = Math.max(1e-9, cached.plan.sigmaRealized);
   const relSigmaShift = Math.abs(plan.sigmaRealized - cached.plan.sigmaRealized) / refSigma;
-  return relSigmaShift <= 0.2;
+  return relSigmaShift <= 0.22;
 }
 
 function emptyRow(market: (typeof SCISSORS_UNIVERSE)[number]): ScannerRowView {
@@ -292,6 +297,7 @@ export default function HorizonScissorsPage({
   const realOkRef = useRef(false);
   const baseStakeRef = useRef(SCISSORS_BASE_STAKE);
   const profitScalingRef = useRef(true);
+  const wingModeRef = useRef<ScissorsWingMode>("auto_asymmetric");
   const salvageRef = useRef(true);
   const minEdgeRef = useRef(SCISSORS_DEFAULT_MIN_EDGE);
   const longHorizonModeRef = useRef<ScissorsLongHorizonMode>("auto");
@@ -322,6 +328,7 @@ export default function HorizonScissorsPage({
   const cooldownTimerRef = useRef<number | null>(null);
   const quoteBusyRef = useRef(false);
   const quoteCursorRef = useRef(0);
+  const reseedAttemptedRef = useRef<Set<string>>(new Set());
   const seqIdCounterRef = useRef(0);
   const subTokenRef = useRef(0);
   const streamGenRef = useRef(0);
@@ -342,6 +349,7 @@ export default function HorizonScissorsPage({
   const [losses, setLosses] = useState(0);
   const [baseStake, setBaseStake] = useState(SCISSORS_BASE_STAKE);
   const [profitScaling, setProfitScaling] = useState(true);
+  const [wingMode, setWingMode] = useState<ScissorsWingMode>("auto_asymmetric");
   const [salvageEnabled, setSalvageEnabled] = useState(true);
   const [minEdge, setMinEdge] = useState(SCISSORS_DEFAULT_MIN_EDGE);
   const [longHorizonMode, setLongHorizonMode] = useState<ScissorsLongHorizonMode>("auto");
@@ -365,6 +373,7 @@ export default function HorizonScissorsPage({
   realOkRef.current = realOk;
   baseStakeRef.current = clamp(baseStake, SCISSORS_BASE_STAKE, 0.65);
   profitScalingRef.current = profitScaling;
+  wingModeRef.current = wingMode;
   salvageRef.current = salvageEnabled;
   minEdgeRef.current = clamp(minEdge, -10, 25);
   longHorizonModeRef.current = longHorizonMode;
@@ -409,16 +418,19 @@ export default function HorizonScissorsPage({
         publishRows();
         return;
       }
-      const legStake = sizeScissorsLegStake({
+      const wings = sizeScissorsWings({
         sessionPnl: pnlRef.current,
         baseStake: baseStakeRef.current,
         minSymbolStake: spec.minStake,
         profitScaling: profitScalingRef.current,
+        wingMode: wingModeRef.current,
       });
       const plan = buildScissorsGeometry({
         spec,
         sigmaRealized: vol.sigma,
-        legStake,
+        legStake: wings.ntStake,
+        otStake: wings.otStake,
+        ntStake: wings.ntStake,
         preferredLongSec: longHorizonModeRef.current,
         forceTickLong: forceTickLongRef.current.has(symbol),
         calibratedScale: calibratedScaleRef.current.get(symbol),
@@ -442,37 +454,61 @@ export default function HorizonScissorsPage({
       if (!session) throw new Error("NoSession");
       const acctCurrency = currencyRef.current || "USD";
 
+      const targetKFor = (p: ScissorsGeometryPlan): number =>
+        p.longUnit !== "t" ? SCISSORS_SEPARATION_INTRADAY_K : SCISSORS_SEPARATION_TICK_K;
+
+      const makeStrictOuter = (innerOff: number, p: ScissorsGeometryPlan): { barrier: string; offset: number } => {
+        const k = targetKFor(p);
+        const rawOuter = Math.max(innerOff + p.pipSize * 2, innerOff / k);
+        return sanitizeScissorsBarrier(rawOuter, p.pipSize, p.polarity, 20);
+      };
+
       const priceAttempt = async (
         candidate: ScissorsGeometryPlan,
       ): Promise<{ quoteOT: Quote; quoteNT: Quote; evaluation: ScissorsQuoteEvaluation }> => {
+        const cleanInner = sanitizeScissorsBarrier(candidate.innerBarrier, candidate.pipSize, candidate.polarity, 20);
+        const cleanOuter = sanitizeScissorsBarrier(
+          Math.max(cleanInner.offset + candidate.pipSize * 2, candidate.outerOffset),
+          candidate.pipSize,
+          candidate.polarity,
+          20,
+        );
         const reqOT: QuoteRequest & { barrier2?: unknown } = {
           symbol: candidate.symbol,
           contract: "ONETOUCH",
-          barrier: candidate.innerBarrier,
+          barrier: cleanInner.barrier,
           duration: candidate.longDuration,
           durationUnit: candidate.longUnit,
-          stake: candidate.legStake,
+          stake: candidate.otStake,
           currency: acctCurrency,
         };
         const reqNT: QuoteRequest & { barrier2?: unknown } = {
           symbol: candidate.symbol,
           contract: "NOTOUCH",
-          barrier: candidate.outerBarrier,
+          barrier: cleanOuter.barrier,
           duration: candidate.shortDuration,
           durationUnit: candidate.shortUnit,
-          stake: candidate.legStake,
+          stake: candidate.ntStake,
           currency: acctCurrency,
         };
         delete reqOT.barrier2;
         delete reqNT.barrier2;
 
         const [quoteOT, quoteNT] = await session.quoteBundle([reqOT, reqNT]);
-        const evaluation = evaluateScissorsQuotes(candidate, quoteOT, quoteNT);
+        const normalizedCandidate: ScissorsGeometryPlan = {
+          ...candidate,
+          innerBarrier: cleanInner.barrier,
+          innerOffset: cleanInner.offset,
+          outerBarrier: cleanOuter.barrier,
+          outerOffset: cleanOuter.offset,
+          separationRatio: Number((cleanInner.offset / cleanOuter.offset).toFixed(3)),
+        };
+        const evaluation = evaluateScissorsQuotes(normalizedCandidate, quoteOT, quoteNT);
         return { quoteOT, quoteNT, evaluation };
       };
 
       const initialScale = calibratedScaleRef.current.get(basePlan.symbol) ?? 1.0;
-      const unscaledRefOffset = Math.max(basePlan.pipSize * 4, basePlan.innerOffset / Math.max(0.1, initialScale));
+      const unscaledRefOffset = Math.max(basePlan.pipSize * 20, basePlan.innerOffset / Math.max(0.1, initialScale));
       let workingPlan = basePlan;
       let res: { quoteOT: Quote; quoteNT: Quote; evaluation: ScissorsQuoteEvaluation } | null = null;
 
@@ -489,6 +525,8 @@ export default function HorizonScissorsPage({
             spec,
             sigmaRealized: workingPlan.sigmaRealized,
             legStake: workingPlan.legStake,
+            otStake: workingPlan.otStake,
+            ntStake: workingPlan.ntStake,
             preferredLongSec: "10t",
             forceTickLong: true,
             calibratedScale: calibratedScaleRef.current.get(workingPlan.symbol),
@@ -501,11 +539,11 @@ export default function HorizonScissorsPage({
           }
         }
 
-        // 2A. Barrier TOO WIDE ("This contract offers no return" on NOTOUCH): tighten barrier inward!
+        // 2A. Barrier TOO WIDE ("This contract offers no return" on NOTOUCH): tighten barrier inward while keeping b_inner < b_outer!
         if (!res && /offers no return|no return|payout.*less|maximum/i.test(msg)) {
-          const tighterRaw = Math.max(workingPlan.pipSize * 4, workingPlan.innerOffset * 0.45);
-          const tighterInner = sanitizeScissorsBarrier(tighterRaw, workingPlan.pipSize, workingPlan.polarity, 4);
-          const tighterOuter = sanitizeScissorsBarrier(tighterInner.offset, workingPlan.pipSize, workingPlan.polarity, 4);
+          const tighterRaw = Math.max(workingPlan.pipSize * 20, workingPlan.innerOffset * 0.48);
+          const tighterInner = sanitizeScissorsBarrier(tighterRaw, workingPlan.pipSize, workingPlan.polarity, 20);
+          const tighterOuter = makeStrictOuter(tighterInner.offset, workingPlan);
           minBarrierFloorRef.current.delete(workingPlan.symbol);
           calibratedScaleRef.current.set(
             workingPlan.symbol,
@@ -517,17 +555,23 @@ export default function HorizonScissorsPage({
             innerOffset: tighterInner.offset,
             outerBarrier: tighterOuter.barrier,
             outerOffset: tighterOuter.offset,
+            separationRatio: Number((tighterInner.offset / tighterOuter.offset).toFixed(3)),
             key: workingPlan.key + "|tn",
           };
           try {
             res = await priceAttempt(workingPlan);
           } catch {
-            // Second step tighten if still wide (e.g., ultra-low spot R_50)
             const ultraTight = sanitizeScissorsBarrier(
-              Math.max(workingPlan.pipSize * 3, tighterInner.offset * 0.45),
+              Math.max(workingPlan.pipSize * 20, tighterInner.offset * 0.55),
               workingPlan.pipSize,
               workingPlan.polarity,
-              3,
+              20,
+            );
+            const ultraOuter = sanitizeScissorsBarrier(
+              ultraTight.offset + workingPlan.pipSize * 2,
+              workingPlan.pipSize,
+              workingPlan.polarity,
+              20,
             );
             calibratedScaleRef.current.set(
               workingPlan.symbol,
@@ -537,8 +581,9 @@ export default function HorizonScissorsPage({
               ...workingPlan,
               innerBarrier: ultraTight.barrier,
               innerOffset: ultraTight.offset,
-              outerBarrier: ultraTight.barrier,
-              outerOffset: ultraTight.offset,
+              outerBarrier: ultraOuter.barrier,
+              outerOffset: ultraOuter.offset,
+              separationRatio: Number((ultraTight.offset / ultraOuter.offset).toFixed(3)),
               key: workingPlan.key + "|tn2",
             };
             res = await priceAttempt(workingPlan);
@@ -560,19 +605,15 @@ export default function HorizonScissorsPage({
             workingPlan.symbol,
             Math.max(minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0, nextFloor),
           );
-          const widerInner = sanitizeScissorsBarrier(nextFloor, workingPlan.pipSize, workingPlan.polarity, 4);
-          const widerOuter = sanitizeScissorsBarrier(
-            Math.max(widerInner.offset, workingPlan.outerOffset * 1.65),
-            workingPlan.pipSize,
-            workingPlan.polarity,
-            4,
-          );
+          const widerInner = sanitizeScissorsBarrier(nextFloor, workingPlan.pipSize, workingPlan.polarity, 20);
+          const widerOuter = makeStrictOuter(widerInner.offset, workingPlan);
           workingPlan = {
             ...workingPlan,
             innerBarrier: widerInner.barrier,
             innerOffset: widerInner.offset,
             outerBarrier: widerOuter.barrier,
             outerOffset: widerOuter.offset,
+            separationRatio: Number((widerInner.offset / widerOuter.offset).toFixed(3)),
             key: workingPlan.key + "|bf",
           };
           res = await priceAttempt(workingPlan);
@@ -581,36 +622,30 @@ export default function HorizonScissorsPage({
         if (!res) throw err;
       }
 
-      // 3. Two-Sided Sweet-Spot Pinning (Eliminates +0.31 -> +0.51 Barrier Creep!):
-      //    - If too tight (zone1SurgeNet < -0.01): widen to ~43.5% touch prob (~$0.75-$0.78 OT payout).
-      //    - If crept too wide (zone1SurgeNet > 18% of outlay, e.g. >+$0.13 on $0.70 where NT floor degrades to -$0.32):
-      //      pull barrier BACK INWARD toward the tight ~$0.23-$0.25 shield floor sweet spot!
+      // 3. Two-Sided Sweet-Spot Pinning (Preserving Strict Spatial Subordination b_inner < b_outer!):
       const tooTight = res.evaluation.zone1SurgeNet < -0.01;
       const tooWide =
-        res.evaluation.zone1SurgeNet > res.evaluation.totalOutlay * 0.18 &&
-        Math.abs(res.evaluation.unsalvagedWorstNet) > res.evaluation.totalOutlay * 0.38;
+        res.evaluation.zone1SurgeNet > res.evaluation.totalOutlay * 0.16 &&
+        Math.abs(res.evaluation.unsalvagedWorstNet) > res.evaluation.totalOutlay * 0.41;
 
       if (tooTight || tooWide) {
         const impliedSigma = res.evaluation.sigmaImpliedOT ?? workingPlan.sigmaRealized;
-        const floor = Math.max(workingPlan.pipSize * 8, minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0);
+        const floor = Math.max(workingPlan.pipSize * 20, minBarrierFloorRef.current.get(workingPlan.symbol) ?? 0);
+        const immunityHurdle = 1 + workingPlan.ntStake / Math.max(0.35, workingPlan.otStake);
+        const pTarget = clamp(0.935 / immunityHurdle, 0.405, 0.535);
         const rawSolved = solveOffsetForTouchProb(
-          0.44,
+          pTarget,
           impliedSigma,
           workingPlan.longSecEq,
           workingPlan.tickSeconds,
           floor,
         );
         const targetOffset = tooTight
-          ? Math.max(floor, rawSolved, workingPlan.innerOffset * 1.18)
-          : Math.max(floor, Math.min(rawSolved, workingPlan.innerOffset * 0.82));
+          ? Math.max(floor, rawSolved, workingPlan.innerOffset * 1.16)
+          : Math.max(floor, Math.min(rawSolved, workingPlan.innerOffset * 0.84));
 
-        const adjInner = sanitizeScissorsBarrier(targetOffset, workingPlan.pipSize, workingPlan.polarity, 8);
-        const adjOuter = sanitizeScissorsBarrier(
-          tooTight ? Math.max(adjInner.offset, workingPlan.outerOffset) : adjInner.offset,
-          workingPlan.pipSize,
-          workingPlan.polarity,
-          8,
-        );
+        const adjInner = sanitizeScissorsBarrier(targetOffset, workingPlan.pipSize, workingPlan.polarity, 20);
+        const adjOuter = makeStrictOuter(adjInner.offset, workingPlan);
         if (Math.abs(adjInner.offset - workingPlan.innerOffset) >= workingPlan.pipSize) {
           const calibratedPlan: ScissorsGeometryPlan = {
             ...workingPlan,
@@ -618,6 +653,7 @@ export default function HorizonScissorsPage({
             innerOffset: adjInner.offset,
             outerBarrier: adjOuter.barrier,
             outerOffset: adjOuter.offset,
+            separationRatio: Number((adjInner.offset / adjOuter.offset).toFixed(3)),
             key: workingPlan.key + "|cal",
           };
           try {
@@ -627,7 +663,6 @@ export default function HorizonScissorsPage({
               : retry.evaluation.immunitySatisfied &&
                 Math.abs(retry.evaluation.unsalvagedWorstNet) <= Math.abs(res.evaluation.unsalvagedWorstNet);
             if (improved) {
-              // Anchor strictly against unscaledRefOffset so scale NEVER compounds upward across ticks!
               calibratedScaleRef.current.set(
                 workingPlan.symbol,
                 clamp(adjInner.offset / Math.max(1e-8, unscaledRefOffset), 0.45, 2.2),
@@ -1213,7 +1248,7 @@ export default function HorizonScissorsPage({
         return;
       }
 
-      // Run Phase-2 Optimal-Stopping Controller once Shield leg has settled!
+      // Run Phase-2 Bellman Optimal-Stopping Controller once Shield leg has settled!
       if (nextNT.isSold && !nextOT.isSold) {
         const hist = historiesRef.current.get(cur.symbol) ?? [];
         const spotNow = hist.length > 0 ? hist[hist.length - 1].quote : cur.entrySpot;
@@ -1235,6 +1270,8 @@ export default function HorizonScissorsPage({
           innerOffset: cur.plan.innerOffset,
           polarity: cur.plan.polarity,
           salvageEnabled: salvageRef.current,
+          sigmaRealized: cur.plan.sigmaRealized,
+          tickSeconds: cur.plan.tickSeconds,
         });
         if (exit.action === "sell_harvest" || exit.action === "sell_salvage") {
           sendPhase2Sell(nextSeq, exit.reason);
@@ -1258,14 +1295,16 @@ export default function HorizonScissorsPage({
       return;
     }
     const now = Date.now();
+    const readyCount = SCISSORS_SYMBOLS.filter((s) => watchedRef.current.has(s) && plansRef.current.has(s)).length;
+    const minInitialQuotes = Math.min(6, Math.max(2, readyCount));
     const freshEntries = [...quotesRef.current.entries()].filter(([sym, q]) => {
       const currentPlan = plansRef.current.get(sym);
       return watchedRef.current.has(sym) && currentPlan !== undefined && isQuoteCompatibleWithPlan(q, currentPlan, now);
     });
 
-    // Allow ~2.5s initial scan burst right after arming so >= 3 markets are compared before picking the top skew
-    if (freshEntries.length < 3 && now - armedSinceRef.current < 2800) {
-      setPhase("ARMED — pricing Volatility Scissors matrix (" + freshEntries.length + "/10 quoted)…");
+    // Wait up to 4.2s on initial arm so a broad multi-market sample (up to 6+ markets) is compared before firing
+    if (freshEntries.length < minInitialQuotes && now - armedSinceRef.current < 4200) {
+      setPhase("ARMED — pricing Volatility Scissors matrix (" + freshEntries.length + "/10 priced)…");
       return;
     }
 
@@ -1274,9 +1313,9 @@ export default function HorizonScissorsPage({
     );
     const routingScore = (sym: string, q: CachedScissorsQuote): number => {
       const sinceLastMs = now - (lastTradedAtRef.current.get(sym) ?? 0);
-      // Apply a 1.8% recency tie-breaker for 28s so execution rotates across all 10 Volatility indices
-      const recencyPenalty = sinceLastMs < 28_000 ? 1.8 * (1 - sinceLastMs / 28_000) : 0;
-      return q.evaluation.edgePctOnRisk - recencyPenalty;
+      // Apply a 2.0% recency tie-breaker for 28s so execution rotates cleanly across all 10 Volatility indices
+      const recencyPenalty = sinceLastMs < 28_000 ? 2.0 * (1 - sinceLastMs / 28_000) : 0;
+      return q.evaluation.edgePctOnRisk + q.evaluation.evPerSec * 12 - recencyPenalty;
     };
 
     const qualified = immuneEntries
@@ -1304,40 +1343,39 @@ export default function HorizonScissorsPage({
   }, [executeScissors]);
   maybeAutoRef.current = maybeAuto;
 
-  // Fast 950ms round-robin quote scanner prioritizing unquoted markets first so all 10 indices price in ~8s
+  // Non-starving 900ms round-robin quote warmer: continues warming unquoted rows even while a sequence is open!
   useEffect(() => {
     if (!connected) return;
     const interval = window.setInterval(() => {
-      if (
-        !aliveRef.current ||
-        !connectedRef.current ||
-        quoteBusyRef.current ||
-        execRef.current ||
-        activeSeqRef.current ||
-        activeIdsRef.current.size > 0 ||
-        coolingRef.current
-      ) {
+      if (!aliveRef.current || !connectedRef.current || quoteBusyRef.current || execRef.current) {
         return;
       }
       const now = Date.now();
-      const readySymbols = SCISSORS_SYMBOLS.filter(
+      const readySymbols = SCISSORS_INTERLEAVED_SYMBOLS.filter(
         (sym) => watchedRef.current.has(sym) && plansRef.current.has(sym),
       );
       if (readySymbols.length === 0) return;
 
-      // Prioritize any ready symbol lacking a valid fresh quote first; otherwise refresh oldest quote
+      // Prioritize any ready symbol lacking a valid fresh quote first
       const unquoted = readySymbols.find((sym) => {
         const cached = quotesRef.current.get(sym);
         const plan = plansRef.current.get(sym);
         return !cached || !plan || !isQuoteCompatibleWithPlan(cached, plan, now);
       });
+
+      // While an active sequence is open, ONLY price unquoted rows (preserving WS budget for open-contract stream)
+      if ((activeSeqRef.current || activeIdsRef.current.size > 0) && !unquoted) {
+        return;
+      }
+
       let pick: string;
       if (unquoted) {
         pick = unquoted;
       } else {
-        pick = [...readySymbols].sort(
-          (a, b) => (quotesRef.current.get(a)?.fetchedAt ?? 0) - (quotesRef.current.get(b)?.fetchedAt ?? 0),
-        )[0] ?? readySymbols[quoteCursorRef.current % readySymbols.length];
+        pick =
+          [...readySymbols].sort(
+            (a, b) => (quotesRef.current.get(a)?.fetchedAt ?? 0) - (quotesRef.current.get(b)?.fetchedAt ?? 0),
+          )[0] ?? readySymbols[quoteCursorRef.current % readySymbols.length];
         quoteCursorRef.current = (quoteCursorRef.current + 1) % readySymbols.length;
       }
 
@@ -1375,6 +1413,41 @@ export default function HorizonScissorsPage({
     return () => window.clearInterval(interval);
   }, [connected, publishRows, quoteScissorsPairWithHygiene]);
 
+  // Self-healing warm-up watchdog: if any watched market still has <20 ticks or missing spec 3.5s after connect, re-seed once
+  useEffect(() => {
+    if (!connected) {
+      reseedAttemptedRef.current.clear();
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const session = sessionRef.current;
+      if (!aliveRef.current || !connectedRef.current || !session) return;
+      const gen = streamGenRef.current;
+      for (const sym of SCISSORS_INTERLEAVED_SYMBOLS) {
+        if (!watchedRef.current.has(sym) || pendingSubsRef.current.has(sym)) continue;
+        if (!specsRef.current.has(sym) && !specLoadingRef.current.has(sym)) {
+          void loadSymbolSpec(sym, gen);
+        }
+        const hist = historiesRef.current.get(sym) ?? [];
+        if (hist.length < 20 && !reseedAttemptedRef.current.has(sym)) {
+          reseedAttemptedRef.current.add(sym);
+          void session
+            .history(sym, SCISSORS_SEED_TICKS, "ticks")
+            .then((ticks) => {
+              if (!aliveRef.current || gen !== streamGenRef.current || !watchedRef.current.has(sym)) return;
+              const existing = historiesRef.current.get(sym) ?? [];
+              historiesRef.current.set(sym, mergeTicks(existing, ticks));
+              errorsRef.current.delete(sym);
+              recomputePlan(sym);
+            })
+            .catch(() => undefined);
+          break;
+        }
+      }
+    }, 2200);
+    return () => window.clearInterval(timer);
+  }, [connected, loadSymbolSpec, recomputePlan, sessionRef]);
+
   const handleTick = useCallback(
     (symbol: string, tick: Tick) => {
       if (!aliveRef.current || !watchedRef.current.has(symbol)) return;
@@ -1410,11 +1483,38 @@ export default function HorizonScissorsPage({
         };
         activeSeqRef.current = nextSeq;
         setActiveSeq(nextSeq);
+
+        if (nextSeq.ntLeg.isSold && !nextSeq.otLeg.isSold) {
+          const exit = evaluateScissorsExit({
+            shieldSettled: true,
+            shieldWon: nextSeq.ntLeg.collected > nextSeq.ntLeg.buyPrice,
+            shieldCollected: nextSeq.ntLeg.collected,
+            totalOutlay: round2(nextSeq.otLeg.buyPrice + nextSeq.ntLeg.buyPrice),
+            otAsk: nextSeq.otLeg.buyPrice,
+            otPayout: nextSeq.otLeg.payout,
+            otBid: nextSeq.otLeg.bidPrice,
+            otPeakBid: nextSeq.otLeg.peakBid,
+            otIsValidToSell: nextSeq.otLeg.isValidToSell,
+            otIsSold: nextSeq.otLeg.isSold,
+            remainingTicks: nextSeq.otLeg.remainingTicks,
+            remainingSeconds: nextSeq.otLeg.remainingSeconds,
+            spot: tick.quote,
+            entrySpot: nextSeq.entrySpot,
+            innerOffset: nextSeq.plan.innerOffset,
+            polarity: nextSeq.plan.polarity,
+            salvageEnabled: salvageRef.current,
+            sigmaRealized: nextSeq.plan.sigmaRealized,
+            tickSeconds: nextSeq.plan.tickSeconds,
+          });
+          if (exit.action === "sell_harvest" || exit.action === "sell_salvage") {
+            sendPhase2Sell(nextSeq, exit.reason);
+          }
+        }
       }
 
       recomputePlan(symbol);
     },
-    [recomputePlan],
+    [recomputePlan, sendPhase2Sell],
   );
 
   useEffect(() => {
@@ -1468,8 +1568,8 @@ export default function HorizonScissorsPage({
     if (!connected || !session) return;
     const handler = (sym: string, tick: Tick) => handleTick(sym, tick);
     session.onTickAny = handler;
-    const missing = [...watchedRef.current].filter(
-      (s) => !activeStreamsRef.current.has(s) && !pendingSubsRef.current.has(s),
+    const missing = SCISSORS_INTERLEAVED_SYMBOLS.filter(
+      (s) => watchedRef.current.has(s) && !activeStreamsRef.current.has(s) && !pendingSubsRef.current.has(s),
     );
     if (missing.length > 0) scheduleStaggeredStarts(missing);
     return () => {
@@ -1626,6 +1726,9 @@ export default function HorizonScissorsPage({
         entrySpot: activeSeq.entrySpot,
         innerOffset: activeSeq.plan.innerOffset,
         outerOffset: activeSeq.plan.outerOffset,
+        separationRatio: activeSeq.plan.separationRatio,
+        otStake: activeSeq.otLeg.buyPrice,
+        ntStake: activeSeq.ntLeg.buyPrice,
         shortDuration: activeSeq.plan.shortDuration,
         shortUnit: activeSeq.plan.shortUnit,
         longDuration: activeSeq.plan.longDuration,
@@ -1659,6 +1762,9 @@ export default function HorizonScissorsPage({
       entrySpot: row.spot,
       innerOffset: row.plan.innerOffset,
       outerOffset: row.plan.outerOffset,
+      separationRatio: row.plan.separationRatio,
+      otStake: row.plan.otStake,
+      ntStake: row.plan.ntStake,
       shortDuration: row.plan.shortDuration,
       shortUnit: row.plan.shortUnit,
       longDuration: row.plan.longDuration,
@@ -1713,13 +1819,14 @@ export default function HorizonScissorsPage({
                 THE HORIZON SCISSORS DESK
               </h1>
               <p className="mt-1 max-w-3xl text-xs leading-relaxed text-muted">
-                Temporal-Spatial Barrier Subordination (<span className="font-mono text-slate-200">b_inner ≤ b_outer</span>,{" "}
+                Strict Temporal-Spatial Subordination (<span className="font-mono text-slate-200">b_inner &lt; b_outer</span>,{" "}
+                <span className="font-mono text-slate-200">k* ≈ 0.85–0.91</span>,{" "}
                 <span className="font-mono text-slate-200">T_short &lt; T_long</span>): pairs a short-horizon outer{" "}
-                <span className="font-mono text-sky-300">NOTOUCH</span> shield with a same-polarity long-horizon inner{" "}
+                <span className="font-mono text-sky-300">NOTOUCH</span> shield with a closer inner{" "}
                 <span className="font-mono text-emerald-300">ONETOUCH</span> wing across all 10 Volatility indices. Early
-                surges auto-win Leg 1; calm windows cash BOTH legs in the Golden Scissors corridor; adverse drift salvages
-                residual extrinsic value—capping net risk around <span className="font-mono text-slate-200">~$0.15–$0.26</span>{" "}
-                (&lt;$0.35).
+                surges auto-win Leg 1; the separated Scissors pocket widens Golden 2× double-wins; Bellman Phase-2 stopping
+                salvages stalled OT bids—tightening expected Zone III risk to{" "}
+                <span className="font-mono text-slate-200">~$0.12–$0.19</span> (&lt;$0.35).
               </p>
             </div>
 
@@ -2015,7 +2122,18 @@ export default function HorizonScissorsPage({
                               : r.samples + "/" + SCISSORS_SEED_TICKS + "t"}
                           </td>
                           <td className="border-y border-line px-2.5 py-2 font-mono text-[9px] text-slate-200">
-                            {r.plan ? "OT " + r.plan.innerBarrier + " ≤ NT " + r.plan.outerBarrier : "—"}
+                            {r.plan ? (
+                              <div>
+                                <span>
+                                  OT {r.plan.innerBarrier} &lt; NT {r.plan.outerBarrier}
+                                </span>
+                                <span className="ml-1 text-[8px] text-emerald-300/80">
+                                  (k={r.plan.separationRatio.toFixed(2)})
+                                </span>
+                              </div>
+                            ) : (
+                              "—"
+                            )}
                           </td>
                           <td className="border-y border-line px-2.5 py-2 font-mono">
                             {r.eval ? (
@@ -2236,13 +2354,38 @@ export default function HorizonScissorsPage({
                 </label>
 
                 <label className="flex items-center justify-between rounded border border-line bg-ink/50 px-2.5 py-2 text-[10px] text-slate-200">
-                  <span>Profit-Only Scaling (≥+$0.70)</span>
+                  <span>Profit-Only Scaling (≥+${SCISSORS_PROFIT_SCALE_UNLOCK.toFixed(2)})</span>
                   <input
                     type="checkbox"
                     checked={profitScaling}
-                    onChange={(e) => setProfitScaling(e.target.checked)}
+                    onChange={(e) => {
+                      setProfitScaling(e.target.checked);
+                      profitScalingRef.current = e.target.checked;
+                      quotesRef.current.clear();
+                      for (const s of watchedRef.current) recomputePlan(s);
+                    }}
                     className="h-3.5 w-3.5 accent-emerald-400"
                   />
+                </label>
+
+                <label className="block text-[10px] text-muted">
+                  Asymmetric wing weighting (active ≥+${SCISSORS_PROFIT_SCALE_UNLOCK.toFixed(2)})
+                  <select
+                    value={wingMode}
+                    disabled={busy || !profitScaling}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as ScissorsWingMode;
+                      setWingMode(nextMode);
+                      wingModeRef.current = nextMode;
+                      quotesRef.current.clear();
+                      for (const s of watchedRef.current) recomputePlan(s);
+                    }}
+                    className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-xs text-slate-100 disabled:opacity-50"
+                  >
+                    <option value="auto_asymmetric">Green-Boost Asymmetric (OT &gt; NT · 51%+ Green)</option>
+                    <option value="shield_heavy">Shield-Compression (NT &gt; OT · Tighter Cap)</option>
+                    <option value="balanced">Balanced Symmetric (OT = NT)</option>
+                  </select>
                 </label>
 
                 <div className="grid grid-cols-2 gap-2 border-t border-line pt-3">

@@ -5,10 +5,14 @@ import type { ContractOffer } from "@/deriv";
 import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
 import {
   SCISSORS_DEFAULT_MIN_EDGE,
+  SCISSORS_INTERLEAVED_SYMBOLS,
+  SCISSORS_SEED_TICKS,
+  SCISSORS_STAGGER_MS,
   SCISSORS_SYMBOLS,
   SCISSORS_UNIVERSE,
   buildScissorsCsv,
   buildScissorsGeometry,
+  computePhase2ContinuationProb,
   computeScissorsSettledResult,
   computeScissorsZoneProbabilities,
   estimateShrunkSigma,
@@ -19,6 +23,7 @@ import {
   normalQuantile,
   sanitizeScissorsBarrier,
   sizeScissorsLegStake,
+  sizeScissorsWings,
 } from "@/utils/horizonScissorsMath";
 
 function offer(
@@ -274,5 +279,183 @@ describe("Two-Phase Optimal-Stopping Exit, Final-Tick Guard, and Principal Shiel
     expect(doubleWin.netPnl).toBe(0.56);
     expect(doubleWin.outcome).toBe("GOLDEN_DOUBLE_HARVEST");
     expect(buildScissorsCsv([])).toContain("Horizons (NT / OT)");
+  });
+});
+
+describe("Four-Frontier Evolution: Strict Separation, Asymmetric Wings, Bellman Salvage & 10-Market Warming", () => {
+  it("enforces strict spatial separation b_inner < b_outer (>=20 pips) and widens Golden 2x Zone II by >25%", () => {
+    const spec = extractScissorsSpec("1HZ25V", [
+      offer("NOTOUCH", "5t", "10t", "+0.40", 0.01, 0.35, "1HZ25V"),
+      offer("ONETOUCH", "15s", "1d", "+0.40", 0.01, 0.35, "1HZ25V"),
+    ])!;
+    const strictPlan = buildScissorsGeometry({
+      spec,
+      sigmaRealized: 0.45,
+      legStake: 0.35,
+      preferredLongSec: "15s",
+    })!;
+    expect(strictPlan.innerOffset).toBeGreaterThanOrEqual(spec.pipSize * 20);
+    expect(strictPlan.outerOffset).toBeGreaterThan(strictPlan.innerOffset);
+    expect(strictPlan.separationRatio).toBeLessThan(0.9);
+
+    const degenerateZones = computeScissorsZoneProbabilities(
+      strictPlan.innerOffset,
+      strictPlan.innerOffset,
+      0.45,
+      strictPlan.shortSecEq,
+      strictPlan.longSecEq,
+      1,
+    );
+    const strictZones = computeScissorsZoneProbabilities(
+      strictPlan.innerOffset,
+      strictPlan.outerOffset,
+      0.45,
+      strictPlan.shortSecEq,
+      strictPlan.longSecEq,
+      1,
+    );
+    expect(strictZones.pZeroLossImpossible).toBe(true);
+    expect(strictZones.pZone2DoubleWin).toBeGreaterThan(degenerateZones.pZone2DoubleWin * 1.25);
+  });
+
+  it("locks both wings to $0.35 when sessionPnl <= 0 and unlocks asymmetric OT>NT / NT>OT sizing at >= +$0.70", () => {
+    expect(
+      sizeScissorsWings({
+        sessionPnl: 0,
+        baseStake: 0.5,
+        minSymbolStake: 0.35,
+        profitScaling: true,
+        wingMode: "auto_asymmetric",
+      }),
+    ).toEqual({ otStake: 0.35, ntStake: 0.35, totalStake: 0.7, asymmetricActive: false });
+
+    expect(
+      sizeScissorsWings({
+        sessionPnl: -0.65,
+        baseStake: 0.5,
+        minSymbolStake: 0.35,
+        profitScaling: true,
+        wingMode: "shield_heavy",
+      }),
+    ).toEqual({ otStake: 0.35, ntStake: 0.35, totalStake: 0.7, asymmetricActive: false });
+
+    const greenBoost = sizeScissorsWings({
+      sessionPnl: 1.45,
+      baseStake: 0.35,
+      minSymbolStake: 0.35,
+      profitScaling: true,
+      wingMode: "auto_asymmetric",
+    });
+    expect(greenBoost.otStake).toBe(0.45);
+    expect(greenBoost.ntStake).toBe(0.35);
+    expect(greenBoost.asymmetricActive).toBe(true);
+
+    // Verify OT>NT asymmetric plan lifts total Green Rate above 50%
+    const spec = extractScissorsSpec("1HZ75V", [
+      offer("NOTOUCH", "5t", "10t", "+0.40", 0.01, 0.35, "1HZ75V"),
+      offer("ONETOUCH", "15s", "1d", "+0.40", 0.01, 0.35, "1HZ75V"),
+    ])!;
+    const asymPlan = buildScissorsGeometry({
+      spec,
+      sigmaRealized: 0.5,
+      legStake: greenBoost.ntStake,
+      otStake: greenBoost.otStake,
+      ntStake: greenBoost.ntStake,
+      preferredLongSec: "15s",
+    })!;
+    const asymEval = evaluateScissorsQuotes(
+      asymPlan,
+      { ask: 0.45, payout: 0.82 },
+      { ask: 0.35, payout: 0.45 },
+    );
+    expect(asymEval.winProbability).toBeGreaterThan(50);
+    expect(asymEval.immunitySatisfied).toBe(true);
+
+    const shieldHeavy = sizeScissorsWings({
+      sessionPnl: 1.45,
+      baseStake: 0.35,
+      minSymbolStake: 0.35,
+      profitScaling: true,
+      wingMode: "shield_heavy",
+    });
+    expect(shieldHeavy.ntStake).toBeGreaterThan(shieldHeavy.otStake);
+  });
+
+  it("applies Bellman Phase-2 continuation: holds close hoverers (<=1.2σ√τ) and salvages stalled OT bids at t=T_short", () => {
+    const closeHover = computePhase2ContinuationProb({
+      spot: 1000.38,
+      entrySpot: 1000,
+      innerOffset: 0.65,
+      polarity: 1,
+      sigmaRealized: 0.12,
+      remainingSeconds: 10,
+      tickSeconds: 1,
+    });
+    expect(closeHover.zRemaining).toBeLessThan(1.2);
+    expect(closeHover.pContinuation).toBeGreaterThan(0.35);
+
+    const holdDecision = evaluateScissorsExit({
+      shieldSettled: true,
+      shieldWon: true,
+      shieldCollected: 0.44,
+      totalOutlay: 0.7,
+      otAsk: 0.35,
+      otPayout: 0.74,
+      otBid: 0.28,
+      otPeakBid: 0.31,
+      otIsValidToSell: true,
+      otIsSold: false,
+      remainingTicks: 10,
+      remainingSeconds: 10,
+      spot: 1000.38,
+      entrySpot: 1000,
+      innerOffset: 0.65,
+      polarity: 1,
+      salvageEnabled: true,
+      sigmaRealized: 0.12,
+      tickSeconds: 1,
+    });
+    expect(holdDecision.action).toBe("hold");
+
+    // Stalled/drifted slightly negative at t=5s (spot = 999.92 <= 1000, z_rem > 1.28) with salvageable $0.11 bid
+    const bellmanSalvage = evaluateScissorsExit({
+      shieldSettled: true,
+      shieldWon: true,
+      shieldCollected: 0.44,
+      totalOutlay: 0.7,
+      otAsk: 0.35,
+      otPayout: 0.74,
+      otBid: 0.11,
+      otPeakBid: 0.22,
+      otIsValidToSell: true,
+      otIsSold: false,
+      remainingTicks: 8,
+      remainingSeconds: 8,
+      spot: 999.92,
+      entrySpot: 1000,
+      innerOffset: 0.65,
+      polarity: 1,
+      salvageEnabled: true,
+      sigmaRealized: 0.14,
+      tickSeconds: 1,
+    });
+    expect(bellmanSalvage.action).toBe("sell_salvage");
+  });
+
+  it("interleaves 1HZ* and R_* seeding at 250ms with 100-tick history batches", () => {
+    expect(SCISSORS_SEED_TICKS).toBe(100);
+    expect(SCISSORS_STAGGER_MS).toBe(250);
+    expect(SCISSORS_INTERLEAVED_SYMBOLS).toEqual([
+      "1HZ10V",
+      "R_10",
+      "1HZ25V",
+      "R_25",
+      "1HZ50V",
+      "R_50",
+      "1HZ75V",
+      "R_75",
+      "1HZ100V",
+      "R_100",
+    ]);
   });
 });
