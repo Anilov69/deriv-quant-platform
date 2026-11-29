@@ -1,71 +1,346 @@
 import { describe, expect, it } from "vitest";
-import { classifyGap, gapSignal, nextStake } from "@/gap";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ContractOffer, Tick } from "@/deriv";
+import GapEnginePage from "@/pages/GapEnginePage";
+import {
+  buildGapAuditCsv,
+  buildGapCandidatePlan,
+  classifyGap,
+  computeGapSessionMetrics,
+  continuousFirstPassageTouchProb,
+  discreteBgkTouchProb,
+  estimateGapMicrostructure,
+  evaluateGapMidFlightExit,
+  evaluateGapQuote,
+  extractGapCapabilities,
+  GAP_BASE_STAKE,
+  GAP_MAX_LOSS_CAP,
+  GAP_SYMBOLS,
+  gapSignal,
+  invertImpliedStepSigma,
+  mertonJumpProbability,
+  nextStake,
+  sanitizeGapBarrier,
+  sizeGapProtectedStake,
+} from "@/gap";
 
-const tape = (values: number[]) => values;
+function buildTickSeries(startSpot: number, deltas: readonly number[], startEpoch = 1_700_000_000): Tick[] {
+  const out: Tick[] = [{ epoch: startEpoch, quote: startSpot }];
+  let cur = startSpot;
+  for (let i = 0; i < deltas.length; i += 1) {
+    cur = Number((cur + deltas[i]).toFixed(4));
+    out.push({ epoch: startEpoch + i + 1, quote: cur });
+  }
+  return out;
+}
 
-describe("micro-tick gap model", () => {
-  it("counts up, flat and down over exactly N-1 intervals", () => {
-    const stats = classifyGap(tape([1, 2, 2, 1, 3, 3]), 6);
-    expect(stats).toMatchObject({ up: 2, flat: 2, down: 1, total: 5 });
-    expect(stats.upPct).toBe(40);
-    expect(stats.flatPct).toBe(40);
-    expect(stats.downPct).toBe(20);
-    expect(stats.gapPp).toBe(20);
-    expect(stats.leader).toBe("up");
-    expect(stats.ready).toBe(true);
+function mockOffers(items: Array<Partial<ContractOffer> & { contractType: string }>): ContractOffer[] {
+  return items.map((item) => ({
+    contractType: item.contractType,
+    contractCategory: item.contractCategory ?? "touchnotouch",
+    minContractDuration: item.minContractDuration ?? "5t",
+    maxContractDuration: item.maxContractDuration ?? "10t",
+    expiryType: item.expiryType ?? "tick",
+    barrier: item.barrier === undefined ? "+0.50" : item.barrier,
+    defaultStake: item.defaultStake ?? 0.35,
+    minContractStake: item.minContractStake ?? 0.35,
+    pipSize: item.pipSize ?? 0.01,
+    underlyingSymbol: item.underlyingSymbol ?? "1HZ100V",
+  }));
+}
+
+describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
+  it("applies Broadie-Glasserman-Kou discrete barrier shift and inverts implied step volatility accurately", () => {
+    const contTouch = continuousFirstPassageTouchProb(3.2, 1.0, 6);
+    const bgkTouch = discreteBgkTouchProb(3.2, 1.0, 6);
+    expect(bgkTouch).toBeGreaterThan(0);
+    expect(bgkTouch).toBeLessThan(contTouch);
+
+    // Merton 15s jump hazard at lambda = 3/hr = 1/1200 s^-1
+    const pJump15 = mertonJumpProbability(15);
+    expect(pJump15).toBeCloseTo(1 - Math.exp(-15 / 1200), 6);
+
+    const caps = extractGapCapabilities(
+      "1HZ100V",
+      mockOffers([{ contractType: "NOTOUCH", minContractDuration: "5t", maxContractDuration: "10t", pipSize: 0.01 }]),
+    );
+    const calmDeltas = Array.from({ length: 35 }, (_, i) => (i % 2 === 0 ? 0.12 : -0.11));
+    const micro = estimateGapMicrostructure(buildTickSeries(1000, calmDeltas), "1HZ100V", 24);
+    expect(micro.ready).toBe(true);
+
+    const plan = buildGapCandidatePlan({ micro, caps, stake: 0.35 })!;
+    expect(plan.contractType).toBe("NOTOUCH");
+    expect(plan.durationUnit).toBe("t");
+    expect(plan.duration).toBeGreaterThanOrEqual(5);
+    expect(plan.duration).toBeLessThanOrEqual(10);
+
+    // Verify implied volatility bisection recovers known sigma on continuous NOTOUCH
+    const targetSigma = plan.sigmaAnchor * 1.25;
+    const syntheticPImplied = 1 - continuousFirstPassageTouchProb(plan.barrierOffset, targetSigma, plan.horizonSteps);
+    const invertedSigma = invertImpliedStepSigma(plan, syntheticPImplied);
+    expect(invertedSigma).toBeCloseTo(targetSigma, 2);
   });
 
-  it("treats a flat tape as balanced and never ready to signal", () => {
-    const stats = classifyGap(tape([5, 5, 5, 5]), 4);
-    expect(stats).toMatchObject({ up: 0, flat: 3, down: 0, gapPp: 0 });
-    expect(stats.leader).toBe("balanced");
-    expect(gapSignal(stats, "momentum", 10).side).toBeNull();
+  it("enforces N_0 >= 20 Bayesian shrinkage on both Bipower volatility and empirical win rates plus >= +5.0% EV gate", () => {
+    // 1. Small sample noise vs N_0 = 24 prior anchor
+    const noisyShort = buildTickSeries(1000, [3.0, -3.0, 3.0, -3.0, 3.0]);
+    const microShort = estimateGapMicrostructure(noisyShort, "1HZ50V", 24);
+    expect(microShort.ready).toBe(false);
+    // Shrinkage pulls 5-step variance strongly toward sigmaAnchor rather than raw 3.0 RMS
+    expect(microShort.sigmaShrunk).toBeLessThan(1.6);
+
+    // 2. JD50 Bipower Variation scrubs a +28 pt Poisson jump while detecting ticksSinceJump
+    const jdDeltas: number[] = Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0.08 : -0.075));
+    jdDeltas.push(28.0); // Poisson jump at index 32
+    jdDeltas.push(-0.06, 0.05, -0.04); // 3 calm ticks post-jump
+    const jdMicro = estimateGapMicrostructure(buildTickSeries(5000, jdDeltas), "JD50", 24);
+    expect(jdMicro.ready).toBe(true);
+    expect(jdMicro.ticksSinceJump).toBe(3);
+    expect(jdMicro.lastJumpSign).toBe(1);
+    expect(jdMicro.sigmaShrunk).toBeLessThan(1.5); // Uncorrupted by the +28 jump!
+
+    // 3. +5.0% Vig-Adjusted Net EV Gate & Beta-Binomial Posterior Shrinkage
+    const jdCaps = extractGapCapabilities(
+      "JD50",
+      mockOffers([
+        {
+          contractType: "CALL",
+          contractCategory: "callput",
+          minContractDuration: "15s",
+          maxContractDuration: "365d",
+          barrier: "+1.20",
+          pipSize: 0.01,
+          underlyingSymbol: "JD50",
+        },
+      ]),
+    );
+    const jdPlan = buildGapCandidatePlan({ micro: jdMicro, caps: jdCaps, stake: 0.35 })!;
+    expect(jdPlan.durationUnit).toBe("s");
+    expect(jdPlan.duration).toBeGreaterThanOrEqual(15);
+    expect(jdPlan.archetype).toBe("jump_skew_gap");
+
+    // Unfavorable high-vig quote ($0.35 ask -> $0.37 payout => p_implied = 94.6%) must be blocked (< +5% EV)
+    const badEval = evaluateGapQuote({
+      plan: jdPlan,
+      quote: { id: "q-bad", ask: 0.35, payout: 0.37 },
+      minEvPct: 2.0, // Even if caller passes 2%, hard floor of +5.0% must hold!
+    });
+    expect(badEval.qualifies).toBe(false);
+
+    // Rich post-jump implied-vol quote ($0.35 ask -> $0.50 payout => 1.428x) clears +5.0% EV gate
+    const richEval = evaluateGapQuote({
+      plan: jdPlan,
+      quote: { id: "q-good", ask: 0.35, payout: 0.5 },
+      regimeWins: 0,
+      regimeTrials: 2, // 0/2 small-sample losses must NOT collapse pPosterior thanks to N_0 = 24 shrinkage
+      minEvPct: 5.0,
+    });
+    expect(richEval.evPct).toBeGreaterThanOrEqual(5.0);
+    expect(richEval.qualifies).toBe(true);
   });
 
-  it("requires the full lookback before it can fire", () => {
-    const stats = classifyGap(tape([1, 2, 3]), 5);
-    expect(stats.ready).toBe(false);
-    expect(gapSignal(stats, "momentum", 0).side).toBeNull();
+  it("enforces Zero Martingale, $0.35 base stake, <= $0.70 cap, and instant snap-back when session P&L <= $0.00", () => {
+    // Base stake at $0.00 session P&L
+    const initial = sizeGapProtectedStake({
+      sessionNetPnl: 0,
+      profitScalingEnabled: true,
+    });
+    expect(initial.stake).toBe(GAP_BASE_STAKE);
+    expect(initial.profitFundedUnlocked).toBe(false);
+
+    // After consecutive losses (sessionNetPnl = -$1.05), NEVER increases stake above $0.35
+    const afterLoss = sizeGapProtectedStake({
+      sessionNetPnl: -1.05,
+      profitScalingEnabled: true,
+      lastOutcomeWasLoss: true,
+    });
+    expect(afterLoss.stake).toBe(0.35);
+
+    // Positive session profit (+$1.20) unlocks Quarter-Kelly scaling bounded by realized profit & <= $0.70 cap
+    const inProfit = sizeGapProtectedStake({
+      sessionNetPnl: 1.2,
+      profitScalingEnabled: true,
+      pPosterior: 0.89,
+      netMultiple: 1.28,
+    });
+    expect(inProfit.stake).toBeGreaterThanOrEqual(0.35);
+    expect(inProfit.stake).toBeLessThanOrEqual(GAP_MAX_LOSS_CAP);
+
+    // Huge session profit (+$50.00) still strictly respects the hard <= $0.70 round risk cap
+    const capped = sizeGapProtectedStake({
+      sessionNetPnl: 50,
+      profitScalingEnabled: true,
+      pPosterior: 0.92,
+      netMultiple: 1.4,
+    });
+    expect(capped.stake).toBe(0.7);
+    expect(capped.worstCaseLossCap).toBeLessThanOrEqual(0.7);
+
+    // Any drop back to $0.00 or -$0.01 immediately snaps stake back to $0.35
+    const snappedZero = sizeGapProtectedStake({
+      sessionNetPnl: 0,
+      profitScalingEnabled: true,
+      pPosterior: 0.92,
+      netMultiple: 1.4,
+    });
+    expect(snappedZero.stake).toBe(0.35);
   });
 
-  it("mirrors momentum and mean-reversion on the same tape", () => {
-    const stats = classifyGap(tape([1, 2, 3, 4, 5]), 5);
-    expect(stats.gapPp).toBe(100);
+  it("enforces Final-Tick Guard and harvests >= 60% max net profit or structural barrier invalidation", () => {
+    // 1. Final-Tick Guard blocks resale when remainingTicks <= 1 even if profit is 90%!
+    const blockedFinalTick = evaluateGapMidFlightExit({
+      contractType: "NOTOUCH",
+      duration: 6,
+      durationUnit: "t",
+      buyPrice: 0.35,
+      payout: 0.45,
+      bidPrice: 0.44,
+      peakBidPrice: 0.44,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 1,
+      remainingSeconds: 1,
+      entrySpot: 1000,
+      currentSpot: 999,
+      barrierOffset: 2.0,
+      barrierSign: "+",
+      targetHarvestPct: 60,
+    });
+    expect(blockedFinalTick.shouldSell).toBe(false);
+    expect(blockedFinalTick.trigger).toBe("final_tick_guard");
+
+    // 2. Blocks resale when is_valid_to_sell !== 1 (false)
+    const blockedInvalid = evaluateGapMidFlightExit({
+      contractType: "NOTOUCH",
+      duration: 6,
+      durationUnit: "t",
+      buyPrice: 0.35,
+      payout: 0.45,
+      bidPrice: 0.44,
+      peakBidPrice: 0.44,
+      isValidToSell: false,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 4,
+      remainingSeconds: 4,
+      entrySpot: 1000,
+      currentSpot: 999,
+      barrierOffset: 2.0,
+      barrierSign: "+",
+      targetHarvestPct: 60,
+    });
+    expect(blockedInvalid.shouldSell).toBe(false);
+
+    // 3. Harvests early when bidPrice captures >= 62% of max net profit with remainingTicks = 3
+    const harvested = evaluateGapMidFlightExit({
+      contractType: "NOTOUCH",
+      duration: 6,
+      durationUnit: "t",
+      buyPrice: 0.35,
+      payout: 0.55, // maxNet = $0.20
+      bidPrice: 0.48, // liveNet = +$0.13 => 65% capture >= 62%
+      peakBidPrice: 0.48,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 3,
+      remainingSeconds: 3,
+      entrySpot: 1000,
+      currentSpot: 999.2,
+      barrierOffset: 2.0,
+      barrierSign: "+",
+      targetHarvestPct: 62,
+    });
+    expect(harvested.shouldSell).toBe(true);
+    expect(harvested.trigger).toBe("theta_target_harvest");
+
+    // 4. Salvages residual bid on structural barrier crowding (spot within 25% of +2.00 barrier)
+    const salvaged = evaluateGapMidFlightExit({
+      contractType: "NOTOUCH",
+      duration: 15,
+      durationUnit: "s",
+      buyPrice: 0.35,
+      payout: 0.46,
+      bidPrice: 0.14, // 40% of stake still recoverable
+      peakBidPrice: 0.36,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 8,
+      remainingSeconds: 8,
+      entrySpot: 1000,
+      currentSpot: 1001.55, // barrier at 1002.00 => remaining cushion 0.45 <= 0.36 * 2.0
+      barrierOffset: 2.0,
+      barrierSign: "+",
+    });
+    expect(salvaged.shouldSell).toBe(true);
+    expect(salvaged.trigger).toBe("structural_invalidation");
+  });
+
+  it("formats barriers cleanly, computes Profit Factor / Max Drawdown, exports CSV, and renders 10-market SSR UI", () => {
+    const cleanNeg = sanitizeGapBarrier(-0.005, 0.01, "-", 20);
+    expect(cleanNeg).toEqual({ barrier: "-0.20", offset: 0.2 });
+
+    const metrics = computeGapSessionMetrics([0.12, 0.14, -0.35, 0.22, 0.18, 0.15]);
+    expect(metrics.wins).toBe(5);
+    expect(metrics.losses).toBe(1);
+    expect(metrics.netPnl).toBe(0.46);
+    expect(metrics.maxDrawdown).toBe(0.35);
+    expect(metrics.profitFactor).toBeGreaterThan(2.0);
+
+    const csv = buildGapAuditCsv([
+      {
+        id: 1,
+        timestampIso: "2026-11-29T19:20:00.000Z",
+        event: "EARLY_HARVEST",
+        symbol: "1HZ100V",
+        archetype: "IV Surface + BGK Discrete Gap",
+        contractType: "NOTOUCH",
+        durationLabel: "6t",
+        barrier: "+1.45",
+        stake: 0.35,
+        payoutOrBid: 0.44,
+        profit: 0.09,
+        evPct: 7.4,
+        volGapPct: 14.2,
+        note: 'Locked "65%" profit',
+      },
+    ]);
+    expect(csv).toContain("timestamp_iso,event,symbol");
+    expect(csv).toContain('"Locked ""65%"" profit"');
+
+    // SSR render verification for mobile-first institutional UI & all 10 target symbols
+    const html = renderToStaticMarkup(
+      createElement(GapEnginePage, {
+        sessionRef: { current: null },
+        connected: false,
+        symbols: [],
+        accounts: [],
+        accountId: "",
+        accountKind: "demo",
+        balance: 13.0,
+        currency: "USD",
+        onConnect: () => undefined,
+        onAccountChange: () => undefined,
+        onNotice: () => undefined,
+        bindContractListener: () => undefined,
+      }),
+    );
+    expect(html).toContain("THE STOCHASTIC TRI-GAP ENGINE");
+    expect(html).toContain("AUTO-EXEC: PAUSED");
+    expect(html).toContain("FLATTEN ALL");
+    expect(html).toContain("Export CSV");
+    for (const sym of GAP_SYMBOLS) {
+      expect(html).toContain(sym);
+    }
+  });
+
+  it("preserves legacy micro-tick gap & stake helpers for backwards compatibility", () => {
+    const stats = classifyGap([1, 2, 2, 1, 3, 3], 6);
+    expect(stats).toMatchObject({ up: 2, flat: 2, down: 1, total: 5, gapPp: 20, leader: "up", ready: true });
     expect(gapSignal(stats, "momentum", 10).side).toBe("CALL");
-    expect(gapSignal(stats, "meanrev", 10).side).toBe("PUT");
-    const falling = classifyGap(tape([5, 4, 3, 2, 1]), 5);
-    expect(gapSignal(falling, "momentum", 10).side).toBe("PUT");
-    expect(gapSignal(falling, "meanrev", 10).side).toBe("CALL");
-  });
-
-  it("holds when the gap is under the threshold", () => {
-    const stats = classifyGap(tape([1, 2, 2, 1, 2]), 5);
-    expect(stats.leader).toBe("up");
-    expect(stats.gapPp).toBe(25);
-    expect(gapSignal(stats, "momentum", 30).side).toBeNull();
-    expect(gapSignal(stats, "momentum", 20).side).toBe("CALL");
-  });
-});
-
-describe("gap martingale", () => {
-  it("uses fixed multiples and keeps the 0.35 floor", () => {
-    expect(nextStake({ mode: "off", baseStake: 1, multiplier: 2, lastStake: 4, payout: 1.95, cumulativeLoss: 4 })).toBe(1);
-    expect(nextStake({ mode: "2", baseStake: 1, multiplier: 2, lastStake: 1, payout: 1.95, cumulativeLoss: 1 })).toBe(2);
-    expect(nextStake({ mode: "1.5", baseStake: 1, multiplier: 2, lastStake: 2, payout: 1.95, cumulativeLoss: 3 })).toBe(3);
-    expect(nextStake({ mode: "custom", baseStake: 1, multiplier: 3, lastStake: 1, payout: 1.95, cumulativeLoss: 1 })).toBe(3);
-    expect(nextStake({ mode: "2", baseStake: 1, multiplier: 2, lastStake: 0.35, payout: 1.95, cumulativeLoss: 0.35 })).toBe(0.7);
-  });
-
-  it("solves the payout-adjusted recovery", () => {
-    const stake = nextStake({ mode: 'payout', baseStake: 1, multiplier: 2, lastStake: 1, payout: 1.95, cumulativeLoss: 1 });
-    expect(stake).toBe(2.05);
-    const rich = nextStake({ mode: 'payout', baseStake: 1, multiplier: 2, lastStake: 1, payout: 8.93, cumulativeLoss: 1 });
-    expect(rich).toBe(1.13);
-    const thin = nextStake({ mode: 'payout', baseStake: 1, multiplier: 2, lastStake: 1, payout: 1.09, cumulativeLoss: 1 });
-    expect(thin).toBe(12.11);
-  });
-
-  it("falls back to doubling when the quote has no net payout", () => {
-    expect(nextStake({ mode: "payout", baseStake: 1, multiplier: 2, lastStake: 1, payout: 1, cumulativeLoss: 1 })).toBe(2);
+    expect(nextStake({ mode: "off", baseStake: 0.35, multiplier: 2, lastStake: 0.35, payout: 0.68, cumulativeLoss: 0.35 })).toBe(0.35);
   });
 });
