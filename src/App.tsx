@@ -16,6 +16,7 @@ import QuantDeskPage from "@/pages/QuantDeskPage";
 import PhoenixEnginePage from "@/pages/PhoenixEnginePage";
 import ChronoVaultPage from "@/pages/ChronoVaultPage";
 import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
+import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
 import {
   digitsFrom,
   entropyBits,
@@ -40,10 +41,11 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
+  if (typeof window === "undefined") return "home";
   const path = window.location.hash.replace(/^#\/?/, "").split("?")[0];
   if (path === "gap-engine") return "gap";
   if (path === "mesh-hedge") return "mesh";
@@ -54,6 +56,7 @@ function readRoute(): Route {
   if (path === "phoenix-engine") return "phoenix";
   if (path === "chrono-vault") return "chrono";
   if (path === "horizon-scissors") return "scissors";
+  if (path === "op-mt5-7x9k") return "op7x9k";
   return "home";
 }
 
@@ -70,6 +73,7 @@ function readStore(store: Storage): StoredCredentials | null {
 }
 
 function loadCredentials(): StoredCredentials | null {
+  if (typeof window === "undefined") return null;
   return readStore(window.sessionStorage) ?? readStore(window.localStorage);
 }
 
@@ -571,6 +575,10 @@ export default function App(): ReactElement {
   const best = rows.find((row) => row.value) ?? rows[0] ?? null;
   const live = status === "live";
   const accountKind: "demo" | "real" | "unknown" = accounts.find((item) => item.id === accountId)?.kind ?? "unknown";
+
+  if (route === "op7x9k") {
+    return <StealthOperatorPage />;
+  }
 
   return (
     <div className="min-h-screen bg-ink text-slate-100">
