@@ -29,6 +29,8 @@ import {
   QUANT_DEFAULT_CAPTURE_PCT,
   QUANT_DEFAULT_MIN_EV,
   QUANT_HORIZON_MODES,
+  QUANT_INTERLEAVED_SYMBOLS,
+  QUANT_JD_TARGET_SHARE,
   QUANT_KELLY_UNLOCK_PNL,
   QUANT_MAX_EV_FLOOR,
   QUANT_MAX_STAKE,
@@ -41,6 +43,7 @@ import {
   QUANT_TRAILING_ARM_PCT,
   QUANT_UNIVERSE,
   bayesianShrunkVolatility,
+  bipowerVolatility,
   buildMultiHorizonCandidates,
   buildQuantTradePlan,
   clamp,
@@ -49,11 +52,16 @@ import {
   edgeDriftBreaker,
   extractQuantCapabilities,
   formatQuantDuration,
+  mertonJumpHazard,
   quantAutoStopLoss,
   quantAutoTakeProfit,
+  quantFamily,
   quantQuoteMetrics,
   quantStakeCap,
+  rankDualPoolCandidates,
   round2,
+  sanitizeDualBarriers,
+  sanitizeSingleBarrier,
   shouldHarvest,
   sizeQuantStake,
 } from "@/utils/quantEngineMath";
@@ -299,29 +307,57 @@ function initialStake(
   snapshot: QuantQuoteSnapshot | null,
   sessionPnl: number,
 ): number {
+  const floor = Math.max(QUANT_MIN_STAKE, plan.minStake ?? QUANT_MIN_STAKE);
   if (sessionPnl < QUANT_KELLY_UNLOCK_PNL) return QUANT_MIN_STAKE;
-  const quote = snapshot && snapshot.key === plan.key ? snapshot.quote : { ask: QUANT_MIN_STAKE, payout: QUANT_MIN_STAKE * 2 };
-  return sizeQuantStake({
-    mode,
-    balance: balance ?? 0,
-    quote,
-    pRealized: plan.pRealized,
-    fixedStake,
-    sessionPnl,
-  });
+  const quote = snapshot && snapshot.key === plan.key ? snapshot.quote : { ask: floor, payout: floor * 1.85 };
+  return Math.max(
+    floor,
+    sizeQuantStake({
+      mode,
+      balance: balance ?? 0,
+      quote,
+      pRealized: plan.pRealized,
+      fixedStake,
+      sessionPnl,
+    }),
+  );
 }
 
 /**
- * Sends a proposal through the shared DerivSession while strictly enforcing
- * single-barrier (delete barrier2) and dual-barrier (+offset / -offset) hygiene.
+ * Sends a proposal through the shared DerivSession while strictly enforcing:
+ * - ACCU: growth_rate + limit_order.take_profit, omitting duration/duration_unit/barrier/barrier2
+ * - Dual-barrier RANGE/UPORDOWN/EXPIRYRANGE/EXPIRYMISS: +offset / -offset (>= 20 * pipSize)
+ * - Single-barrier NOTOUCH/ONETOUCH & Higher/Lower CALL/PUT: Math.abs(parseFloat(String(raw))) (>= 20 * pipSize), delete barrier2
+ * - Self-healing barrier retry if Deriv rejects barrier distance or Higher/Lower barrier permission
  */
 async function requestPlanProposal(
   session: DerivSession,
   plan: QuantTradePlan,
   stake: number,
   currency: string,
+  spotOnlyCallPut?: Set<string>,
 ): Promise<Quote> {
-  if (plan.barrier && plan.barrier2) {
+  if (plan.contract === "ACCU") {
+    const minAccu = Math.max(QUANT_MIN_STAKE, plan.minStake ?? 1.0);
+    const accuStake = round2(Math.max(minAccu, stake));
+    const takeProfit = round2(Math.max(0.1, accuStake * (plan.takeProfitPct ?? 0.24)));
+    const rawQuote = await session.quoteAccumulator({
+      symbol: plan.symbol,
+      stake: accuStake,
+      currency,
+      growthRate: plan.growthRate ?? 0.03,
+      takeProfit,
+    });
+    // Normalize payout to ask + takeProfit (target limit_order cashout) instead of open-ended max_payout
+    return {
+      id: rawQuote.id,
+      ask: rawQuote.ask,
+      payout: round2(rawQuote.ask + takeProfit),
+    };
+  }
+
+  const sendDual = async (offsetVal: number): Promise<Quote> => {
+    const dual = sanitizeDualBarriers(offsetVal, plan.pipSize);
     const internal = session as unknown as {
       sendProposal?: (payload: Record<string, unknown>) => Promise<unknown>;
       toQuote?: (msg: unknown) => Quote;
@@ -336,23 +372,75 @@ async function requestPlanProposal(
         duration: plan.duration,
         duration_unit: plan.unit,
         underlying_symbol: plan.symbol,
-        barrier: plan.barrier,
-        barrier2: plan.barrier2,
+        barrier: dual.barrier,
+        barrier2: dual.barrier2,
       };
       return internal.toQuote(await internal.sendProposal(payload));
     }
-  }
-  const req: QuoteRequest & { barrier2?: unknown } = {
-    symbol: plan.symbol,
-    contract: plan.contract,
-    duration: plan.duration,
-    durationUnit: plan.unit,
-    stake,
-    currency,
+    return session.quote({
+      symbol: plan.symbol,
+      contract: plan.contract,
+      duration: plan.duration,
+      durationUnit: plan.unit,
+      stake,
+      currency,
+      barrier: dual.barrier,
+    });
   };
-  if (plan.barrier) req.barrier = plan.barrier;
-  delete req.barrier2;
-  return session.quote(req);
+
+  if (plan.barrier && plan.barrier2) {
+    try {
+      return await sendDual(plan.barrierOffset);
+    } catch (err) {
+      const msg = describeError(err);
+      if (/away from the spot|too close|barrier|offers no return/i.test(msg)) {
+        const factor = /offers no return/i.test(msg) ? 0.6 : 1.7;
+        return sendDual(plan.barrierOffset * factor);
+      }
+      throw err;
+    }
+  }
+
+  const forceSpot =
+    (plan.contract === "CALL" || plan.contract === "PUT") && Boolean(spotOnlyCallPut?.has(plan.symbol));
+
+  const sendSingleOrSpot = async (rawBarrier: string | null): Promise<Quote> => {
+    const req: QuoteRequest & { barrier2?: unknown } = {
+      symbol: plan.symbol,
+      contract: plan.contract,
+      duration: plan.duration,
+      durationUnit: plan.unit,
+      stake,
+      currency,
+    };
+    if (rawBarrier && !forceSpot) {
+      const sign: "+" | "-" = rawBarrier.trim().startsWith("-") ? "-" : "+";
+      req.barrier = sanitizeSingleBarrier(rawBarrier, plan.pipSize, sign, true).barrier;
+    } else {
+      delete req.barrier;
+    }
+    delete req.barrier2;
+    return session.quote(req);
+  };
+
+  try {
+    return await sendSingleOrSpot(plan.barrier);
+  } catch (err) {
+    const msg = describeError(err);
+    // Self-heal Higher/Lower CALL/PUT if Deriv only permits barrierless Rise/Fall on this symbol
+    if ((plan.contract === "CALL" || plan.contract === "PUT") && plan.barrier && /barrier|not allowed/i.test(msg)) {
+      spotOnlyCallPut?.add(plan.symbol);
+      return sendSingleOrSpot(null);
+    }
+    // Self-heal single-barrier NOTOUCH / ONETOUCH distance bounds
+    if (plan.barrier && /away from the spot|too close|barrier|offers no return/i.test(msg)) {
+      const sign: "+" | "-" = plan.barrier.trim().startsWith("-") ? "-" : "+";
+      const factor = /offers no return/i.test(msg) ? 0.58 : 1.7;
+      const adjusted = sanitizeSingleBarrier(plan.barrierOffset * factor, plan.pipSize, sign, true);
+      return sendSingleOrSpot(adjusted.barrier);
+    }
+    throw err;
+  }
 }
 
 function describeError(error: unknown): string {
@@ -479,6 +567,11 @@ export default function QuantDeskPage({
   const cooldownTimerRef = useRef<number | null>(null);
   const confirmAccountRef = useRef("");
   const quoteBusyRef = useRef(false);
+  const quoteCursorRef = useRef(0);
+  const jdRoundsRef = useRef(0);
+  const volRoundsRef = useRef(0);
+  const lastScanWindowStartRef = useRef(0);
+  const spotOnlyCallPutRef = useRef<Set<string>>(new Set());
   const requestQuoteRef = useRef<(symbol: string) => void>(() => undefined);
   const maybeAutoRef = useRef<() => void>(() => undefined);
   const tickHandlerRef = useRef<(symbol: string, tick: Tick) => void>(() => undefined);
@@ -488,13 +581,15 @@ export default function QuantDeskPage({
 
   const [watched, setWatched] = useState<Set<string>>(() => new Set(QUANT_SYMBOLS));
   const [rows, setRows] = useState<QuantScannerRow[]>(() => QUANT_UNIVERSE.map(emptyRow));
-  const [focusedSymbol, setFocusedSymbol] = useState<string>("1HZ100V");
+  const [focusedSymbol, setFocusedSymbol] = useState<string>("JD75");
   const [horizonMode, setHorizonMode] = useState<QuantHorizonMode>("auto");
   const [active, setActive] = useState<QuantPosition | null>(null);
   const [audit, setAudit] = useState<QuantAuditRow[]>([]);
   const [pnl, setPnl] = useState(0);
   const [wins, setWins] = useState(0);
   const [losses, setLosses] = useState(0);
+  const [jdRounds, setJdRounds] = useState(0);
+  const [volRounds, setVolRounds] = useState(0);
   const [minEv, setMinEv] = useState(QUANT_DEFAULT_MIN_EV);
   const [sizingMode, setSizingMode] = useState<"kelly" | "fixed">("kelly");
   const [fixedStake, setFixedStake] = useState(QUANT_MIN_STAKE);
@@ -547,7 +642,12 @@ export default function QuantDeskPage({
       const snapshot = quotesRef.current.get(market.symbol);
       const fresh = plan && snapshot && snapshot.key === plan.key ? snapshot : null;
       const history = historiesRef.current.get(market.symbol) ?? [];
-      const vol = history.length >= 2 ? bayesianShrunkVolatility(history.map((t) => t.quote), market.symbol) : null;
+      const prices = history.map((t) => t.quote);
+      const vol = prices.length >= 2 ? bayesianShrunkVolatility(prices, market.symbol) : null;
+      const bpv =
+        market.family === "jump" && prices.length >= 2 ? bipowerVolatility(prices, market.symbol) : null;
+      const effHorizon =
+        plan ? (plan.unit === "m" ? plan.duration * 60 : plan.duration) : 10;
       return {
         ...base,
         watched: watchedRef.current.has(market.symbol),
@@ -555,19 +655,31 @@ export default function QuantDeskPage({
         ready: features?.ready ?? false,
         spot: features && features.spot > 0 ? features.spot : null,
         atrRatio: features?.atrRatio ?? null,
-        efficiency30: features?.efficiency30 ?? null,
+        diffusiveAtrRatio: features?.diffusiveAtrRatio ?? null,
+        efficiency30:
+          market.family === "jump"
+            ? (features?.diffusiveEfficiency30 ?? features?.efficiency30 ?? null)
+            : (features?.efficiency30 ?? null),
         hurst: features?.hurst ?? null,
+        jumpCleanHurst: features?.jumpCleanHurst ?? null,
         ticksSinceJump: features?.ticksSinceJump ?? null,
+        jumpHazardPct:
+          market.family === "jump"
+            ? (plan?.jumpHazardPct ?? mertonJumpHazard(effHorizon) * 100)
+            : null,
         regime: plan?.regime ?? signal?.regime ?? null,
         regimeLabel: plan?.regimeLabel ?? signal?.label ?? "",
         posterior: plan?.posterior ?? signal?.posterior ?? null,
         contract: plan?.contract ?? signal?.contract ?? null,
+        hlBarrier: plan?.hlBarrier ?? false,
+        growthRate: plan?.growthRate ?? null,
         direction: plan?.direction ?? signal?.direction ?? 0,
         duration: plan?.duration ?? null,
         unit: plan?.unit ?? null,
         barrier: plan?.barrier ?? null,
         barrier2: plan?.barrier2 ?? null,
         sigmaRealized: plan?.sigmaRealized ?? vol?.sigmaRealized ?? null,
+        sigmaBpv: plan?.sigmaBpv ?? bpv?.sigmaBpv ?? null,
         sigmaImplied: fresh?.sigmaImplied ?? null,
         pRealized: fresh?.pRealized ?? plan?.pRealized ?? null,
         pImplied: fresh?.pImplied ?? null,
@@ -585,7 +697,7 @@ export default function QuantDeskPage({
   const recomputeSymbol = useCallback(
     (symbol: string) => {
       const history = historiesRef.current.get(symbol) ?? [];
-      const features = computeQuantFeatures(history);
+      const features = computeQuantFeatures(history, symbol);
       featuresRef.current.set(symbol, features);
       if (!features.ready) {
         signalsRef.current.delete(symbol);
@@ -599,7 +711,14 @@ export default function QuantDeskPage({
       if (signal) signalsRef.current.set(symbol, signal);
       else signalsRef.current.delete(symbol);
       const capabilities = capabilitiesRef.current.get(symbol);
-      const candidates =
+      const maxAllowedStake =
+        pnlRef.current >= QUANT_KELLY_UNLOCK_PNL
+          ? Math.min(
+              QUANT_MAX_STAKE,
+              Math.max(quantStakeCap(balanceRef.current ?? 0), Number((QUANT_MIN_STAKE + pnlRef.current * 0.5).toFixed(2))),
+            )
+          : QUANT_MIN_STAKE;
+      const rawCandidates =
         signal && capabilities
           ? buildMultiHorizonCandidates({
               symbol,
@@ -608,8 +727,12 @@ export default function QuantDeskPage({
               capabilities,
               history,
               horizonMode: horizonModeRef.current,
+              maxAllowedStake,
             })
           : [];
+      const candidates = rawCandidates.filter(
+        (c) => !(c.hlBarrier && spotOnlyCallPutRef.current.has(symbol)),
+      );
       const fallback =
         candidates.length === 0 && signal && capabilities
           ? buildQuantTradePlan({ symbol, features, signal, capabilities, history, horizonMode: horizonModeRef.current })
@@ -629,7 +752,12 @@ export default function QuantDeskPage({
         quotesRef.current.delete(symbol);
       }
       publishRows();
-      if (list.length > 0) requestQuoteRef.current(symbol);
+      // Prioritize unquoted JD* symbols or balanced multi-pool quoting instead of letting 1HZ10V monopolize quoteBusyRef
+      if (list.length > 0 && !quotesRef.current.has(symbol)) {
+        if (quantFamily(symbol) === "jump" || quotesRef.current.size >= 1) {
+          requestQuoteRef.current(symbol);
+        }
+      }
     },
     [publishRows],
   );
@@ -846,9 +974,17 @@ export default function QuantDeskPage({
         coolingRef.current = false;
         setCooling(false);
         if (!aliveRef.current || pausedRef.current || hardLockedRef.current) return;
-        setPhase("Scanning multi-horizon volatility surface for +EV.");
-        for (const market of QUANT_UNIVERSE) {
-          if (watchedRef.current.has(market.symbol)) requestQuoteRef.current(market.symbol);
+        lastScanWindowStartRef.current = Date.now();
+        setPhase("Scanning 1HZ* + JD* multi-horizon surface for +EV.");
+        // Advance interleaved cursor so JD* and 1HZ* alternate first-quote priority after every trade
+        for (let step = 0; step < QUANT_INTERLEAVED_SYMBOLS.length; step += 1) {
+          const idx = (quoteCursorRef.current + step) % QUANT_INTERLEAVED_SYMBOLS.length;
+          const sym = QUANT_INTERLEAVED_SYMBOLS[idx];
+          if (watchedRef.current.has(sym) && plansRef.current.has(sym)) {
+            quoteCursorRef.current = (idx + 1) % QUANT_INTERLEAVED_SYMBOLS.length;
+            requestQuoteRef.current(sym);
+            break;
+          }
         }
         maybeAutoRef.current();
       }, QUANT_COOLDOWN_MS);
@@ -879,7 +1015,7 @@ export default function QuantDeskPage({
       const snapshot = quotesRef.current.get(symbol);
       if (snapshot && list.some((p) => p.key === snapshot.key) && now - snapshot.fetchedAt < 6_500) return;
       const lastAttempt = lastQuoteAttemptRef.current.get(symbol) ?? 0;
-      if (now - lastAttempt < 2_800) return;
+      if (now - lastAttempt < 2_500) return;
 
       const session = sessionRef.current;
       if (!session) return;
@@ -905,19 +1041,29 @@ export default function QuantDeskPage({
               pnlRef.current,
             );
             try {
-              const quote = await requestPlanProposal(session, candidate, stake, currencyRef.current || "USD");
-              const metrics = quantQuoteMetrics(quote, candidate.pRealized, candidate);
+              const quote = await requestPlanProposal(
+                session,
+                candidate,
+                stake,
+                currencyRef.current || "USD",
+                spotOnlyCallPutRef.current,
+              );
+              const healedPlan =
+                candidate.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
+                  ? { ...candidate, barrier: null, barrierOffset: 0, hlBarrier: false }
+                  : candidate;
+              const metrics = quantQuoteMetrics(quote, healedPlan.pRealized, healedPlan);
               const snap: QuantQuoteSnapshot = {
                 key: candidate.key,
-                plan: candidate,
+                plan: healedPlan,
                 quote,
-                pRealized: candidate.pRealized,
+                pRealized: healedPlan.pRealized,
                 pImplied: metrics.pImplied,
                 evPct: metrics.evPct,
                 evPerSec: metrics.evPerSec ?? metrics.evPct / 10,
                 sigmaImplied: metrics.sigmaImplied ?? null,
                 fetchedAt: Date.now(),
-                stake,
+                stake: quote.ask,
               };
               if (!bestSnap || snap.evPerSec > bestSnap.evPerSec) {
                 bestSnap = snap;
@@ -989,30 +1135,51 @@ export default function QuantDeskPage({
           quotesRef.current.get(symbol) ?? null,
           pnlRef.current,
         );
-        let quote = await requestPlanProposal(session, planNow, stake, currencyRef.current || "USD");
+        let quote = await requestPlanProposal(
+          session,
+          planNow,
+          stake,
+          currencyRef.current || "USD",
+          spotOnlyCallPutRef.current,
+        );
         let currentPlan = plansRef.current.get(symbol);
         if (!currentPlan || currentPlan.key !== planNow.key) {
           setPhase("Setup changed while quoting — no order sent.");
           return;
         }
-        planNow = currentPlan;
-        let desired = sizeQuantStake({
-          mode: sizingModeRef.current,
-          balance: balanceRef.current ?? 0,
-          quote,
-          pRealized: planNow.pRealized,
-          fixedStake: fixedStakeRef.current,
-          sessionPnl: pnlRef.current,
-        });
+        planNow =
+          currentPlan.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
+            ? { ...currentPlan, barrier: null, barrierOffset: 0, hlBarrier: false }
+            : currentPlan;
+        let desired = Math.max(
+          planNow.minStake ?? QUANT_MIN_STAKE,
+          sizeQuantStake({
+            mode: sizingModeRef.current,
+            balance: balanceRef.current ?? 0,
+            quote,
+            pRealized: planNow.pRealized,
+            fixedStake: fixedStakeRef.current,
+            sessionPnl: pnlRef.current,
+          }),
+        );
         if (Math.abs(desired - stake) >= 0.01) {
           stake = desired;
-          quote = await requestPlanProposal(session, planNow, stake, currencyRef.current || "USD");
+          quote = await requestPlanProposal(
+            session,
+            planNow,
+            stake,
+            currencyRef.current || "USD",
+            spotOnlyCallPutRef.current,
+          );
           currentPlan = plansRef.current.get(symbol);
           if (!currentPlan || currentPlan.key !== planNow.key) {
             setPhase("Setup changed on re-quote — no order sent.");
             return;
           }
-          planNow = currentPlan;
+          planNow =
+            currentPlan.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
+              ? { ...currentPlan, barrier: null, barrierOffset: 0, hlBarrier: false }
+              : currentPlan;
         }
         const metrics = quantQuoteMetrics(quote, planNow.pRealized, planNow);
         quotesRef.current.set(symbol, {
@@ -1293,6 +1460,15 @@ export default function QuantDeskPage({
       lossesRef.current = nextLosses;
       setWins(nextWins);
       setLosses(nextLosses);
+      if (quantFamily(position.symbol) === "jump") {
+        const nextJd = jdRoundsRef.current + 1;
+        jdRoundsRef.current = nextJd;
+        setJdRounds(nextJd);
+      } else {
+        const nextVol = volRoundsRef.current + 1;
+        volRoundsRef.current = nextVol;
+        setVolRounds(nextVol);
+      }
       activeRef.current = null;
       setActive(null);
       quotesRef.current.delete(position.symbol);
@@ -1343,15 +1519,19 @@ export default function QuantDeskPage({
             ? current.duration
             : current.duration * 60;
       const remainingSeconds =
-        frame.dateExpiry !== null
-          ? Math.max(0, frame.dateExpiry - nowSec)
-          : Math.max(0, totalSeconds - elapsedSeconds);
+        current.contract === "ACCU"
+          ? 30
+          : frame.dateExpiry !== null
+            ? Math.max(0, frame.dateExpiry - nowSec)
+            : Math.max(0, totalSeconds - elapsedSeconds);
       const remainingTicks =
-        current.unit === "t"
-          ? frame.tickCount !== null && frame.currentTick !== null
-            ? Math.max(0, frame.tickCount - frame.currentTick)
-            : Math.max(0, current.duration - Math.max(current.ticksObserved, Math.floor(elapsedSeconds)))
-          : Math.ceil(remainingSeconds);
+        current.contract === "ACCU"
+          ? 8
+          : current.unit === "t"
+            ? frame.tickCount !== null && frame.currentTick !== null
+              ? Math.max(0, frame.tickCount - frame.currentTick)
+              : Math.max(0, current.duration - Math.max(current.ticksObserved, Math.floor(elapsedSeconds)))
+            : Math.ceil(remainingSeconds);
 
       const buyPrice = frame.buyPrice > 0 ? frame.buyPrice : current.buyPrice;
       const unrealized = frame.bidPrice - buyPrice;
@@ -1361,7 +1541,7 @@ export default function QuantDeskPage({
       const next: QuantPosition = {
         ...current,
         buyPrice,
-        payout: frame.payout > 0 ? frame.payout : current.payout,
+        payout: current.contract === "ACCU" ? current.payout : frame.payout > 0 ? frame.payout : current.payout,
         bidPrice: frame.bidPrice,
         bidHistory,
         unrealized,
@@ -1402,24 +1582,48 @@ export default function QuantDeskPage({
     if (pausedRef.current || hardLockedRef.current || coolingRef.current) return;
     if (execRef.current || activeRef.current || activeIdsRef.current.size > 0) return;
     const now = Date.now();
-    const plans = [...plansRef.current.values()];
-    // Route capital to whichever (symbol, contract_type, horizon_T) maximizes risk-adjusted EV / E[tau]!
-    const candidates = [...quotesRef.current.values()]
-      .filter((snapshot) => {
-        const plan = plans.find((item) => item.key === snapshot.key);
-        return (
-          plan !== undefined &&
-          watchedRef.current.has(plan.symbol) &&
-          now - snapshot.fetchedAt <= 12_000 &&
-          snapshot.evPct >= minEvRef.current
-        );
-      })
-      .sort((left, right) => right.evPerSec - left.evPerSec || right.evPct - left.evPct);
-    for (const snapshot of candidates) {
+    const plans = [...plansRef.current.values()].filter((p) => watchedRef.current.has(p.symbol));
+    const hasReadyJdPlan = plans.some((p) => p.family === "jump");
+    const hasReadyVolPlan = plans.some((p) => p.family !== "jump");
+
+    const freshQuotes = [...quotesRef.current.values()].filter((snapshot) => {
       const plan = plans.find((item) => item.key === snapshot.key);
-      if (!plan) continue;
-      void executePlan(plan.symbol, "auto");
+      return plan !== undefined && now - snapshot.fetchedAt <= 14_000;
+    });
+
+    // Prevent continuous 1HZ* indices from jumping the queue before at least one JD* proposal arrives
+    const hasFreshJdQuote = freshQuotes.some((s) => s.plan.family === "jump");
+    const hasFreshVolQuote = freshQuotes.some((s) => s.plan.family !== "jump");
+    if (
+      hasReadyJdPlan &&
+      hasReadyVolPlan &&
+      (!hasFreshJdQuote || !hasFreshVolQuote) &&
+      now - lastScanWindowStartRef.current < 2_400
+    ) {
       return;
+    }
+
+    const totalTrades = jdRoundsRef.current + volRoundsRef.current;
+    const jdShare = totalTrades > 0 ? jdRoundsRef.current / totalTrades : QUANT_JD_TARGET_SHARE;
+    const ranked = rankDualPoolCandidates(
+      freshQuotes.map((snapshot) => ({
+        symbol: snapshot.plan.symbol,
+        family: snapshot.plan.family,
+        evPct: snapshot.evPct,
+        evPerSec: snapshot.evPerSec,
+        payload: snapshot,
+      })),
+      {
+        jdTrades: jdRoundsRef.current,
+        volTrades: volRoundsRef.current,
+        totalTrades,
+        jdShare,
+      },
+      minEvRef.current,
+    );
+
+    if (ranked.length > 0) {
+      void executePlan(ranked[0].symbol, "auto");
     }
   }, [executePlan]);
   maybeAutoRef.current = maybeAuto;
@@ -1430,10 +1634,16 @@ export default function QuantDeskPage({
       return;
     }
     if (hardLockedRef.current || pausedRef.current || activeRef.current || execRef.current) return;
+    lastScanWindowStartRef.current = Date.now();
     setArmed(true);
     armedRef.current = true;
-    setPhase("ARMED — maximizing EV/E[τ] across 5t–20t & 15s–60s (gate +" + minEvRef.current.toFixed(1) + "%).");
-    for (const plan of plansRef.current.values()) requestQuoteRef.current(plan.symbol);
+    setPhase("ARMED — fair 1HZ* + JD* capital allocator active (gate +" + minEvRef.current.toFixed(1) + "%).");
+    for (const sym of QUANT_INTERLEAVED_SYMBOLS) {
+      if (watchedRef.current.has(sym) && plansRef.current.has(sym)) {
+        requestQuoteRef.current(sym);
+        break;
+      }
+    }
     maybeAutoRef.current();
   }, [onConnect]);
 
@@ -1574,8 +1784,12 @@ export default function QuantDeskPage({
     setPnl(0);
     winsRef.current = 0;
     lossesRef.current = 0;
+    jdRoundsRef.current = 0;
+    volRoundsRef.current = 0;
     setWins(0);
     setLosses(0);
+    setJdRounds(0);
+    setVolRounds(0);
     setAdvisor(null);
     setPaused(false);
     pausedRef.current = false;
@@ -1734,8 +1948,11 @@ export default function QuantDeskPage({
 
   useEffect(() => {
     if (!connected) return;
-    const missing = [...watchedRef.current].filter(
-      (sym) => !activeStreamsRef.current.has(sym) && !pendingSubsRef.current.has(sym),
+    const missing = QUANT_INTERLEAVED_SYMBOLS.filter(
+      (sym) =>
+        watchedRef.current.has(sym) &&
+        !activeStreamsRef.current.has(sym) &&
+        !pendingSubsRef.current.has(sym),
     );
     if (missing.length > 0) {
       scheduleStaggeredUniverse(missing);
@@ -1744,6 +1961,45 @@ export default function QuantDeskPage({
       if (!watchedRef.current.has(symbol)) stopSymbol(symbol);
     }
   }, [connected, watched, scheduleStaggeredUniverse, stopSymbol]);
+
+  // Interleaved 750ms Round-Robin Proposal Scanner: guarantees 1HZ* and JD* get equal, unstarved quote slots.
+  useEffect(() => {
+    if (!connected) return;
+    const timer = window.setInterval(() => {
+      if (
+        !aliveRef.current ||
+        !connectedRef.current ||
+        quoteBusyRef.current ||
+        execRef.current ||
+        activeRef.current ||
+        activeIdsRef.current.size > 0 ||
+        hardLockedRef.current ||
+        coolingRef.current
+      ) {
+        return;
+      }
+      const now = Date.now();
+      const total = QUANT_INTERLEAVED_SYMBOLS.length;
+      // Pass 1: prioritize watched symbols with an active plan and no fresh quote (> 7.5s old)
+      for (let step = 0; step < total; step += 1) {
+        const idx = (quoteCursorRef.current + step) % total;
+        const sym = QUANT_INTERLEAVED_SYMBOLS[idx];
+        if (!watchedRef.current.has(sym)) continue;
+        const plan = plansRef.current.get(sym);
+        if (!plan) continue;
+        const snap = quotesRef.current.get(sym);
+        const lastAttempt = lastQuoteAttemptRef.current.get(sym) ?? 0;
+        if (now - lastAttempt < 2_500) continue;
+        if (!snap || snap.key !== plan.key || now - snap.fetchedAt > 7_500) {
+          quoteCursorRef.current = (idx + 1) % total;
+          requestQuoteRef.current(sym);
+          return;
+        }
+      }
+      if (armedRef.current) maybeAutoRef.current();
+    }, 750);
+    return () => window.clearInterval(timer);
+  }, [connected]);
 
   useEffect(() => {
     if (previousConnectedRef.current && !connected) {
@@ -1796,9 +2052,13 @@ export default function QuantDeskPage({
     if (active) {
       const history = historiesRef.current.get(active.symbol) ?? [];
       const currentSpot = history.length > 0 ? history[history.length - 1].quote : active.entrySpot;
+      const activePlan = plansRef.current.get(active.symbol);
       return {
         symbol: active.symbol,
+        family: quantFamily(active.symbol) ?? undefined,
         contract: active.contract,
+        hlBarrier: Boolean(active.barrier && (active.contract === "CALL" || active.contract === "PUT")),
+        growthRate: activePlan?.growthRate ?? null,
         direction: active.direction,
         duration: active.duration,
         unit: active.unit,
@@ -1810,6 +2070,8 @@ export default function QuantDeskPage({
         pipSize: active.pipSize,
         sigmaRealized: active.sigmaRealized,
         sigmaImplied: active.sigmaImplied,
+        jumpHazardPct:
+          quantFamily(active.symbol) === "jump" ? mertonJumpHazard(Math.max(1, active.remainingTicks)) * 100 : null,
         remainingTicks: Math.max(1, active.remainingTicks),
         payout: active.payout,
         buyPrice: active.buyPrice,
@@ -1838,7 +2100,10 @@ export default function QuantDeskPage({
     const offset = plan?.barrierOffset ?? Math.max(0.1, vol.sigmaRealized * 3.2);
     return {
       symbol: sym,
+      family: bestRow.family,
       contract: plan?.contract ?? "NOTOUCH",
+      hlBarrier: plan?.hlBarrier ?? false,
+      growthRate: plan?.growthRate ?? null,
       direction: plan?.direction ?? 0,
       duration,
       unit,
@@ -1850,6 +2115,7 @@ export default function QuantDeskPage({
       pipSize: plan?.pipSize ?? 0.01,
       sigmaRealized: Math.max(1e-4, plan?.sigmaRealized ?? vol.sigmaRealized),
       sigmaImplied: snap?.sigmaImplied ?? null,
+      jumpHazardPct: bestRow.family === "jump" ? mertonJumpHazard(effTicks) * 100 : null,
       remainingTicks: effTicks,
       payout: snap?.quote.payout ?? QUANT_MIN_STAKE * 1.85,
       buyPrice: snap?.quote.ask ?? QUANT_MIN_STAKE,
@@ -2066,6 +2332,8 @@ export default function QuantDeskPage({
           connected={connected}
           executingSymbol={executingSymbol}
           selectedSymbol={active ? active.symbol : focusedSymbol}
+          jdTrades={jdRounds}
+          totalTrades={jdRounds + volRounds}
           onSelectSymbol={setFocusedSymbol}
           onExecute={requestExecute}
           onToggle={toggleWatch}
@@ -2571,6 +2839,20 @@ export default function QuantDeskPage({
                 <Stat label="Win rate" value={winRate === null ? "—" : (winRate * 100).toFixed(0) + "%"} />
                 <Stat label="Trades settled" value={totalSettled} />
                 <Stat label="W / L" value={wins + " / " + losses} />
+                <Stat
+                  label="JD* / 1HZ* Rounds"
+                  value={jdRounds + " / " + volRounds}
+                  tone="text-sky-200"
+                />
+                <Stat
+                  label="JD* Share (30-60%)"
+                  value={
+                    jdRounds + volRounds > 0
+                      ? Math.round((jdRounds / (jdRounds + volRounds)) * 100) + "%"
+                      : "Target 45%"
+                  }
+                  tone="text-emerald-200"
+                />
               </div>
               <div className="mt-2">
                 <div className="flex items-center justify-between text-[9px] text-muted">

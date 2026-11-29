@@ -6,7 +6,9 @@ import QuantDeskPage from "@/pages/QuantDeskPage";
 import {
   QUANT_AUTO_STOP_LOSS,
   QUANT_AUTO_TAKE_PROFIT,
+  QUANT_INTERLEAVED_SYMBOLS,
   bayesianShrunkVolatility,
+  bipowerVolatility,
   buildMultiHorizonCandidates,
   buildQuantTradePlan,
   classifyQuantRegime,
@@ -18,11 +20,13 @@ import {
   extractQuantCapabilities,
   formatQuantDuration,
   invertImpliedVolatility,
+  mertonJumpHazard,
   quantAutoStopLoss,
   quantAutoTakeProfit,
   quantKellyFraction,
   quantQuoteMetrics,
   quantStakeCap,
+  rankDualPoolCandidates,
   sanitizeDualBarriers,
   sanitizeSingleBarrier,
   shouldHarvest,
@@ -492,5 +496,126 @@ describe("asymmetric early-exit, Trailing Peak-Floor Lock, and final-tick guards
       features: features(),
     });
     expect(value).toBe(0.6);
+  });
+});
+
+describe("JD10-JD100 Merton jump-diffusion engine & fair dual-pool routing", () => {
+  it("isolates diffusive sigma via Bipower Variation (N_0=20) even after a 30x Poisson jump shock", () => {
+    const pureDiffusive = Array.from({ length: 150 }, (_, i) => 3900 + (i % 2 === 0 ? 0.22 : -0.22));
+    const withJump = [...pureDiffusive];
+    // Inject a massive +15.0 (~34x diffusive move) jump at tick 138
+    for (let i = 138; i < withJump.length; i += 1) withJump[i] += 15;
+
+    const cleanBpv = bipowerVolatility(pureDiffusive, "JD75", 20);
+    const jumpedBpv = bipowerVolatility(withJump, "JD75", 20);
+    expect(jumpedBpv.sigmaBpv).toBeGreaterThan(0.15);
+    expect(Math.abs(jumpedBpv.sigmaBpv - cleanBpv.sigmaBpv) / cleanBpv.sigmaBpv).toBeLessThan(0.15);
+    expect(jumpedBpv.sigmaMerton).toBeGreaterThan(jumpedBpv.sigmaBpv * 1.25);
+    expect(mertonJumpHazard(12)).toBeCloseTo(1 - Math.exp(-12 / 1200), 6);
+  });
+
+  it("parses 15s-365d intraday offers, Higher/Lower barriers, and gates ACCU behind the $0.35 Principal Shield", () => {
+    const jdOffers: ContractOffer[] = [
+      offer("CALL", "1t", "365d", null, 0.01),
+      offer("PUT", "1t", "365d", null, 0.01),
+      offer("CALL", "15s", "365d", "+0.45", 0.01),
+      offer("PUT", "15s", "365d", "-0.45", 0.01),
+      {
+        ...offer("ACCU", "", "", null, 0.01),
+        minContractStake: 1.0,
+        defaultStake: 1.0,
+      },
+    ];
+    const caps = extractQuantCapabilities(jdOffers);
+    expect(caps.CALL?.windows?.s?.min).toBe(15);
+    expect(caps.CALL?.barrierWindows?.s?.min).toBe(15);
+    expect(caps.ACCU?.minStake).toBe(1.0);
+
+    // Simulate JD50 inter-jump ticks with an earlier jump 20 ticks ago
+    const prices = Array.from({ length: 150 }, (_, i) => 82500 + (i % 2 === 0 ? 3.2 : -3.0));
+    for (let i = 128; i < prices.length; i += 1) prices[i] += 120;
+    const ticks = makeTicks(prices);
+    const jdFeat = computeQuantFeatures(ticks, "JD50");
+    const jdSig = classifyQuantRegime(jdFeat, "JD50");
+    expect(jdSig).not.toBeNull();
+
+    // At $0.35 Principal Shield (sessionPnl < +$0.50), ACCU ($1.00 min) must NOT be proposed
+    const shieldedPlans = buildMultiHorizonCandidates({
+      symbol: "JD50",
+      features: jdFeat,
+      signal: jdSig!,
+      capabilities: caps,
+      history: ticks,
+      horizonMode: "auto",
+      maxAllowedStake: 0.35,
+    });
+    expect(shieldedPlans.length).toBeGreaterThan(0);
+    expect(shieldedPlans.every((p) => p.contract !== "ACCU")).toBe(true);
+
+    // Once profit headroom unlocks >= $1.00, ACCU becomes eligible alongside Higher/Lower & Spot CALL/PUT
+    const unlockedPlans = buildMultiHorizonCandidates({
+      symbol: "JD50",
+      features: jdFeat,
+      signal: jdSig!,
+      capabilities: caps,
+      history: ticks,
+      horizonMode: "auto",
+      maxAllowedStake: 1.25,
+    });
+    expect(unlockedPlans.some((p) => p.contract === "ACCU" && p.growthRate !== undefined)).toBe(true);
+
+    // Verify Spot JD* quote metrics populate Merton-equivalent sigmaImplied even when barrierOffset === 0
+    const spotPlan = shieldedPlans.find((p) => !p.hlBarrier) ?? shieldedPlans[0];
+    const qMetrics = quantQuoteMetrics({ ask: 0.35, payout: 0.685 }, spotPlan.pRealized, spotPlan);
+    expect(qMetrics.sigmaImplied).not.toBeNull();
+    expect(qMetrics.sigmaImplied!).toBeGreaterThan(0);
+  });
+
+  it("interleaves 1HZ* and JD* symbols 1-for-1 and maintains 30%-60% JD* share across 30 rounds", () => {
+    expect(QUANT_INTERLEAVED_SYMBOLS).toHaveLength(10);
+    expect(QUANT_INTERLEAVED_SYMBOLS[0]).toBe("1HZ10V");
+    expect(QUANT_INTERLEAVED_SYMBOLS[1]).toBe("JD10");
+
+    // Case A: 1HZ* has higher raw EV/s than JD*, both clear +6% minEv
+    let jdTrades = 0;
+    let volTrades = 0;
+    for (let r = 0; r < 30; r += 1) {
+      const total = jdTrades + volTrades;
+      const ranked = rankDualPoolCandidates(
+        [
+          { symbol: "1HZ100V", family: "volatility", evPct: 14.5, evPerSec: 2.1, payload: null },
+          { symbol: "JD75", family: "jump", evPct: 9.2, evPerSec: 0.85, payload: null },
+          { symbol: "JD25", family: "jump", evPct: 4.1, evPerSec: 0.5, payload: null }, // below +6% gate
+        ],
+        { jdTrades, volTrades, totalTrades: total, jdShare: total > 0 ? jdTrades / total : 0.45 },
+        6.0,
+      );
+      expect(ranked.every((c) => c.evPct >= 6.0)).toBe(true);
+      if (ranked[0].family === "jump") jdTrades += 1;
+      else volTrades += 1;
+    }
+    const shareA = jdTrades / 30;
+    expect(shareA).toBeGreaterThanOrEqual(0.3);
+    expect(shareA).toBeLessThanOrEqual(0.6);
+
+    // Case B: JD* has higher raw EV/s than 1HZ*, both clear +6% minEv
+    jdTrades = 0;
+    volTrades = 0;
+    for (let r = 0; r < 30; r += 1) {
+      const total = jdTrades + volTrades;
+      const ranked = rankDualPoolCandidates(
+        [
+          { symbol: "1HZ50V", family: "volatility", evPct: 8.4, evPerSec: 0.8, payload: null },
+          { symbol: "JD100", family: "jump", evPct: 15.8, evPerSec: 2.3, payload: null },
+        ],
+        { jdTrades, volTrades, totalTrades: total, jdShare: total > 0 ? jdTrades / total : 0.45 },
+        6.0,
+      );
+      if (ranked[0].family === "jump") jdTrades += 1;
+      else volTrades += 1;
+    }
+    const shareB = jdTrades / 30;
+    expect(shareB).toBeGreaterThanOrEqual(0.3);
+    expect(shareB).toBeLessThanOrEqual(0.6);
   });
 });

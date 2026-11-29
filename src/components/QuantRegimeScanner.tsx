@@ -14,19 +14,25 @@ export interface QuantScannerRow {
   ready: boolean;
   spot: number | null;
   atrRatio: number | null;
+  diffusiveAtrRatio?: number | null;
   efficiency30: number | null;
   hurst: number | null;
+  jumpCleanHurst?: number | null;
   ticksSinceJump: number | null;
+  jumpHazardPct?: number | null;
   regime: QuantRegimeId | null;
   regimeLabel: string;
   posterior: number | null;
   contract: QuantContractKind | null;
+  hlBarrier?: boolean;
+  growthRate?: number | null;
   direction: -1 | 0 | 1;
   duration: number | null;
   unit: QuantDurationUnit | null;
   barrier: string | null;
   barrier2?: string | null;
   sigmaRealized?: number | null;
+  sigmaBpv?: number | null;
   sigmaImplied?: number | null;
   pRealized: number | null;
   pImplied: number | null;
@@ -47,6 +53,8 @@ interface Props {
   connected: boolean;
   executingSymbol: string | null;
   selectedSymbol?: string | null;
+  jdTrades?: number;
+  totalTrades?: number;
   onSelectSymbol?: (symbol: string) => void;
   onExecute: (symbol: string) => void;
   onToggle: (symbol: string) => void;
@@ -75,8 +83,12 @@ function directionGlyph(direction: -1 | 0 | 1): string {
 }
 
 function contractTone(contract: QuantContractKind | null): string {
-  if (contract === "NOTOUCH" || contract === "RANGE") return "text-emerald-200";
-  if (contract === "ONETOUCH" || contract === "UPORDOWN") return "text-fuchsia-200";
+  if (contract === "NOTOUCH" || contract === "RANGE" || contract === "EXPIRYRANGE" || contract === "ACCU") {
+    return "text-emerald-200";
+  }
+  if (contract === "ONETOUCH" || contract === "UPORDOWN" || contract === "EXPIRYMISS") {
+    return "text-fuchsia-200";
+  }
   if (contract === "CALL") return "text-sky-200";
   if (contract === "PUT") return "text-amber-200";
   return "text-muted";
@@ -91,13 +103,18 @@ export default function QuantRegimeScanner({
   connected,
   executingSymbol,
   selectedSymbol,
+  jdTrades = 0,
+  totalTrades = 0,
   onSelectSymbol,
   onExecute,
   onToggle,
 }: Props): ReactElement {
   const liveRows = rows.filter((row) => row.watched && row.ready);
   const qualified = liveRows.filter((row) => row.evPct !== null && row.evPct >= minEv);
+  const jdQualified = qualified.filter((row) => row.family === "jump").length;
   const warming = rows.filter((row) => row.watched && !row.ready).length;
+  const jdSharePct = totalTrades > 0 ? Math.round((jdTrades / totalTrades) * 100) : null;
+  const jdInBand = jdSharePct !== null && jdSharePct >= 30 && jdSharePct <= 60;
   const best = liveRows.reduce<QuantScannerRow | null>((winner, row) => {
     if (row.evPct === null) return winner;
     const score = row.evPerSec ?? row.evPct;
@@ -112,17 +129,31 @@ export default function QuantRegimeScanner({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold tracking-tight text-slate-100">
-              Multi-Horizon Volatility-Surface Matrix
+              Multi-Horizon Volatility &amp; Jump-Diffusion Matrix
             </h2>
             <span className="rounded-full border border-line px-2 py-0.5 text-[8px] uppercase tracking-widest text-muted">
               {rows.filter((row) => row.watched).length}/{rows.length} watched
             </span>
           </div>
           <p className="mt-1 max-w-2xl text-[10px] leading-relaxed text-muted">
-            Scans 5t–20t &amp; 15s–60s horizons across NOTOUCH, RANGE, ONETOUCH, UPORDOWN, CALL, and PUT. Tap any row to project its live Stochastic Cone &amp; Greeks.
+            Scans 5t–20t &amp; 15s–60s horizons across 1HZ10V–1HZ100V &amp; JD10–JD100 (Bipower diffusive σ vs implied σ, Merton jump hazard λT, and fair 30%–60% JD* capital routing).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={
+              "rounded-full border px-2.5 py-1 font-mono text-[9px] font-semibold tracking-wide " +
+              (jdSharePct === null
+                ? "border-sky-400/40 bg-sky-400/10 text-sky-200"
+                : jdInBand || totalTrades < 3
+                  ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-200"
+                  : "border-amber-400/40 bg-amber-400/10 text-amber-200")
+            }
+          >
+            {jdSharePct === null
+              ? "JD* TARGET 30–60%"
+              : "JD* SHARE " + jdSharePct + "% (" + jdTrades + "/" + totalTrades + ")"}
+          </span>
           <span
             className={
               "rounded-full border px-2.5 py-1 text-[9px] font-semibold tracking-wide " +
@@ -132,7 +163,10 @@ export default function QuantRegimeScanner({
             }
           >
             {qualified.length > 0
-              ? qualified.length + " +EV SETUP" + (qualified.length === 1 ? "" : "S")
+              ? qualified.length +
+                " +EV SETUP" +
+                (qualified.length === 1 ? "" : "S") +
+                (jdQualified > 0 ? " (" + jdQualified + " JD*)" : "")
               : "SCANNING SURFACE FOR +EV"}
           </span>
           <span
@@ -152,12 +186,12 @@ export default function QuantRegimeScanner({
 
       {!connected ? (
         <p className="mx-3 mt-3 rounded border border-amber-400/30 bg-amber-400/5 px-3 py-2 text-[10px] text-amber-200">
-          Connect Deriv to begin staggered 120-tick seeding across all 10 indices. No proposal or buy request is sent while disconnected.
+          Connect Deriv to begin staggered 120-tick seeding across all 10 indices (5 × 1HZ + 5 × JD). No proposal or buy request is sent while disconnected.
         </p>
       ) : null}
       {warming > 0 ? (
         <p className="mx-3 mt-3 text-[9px] text-muted">
-          {warming} watched market{warming === 1 ? " is" : "s are"} warming to the 101-sample Hurst &amp; Bayesian shrinkage window.
+          {warming} watched market{warming === 1 ? " is" : "s are"} warming to the 101-sample Hurst &amp; N₀=20 Bayesian shrinkage window.
         </p>
       ) : null}
 
@@ -167,10 +201,10 @@ export default function QuantRegimeScanner({
             <tr>
               <th className="sticky left-0 z-10 bg-panel px-2 py-1">Symbol / Spot</th>
               <th className="px-2 py-1">On</th>
-              <th className="px-2 py-1">ATR / σ<sub>shrunk</sub></th>
-              <th className="px-2 py-1">ER30 / H</th>
+              <th className="px-2 py-1">Diffusive σ / ATR</th>
+              <th className="px-2 py-1">Jump Hazard / H</th>
               <th className="px-2 py-1">Regime</th>
-              <th className="px-2 py-1">Optimal Horizon &amp; Barrier</th>
+              <th className="px-2 py-1">Optimal Horizon &amp; Strategy</th>
               <th className="px-2 py-1">P<sub>real</sub> / P<sub>imp</sub> (σ<sub>imp</sub>)</th>
               <th className="px-2 py-1">EV &amp; EV/E[τ]</th>
               <th className="px-2 py-1 text-right">Action</th>
@@ -183,6 +217,9 @@ export default function QuantRegimeScanner({
               const canExecute = connected && readyForAction && !busy && !paused;
               const error = row.quoteError ?? row.contractError ?? row.historyError;
               const isSelected = selectedSymbol === row.symbol;
+              const displayRatio = row.family === "jump" ? (row.diffusiveAtrRatio ?? row.atrRatio) : row.atrRatio;
+              const displayHurst = row.family === "jump" ? (row.jumpCleanHurst ?? row.hurst) : row.hurst;
+              const displaySigma = row.family === "jump" ? (row.sigmaBpv ?? row.sigmaRealized) : row.sigmaRealized;
               return (
                 <tr
                   key={row.symbol}
@@ -199,7 +236,14 @@ export default function QuantRegimeScanner({
                   <td className="sticky left-0 z-10 rounded-l border-y border-l border-line bg-ink/95 px-2 py-2">
                     <div className="flex items-center gap-1.5">
                       <span className="font-mono text-[11px] font-semibold text-slate-100">{row.symbol}</span>
-                      <span className="rounded border border-line px-1 py-0.5 text-[7px] uppercase tracking-wide text-muted">
+                      <span
+                        className={
+                          "rounded border px-1 py-0.5 text-[7px] uppercase tracking-wide " +
+                          (row.family === "jump"
+                            ? "border-amber-400/40 bg-amber-400/10 text-amber-200"
+                            : "border-line text-muted")
+                        }
+                      >
                         {row.family}
                       </span>
                     </div>
@@ -223,20 +267,28 @@ export default function QuantRegimeScanner({
                     />
                   </td>
                   <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
-                    <p>{fmt(row.atrRatio)}</p>
+                    <p>
+                      {row.family === "jump" ? "dATR " : "ATR "}
+                      {fmt(displayRatio)}
+                    </p>
                     <p className="text-[8px] text-muted">
-                      σ {row.sigmaRealized ? row.sigmaRealized.toFixed(3) : row.samples + "/150t"}
+                      {displaySigma
+                        ? (row.family === "jump" ? "σ_diff " : "σ_real ") + displaySigma.toFixed(3)
+                        : row.samples + "/150t"}
                     </p>
                   </td>
                   <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
                     <p>
-                      {fmt(row.efficiency30)} / {fmt(row.hurst)}
+                      {fmt(row.efficiency30)} / {fmt(displayHurst)}
                     </p>
                     {row.family === "jump" ? (
-                      <p className="text-[8px] text-amber-200/80">
-                        jump +{row.ticksSinceJump === null ? "—" : row.ticksSinceJump}t
+                      <p className="text-[8px] text-amber-200/90">
+                        λT {(row.jumpHazardPct ?? 0.83).toFixed(2)}% ·{" "}
+                        {row.ticksSinceJump === null ? "inter-jump" : "+" + row.ticksSinceJump + "t"}
                       </p>
-                    ) : null}
+                    ) : (
+                      <p className="text-[8px] text-muted">continuous GBM</p>
+                    )}
                   </td>
                   <td className="border-y border-line px-2 py-2">
                     {row.regime ? (
@@ -261,20 +313,29 @@ export default function QuantRegimeScanner({
                     {row.contract && row.duration !== null && row.unit !== null ? (
                       <div className="space-y-0.5">
                         <p className={"font-mono text-[10px] font-semibold " + contractTone(row.contract)}>
-                          {row.contract}{" "}
+                          {row.contract}
+                          {row.hlBarrier ? " (HL)" : ""}{" "}
                           <span className="text-muted">
-                            · {directionGlyph(row.direction)} {row.duration}
+                            · {row.contract === "ACCU" ? "g=" + Math.round((row.growthRate ?? 0.03) * 100) + "%" : directionGlyph(row.direction)}{" "}
+                            {row.duration}
                             {row.unit}
                           </span>
                         </p>
-                        {row.barrier && row.barrier2 ? (
+                        {row.contract === "ACCU" ? (
+                          <p className="font-mono text-[8px] text-emerald-300/80">limit TP +24% · calm corridor</p>
+                        ) : row.barrier && row.barrier2 ? (
                           <p className="font-mono text-[8px] text-muted">
                             corridor {row.barrier} / {row.barrier2}
                           </p>
                         ) : row.barrier ? (
-                          <p className="font-mono text-[8px] text-muted">barrier {row.barrier}</p>
+                          <p className="font-mono text-[8px] text-muted">
+                            {row.hlBarrier ? "ITM floor " : "barrier "}
+                            {row.barrier}
+                          </p>
                         ) : (
-                          <p className="text-[8px] text-muted">spot expiry</p>
+                          <p className="text-[8px] text-muted">
+                            {row.unit === "s" ? "intraday early-harvest" : "spot expiry"}
+                          </p>
                         )}
                       </div>
                     ) : (

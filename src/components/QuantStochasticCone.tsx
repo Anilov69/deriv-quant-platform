@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { ReactElement } from "react";
-import { clamp, computeQuantGreeks, formatQuantDuration } from "@/utils/quantEngineMath";
-import type { QuantContractKind, QuantDurationUnit } from "@/utils/quantEngineMath";
+import {
+  QUANT_MERTON_JUMP_SIGMA_MULT,
+  QUANT_MERTON_LAMBDA_PER_SEC,
+  clamp,
+  computeQuantGreeks,
+  formatQuantDuration,
+  mertonJumpHazard,
+} from "@/utils/quantEngineMath";
+import type { QuantContractKind, QuantDurationUnit, QuantFamily } from "@/utils/quantEngineMath";
 
 export interface StochasticConeInput {
   symbol: string;
+  family?: QuantFamily;
   contract: QuantContractKind;
+  hlBarrier?: boolean;
+  growthRate?: number | null;
   direction: -1 | 0 | 1;
   duration: number;
   unit: QuantDurationUnit;
@@ -17,6 +27,7 @@ export interface StochasticConeInput {
   pipSize: number;
   sigmaRealized: number;
   sigmaImplied: number | null;
+  jumpHazardPct?: number | null;
   remainingTicks: number;
   payout: number;
   buyPrice: number;
@@ -169,19 +180,36 @@ export default function QuantStochasticCone({ target, currency }: Props): ReactE
         ctx.fill();
       }
 
-      // Compute 420 Monte Carlo paths for real-time hit/survival ratio & render a crisp subset
+      // Compute 420 Monte Carlo paths (with Merton Poisson jump shocks on JD10-JD100)
+      const isJumpMarket = snap.family === "jump" || snap.symbol.startsWith("JD");
       const upperBarrier =
-        snap.contract === "RANGE" || snap.contract === "UPORDOWN"
-          ? snap.entrySpot + snap.barrierOffset
+        snap.contract === "RANGE" ||
+        snap.contract === "UPORDOWN" ||
+        snap.contract === "EXPIRYRANGE" ||
+        snap.contract === "EXPIRYMISS" ||
+        snap.contract === "ACCU"
+          ? snap.entrySpot + (snap.barrierOffset > 0 ? snap.barrierOffset : sigma * 2.2)
           : snap.contract === "NOTOUCH" || snap.contract === "ONETOUCH"
-            ? (snap.barrier?.startsWith("-") ? null : snap.entrySpot + snap.barrierOffset)
-            : null;
+            ? snap.barrier?.startsWith("-")
+              ? null
+              : snap.entrySpot + snap.barrierOffset
+            : snap.contract === "PUT" && snap.hlBarrier && snap.barrierOffset > 0
+              ? snap.entrySpot + snap.barrierOffset
+              : null;
       const lowerBarrier =
-        snap.contract === "RANGE" || snap.contract === "UPORDOWN"
-          ? snap.entrySpot - snap.barrierOffset
+        snap.contract === "RANGE" ||
+        snap.contract === "UPORDOWN" ||
+        snap.contract === "EXPIRYRANGE" ||
+        snap.contract === "EXPIRYMISS" ||
+        snap.contract === "ACCU"
+          ? snap.entrySpot - (snap.barrierOffset > 0 ? snap.barrierOffset : sigma * 2.2)
           : snap.contract === "NOTOUCH" || snap.contract === "ONETOUCH"
-            ? (snap.barrier?.startsWith("-") ? snap.entrySpot - snap.barrierOffset : null)
-            : null;
+            ? snap.barrier?.startsWith("-")
+              ? snap.entrySpot - snap.barrierOffset
+              : null
+            : snap.contract === "CALL" && snap.hlBarrier && snap.barrierOffset > 0
+              ? snap.entrySpot - snap.barrierOffset
+              : null;
 
       const rng = createSeededRng(Math.floor(snap.spot * 1000) + Math.floor(phaseTick / 3) * 7919);
       let mcWins = 0;
@@ -191,21 +219,34 @@ export default function QuantStochasticCone({ target, currency }: Props): ReactE
         let sPrice = snap.spot;
         let touched = false;
         const shouldDraw = p % stride === 0;
-        const pts: Array<[number, number]> = shouldDraw ? [[xOrigin, toY(sPrice)]] : [];
+        const pts: Array<[number, number]> = shouldDraw ? [[xOrigin, clamp(toY(sPrice), padT, padT + plotH)]] : [];
         for (let step = 1; step <= steps; step += 1) {
-          sPrice += sigma * boxMuller(rng);
+          let shock = sigma * boxMuller(rng);
+          if (isJumpMarket && rng() < QUANT_MERTON_LAMBDA_PER_SEC) {
+            const jSign = rng() < 0.5 ? -1 : 1;
+            shock += jSign * sigma * QUANT_MERTON_JUMP_SIGMA_MULT * (0.75 + 0.5 * rng());
+          }
+          sPrice += shock;
           if (upperBarrier !== null && sPrice >= upperBarrier) touched = true;
           if (lowerBarrier !== null && sPrice <= lowerBarrier) touched = true;
-          if (shouldDraw) pts.push([toConeX(step), toY(sPrice)]);
+          if (shouldDraw) pts.push([toConeX(step), clamp(toY(sPrice), padT, padT + plotH)]);
         }
         const won =
-          snap.contract === "NOTOUCH" || snap.contract === "RANGE"
+          snap.contract === "NOTOUCH" || snap.contract === "RANGE" || snap.contract === "ACCU"
             ? !touched
             : snap.contract === "ONETOUCH" || snap.contract === "UPORDOWN"
               ? touched
-              : snap.direction >= 0
-                ? sPrice > snap.entrySpot
-                : sPrice < snap.entrySpot;
+              : snap.contract === "EXPIRYRANGE"
+                ? (upperBarrier === null || sPrice < upperBarrier) && (lowerBarrier === null || sPrice > lowerBarrier)
+                : snap.contract === "EXPIRYMISS"
+                  ? (upperBarrier !== null && sPrice >= upperBarrier) || (lowerBarrier !== null && sPrice <= lowerBarrier)
+                  : snap.contract === "CALL" && snap.hlBarrier && lowerBarrier !== null
+                    ? sPrice > lowerBarrier
+                    : snap.contract === "PUT" && snap.hlBarrier && upperBarrier !== null
+                      ? sPrice < upperBarrier
+                      : snap.direction >= 0
+                        ? sPrice > snap.entrySpot
+                        : sPrice < snap.entrySpot;
         if (won) mcWins += 1;
 
         if (shouldDraw && pts.length > 1) {
@@ -259,7 +300,12 @@ export default function QuantStochasticCone({ target, currency }: Props): ReactE
         ctx.fillText(label, padL + plotW + 4, by + 3);
       };
 
-      const isKnockOut = snap.contract === "NOTOUCH" || snap.contract === "RANGE";
+      const isKnockOut =
+        snap.contract === "NOTOUCH" ||
+        snap.contract === "RANGE" ||
+        snap.contract === "EXPIRYRANGE" ||
+        snap.contract === "ACCU" ||
+        Boolean(snap.hlBarrier);
       const barrierColor = isKnockOut ? "rgba(251, 113, 133, 0.92)" : "rgba(232, 121, 249, 0.95)";
       const decimals = Math.max(2, Math.min(4, Math.ceil(-Math.log10(snap.pipSize || 0.01))));
 
@@ -352,11 +398,17 @@ export default function QuantStochasticCone({ target, currency }: Props): ReactE
         {target ? (
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9px]">
             <span className="rounded border border-line bg-ink px-2 py-0.5 text-slate-200">
-              σ<sub>real</sub> {target.sigmaRealized.toFixed(4)}
+              {target.family === "jump" || target.symbol.startsWith("JD") ? "σ_diff " : "σ_real "}
+              {target.sigmaRealized.toFixed(4)}
             </span>
             <span className="rounded border border-line bg-ink px-2 py-0.5 text-sky-300">
               σ<sub>imp</sub> {target.sigmaImplied !== null ? target.sigmaImplied.toFixed(4) : "pending"}
             </span>
+            {target.family === "jump" || target.symbol.startsWith("JD") ? (
+              <span className="rounded border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-amber-200">
+                λT {(target.jumpHazardPct ?? mertonJumpHazard(target.remainingTicks) * 100).toFixed(2)}%
+              </span>
+            ) : null}
             {target.evPerSec !== null ? (
               <span
                 className={
