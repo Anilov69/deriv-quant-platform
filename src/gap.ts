@@ -911,14 +911,24 @@ export function buildGapCandidatePlan(input: {
   // ------------------------------------------------------------------
   // 2. Continuous Volatility Indices (1HZ10V–1HZ100V / R_10–R_100)
   // ------------------------------------------------------------------
+  const hasOnetouch = caps.onetouchSec !== null || caps.onetouchTick !== null;
   const wantsExpansion =
     filter === "expansion_gamma_gap" ||
-    (filter === "all" && micro.expansionRatio >= 1.035 && micro.efficiency6 >= 0.5 && caps.onetouchTick !== null);
+    (filter === "all" && micro.expansionRatio >= 1.035 && micro.efficiency6 >= 0.5 && hasOnetouch);
 
-  if (wantsExpansion && caps.onetouchTick) {
-    const dur = clampGap(8, Math.max(5, caps.onetouchTick.min), Math.min(10, caps.onetouchTick.max));
+  if (wantsExpansion && hasOnetouch) {
+    // Prioritize resellable 15s intraday ONETOUCH (is_valid_to_sell = 1) so the High-Water-Mark
+    // Ratchet can bank +$0.30 on mid-flight reversals while barrier touches still pay 100% (+$1.20+)!
+    const useSec = caps.onetouchSec !== null;
+    const dur = useSec
+      ? clampGap(15, caps.onetouchSec!.min, Math.min(30, caps.onetouchSec!.max))
+      : clampGap(8, Math.max(5, caps.onetouchTick!.min), Math.min(10, caps.onetouchTick!.max));
+    const unit: GapDurationUnit = useSec ? "s" : "t";
+    const steps = useSec ? Math.max(5, Math.round(dur / meta.tickSeconds)) : dur;
+    const horizonSec = useSec ? dur : dur * meta.tickSeconds;
+
     const sign: "+" | "-" = micro.netDrift6 >= 0 ? "+" : "-";
-    const rawOffset = micro.sigmaAnchor * Math.sqrt(dur) * 1.02 * scale;
+    const rawOffset = micro.sigmaAnchor * Math.sqrt(steps) * 1.02 * scale;
     const clean = sanitizeGapBarrier(rawOffset, caps.pipSize, sign, 20, brokerFloor);
     return {
       symbol: micro.symbol,
@@ -927,9 +937,9 @@ export function buildGapCandidatePlan(input: {
       archetypeLabel: GAP_ARCHETYPE_LABEL.expansion_gamma_gap,
       contractType: "ONETOUCH",
       duration: dur,
-      durationUnit: "t",
-      horizonSteps: dur,
-      horizonSeconds: dur * meta.tickSeconds,
+      durationUnit: unit,
+      horizonSteps: steps,
+      horizonSeconds: horizonSec,
       barrier: clean.barrier,
       barrierSign: sign,
       barrierOffset: clean.offset,
@@ -938,7 +948,7 @@ export function buildGapCandidatePlan(input: {
       spot: micro.spot,
       sigmaAnchor: micro.sigmaAnchor,
       sigmaShrunk: micro.sigmaFastShrunk,
-      rationale: `Fast shrunk sigma ${micro.expansionRatio.toFixed(2)}x anchor (ER6 ${(micro.efficiency6 * 100).toFixed(0)}%) vs static ONETOUCH surface.`,
+      rationale: `Resellable ${dur}${unit} ONETOUCH (${micro.expansionRatio.toFixed(2)}x fast sigma, ER6 ${(micro.efficiency6 * 100).toFixed(0)}%) — uncapped +$1.20+ upside with ratchet floor.`,
     };
   }
 
@@ -1225,9 +1235,42 @@ export interface GapMidFlightDecision {
   reason: string;
 }
 
+/**
+ * 3-Tier Uncapped High-Water-Mark Ticket Ratchet Floor:
+ * Never caps rising trajectories (so +$1.20+ ONETOUCH runners sprint all the way to 100%),
+ * while locking an ascending dollar profit floor that fires ONLY if profit reverses:
+ * - Peak >= +$0.60 -> locks 82% of peak (e.g. +$0.90 peak => +$0.74 floor)
+ * - Peak >= +$0.30 -> locks max($0.26, 75% of peak) (e.g. +$0.40 peak => +$0.30 floor!)
+ * - Peak >= +$0.14 -> locks max($0.06, 56% of peak) (e.g. +$0.20 peak => +$0.11 micro-win!)
+ */
+export function computeTicketRatchetFloor(peakNetProfit: number): number | null {
+  if (!Number.isFinite(peakNetProfit) || peakNetProfit < 0.14) return null;
+  if (peakNetProfit >= 0.6) {
+    return round2(0.82 * peakNetProfit);
+  }
+  if (peakNetProfit >= 0.3) {
+    return round2(Math.max(0.26, 0.75 * peakNetProfit));
+  }
+  return round2(Math.max(0.06, 0.56 * peakNetProfit));
+}
+
+/**
+ * Session-Level High-Water-Mark Profit-Bank Floor:
+ * Never interrupts a winning run on the way up (+$0.40 -> +$0.85 -> +$1.20 -> +$2.45+),
+ * but once total session profit climbs >= +$0.38 above the arming anchor, locks a dynamic
+ * trailing session floor (+$0.30 at +$0.40 peak; +$0.82 at +$1.20 peak) on pullbacks.
+ */
+export function computeSessionRatchetFloor(peakSessionPnl: number, anchorPnl = 0): number | null {
+  if (!Number.isFinite(peakSessionPnl) || !Number.isFinite(anchorPnl)) return null;
+  const runGain = peakSessionPnl - anchorPnl;
+  if (runGain < 0.38) return null;
+  const lockedGain = runGain >= 0.7 ? 0.68 * runGain : Math.max(0.28, 0.75 * runGain);
+  return round2(anchorPnl + lockedGain);
+}
+
 export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlightDecision {
-  const maxNet = Math.max(0, input.payout - input.buyPrice);
-  const liveNet = input.bidPrice - input.buyPrice;
+  const maxNet = round2(Math.max(0, input.payout - input.buyPrice));
+  const liveNet = round2(input.bidPrice - input.buyPrice);
   const captureRatio = maxNet > 1e-6 ? liveNet / maxNet : 0;
   const capturePct = captureRatio * 100;
 
@@ -1252,7 +1295,13 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     };
   }
 
-  const targetRatio = clampGap((input.targetHarvestPct ?? GAP_DEFAULT_HARVEST_PCT) / 100, 0.6, 0.92);
+  // High-convexity runners (ONETOUCH or maxNet >= $0.50, e.g. +$1.20 payouts) bypass the flat 60% cap
+  // so rising impulses sprint uncapped to +$1.20+ (only taking instant fill above 93% of max payout).
+  const isUncappedConvexRunner = input.contractType === "ONETOUCH" || maxNet >= 0.5;
+  const targetRatio = isUncappedConvexRunner
+    ? 0.93
+    : clampGap((input.targetHarvestPct ?? GAP_DEFAULT_HARVEST_PCT) / 100, 0.6, 0.92);
+
   if (maxNet > 0.01 && captureRatio >= targetRatio && liveNet >= 0.02) {
     return {
       shouldSell: true,
@@ -1262,9 +1311,20 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
     };
   }
 
-  const peakNet = input.peakBidPrice - input.buyPrice;
+  // 3-Tier Dollar High-Water-Mark Ratchet (banks +$0.30 on a +$0.40 reversal while letting rising trades run!)
+  const peakNet = round2(input.peakBidPrice - input.buyPrice);
+  const ratchetFloor = computeTicketRatchetFloor(peakNet);
+  if (ratchetFloor !== null && peakNet > ratchetFloor && liveNet >= 0.03 && liveNet <= ratchetFloor + 1e-6) {
+    return {
+      shouldSell: true,
+      trigger: "trailing_profit_lock",
+      capturePct,
+      reason: `Profit Ratchet banked +$${liveNet.toFixed(2)} on pullback from +$${peakNet.toFixed(2)} peak (floor +$${ratchetFloor.toFixed(2)}).`,
+    };
+  }
+
   const peakRatio = maxNet > 1e-6 ? peakNet / maxNet : 0;
-  if (peakRatio >= 0.5 && captureRatio >= 0.25 && captureRatio <= peakRatio * 0.66 && liveNet >= 0.02) {
+  if (peakRatio >= 0.5 && captureRatio >= 0.25 && captureRatio <= peakRatio * 0.68 && liveNet >= 0.02) {
     return {
       shouldSell: true,
       trigger: "trailing_profit_lock",

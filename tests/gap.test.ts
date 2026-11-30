@@ -8,6 +8,8 @@ import {
   buildGapCandidatePlan,
   classifyGap,
   computeGapSessionMetrics,
+  computeSessionRatchetFloor,
+  computeTicketRatchetFloor,
   continuousFirstPassageTouchProb,
   discreteBgkTouchProb,
   estimateGapMicrostructure,
@@ -465,5 +467,66 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
     });
     expect(tier1Val.evPct).toBeGreaterThanOrEqual(5.0);
     expect(tier1Val.qualifies).toBe(true);
+  });
+
+  it("banks +$0.30 on a +$0.40 reversal via High-Water-Mark Ratchet WITHOUT capping +$1.20 ONETOUCH runners", () => {
+    // 1. Ticket Ratchet floors at key high-water marks
+    expect(computeTicketRatchetFloor(0.1)).toBeNull();
+    expect(computeTicketRatchetFloor(0.2)).toBe(0.11); // micro-win floor
+    expect(computeTicketRatchetFloor(0.4)).toBe(0.3); // +$0.40 peak locks exact +$0.30 floor!
+    expect(computeTicketRatchetFloor(0.9)).toBe(0.74); // +$0.90 peak locks +$0.74 floor
+
+    // 2. Rising ONETOUCH runner ($0.35 buy -> $1.55 payout => +$1.20 maxNet):
+    // At +$0.85 live profit (70.8% of maxNet, making fresh highs: peak = live = $1.20 bid),
+    // MUST NOT sell early — stays uncapped so barrier touch secures full +$1.20!
+    const risingRunner = evaluateGapMidFlightExit({
+      contractType: "ONETOUCH",
+      duration: 15,
+      durationUnit: "s",
+      buyPrice: 0.35,
+      payout: 1.55, // maxNet = +$1.20
+      bidPrice: 1.2, // liveNet = +$0.85 (70.8% > 60%, still rising at peak!)
+      peakBidPrice: 1.2,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 9,
+      remainingSeconds: 9,
+      entrySpot: 1000,
+      currentSpot: 1001.5,
+      barrierOffset: 2.0,
+      barrierSign: "+",
+      targetHarvestPct: 60,
+    });
+    expect(risingRunner.shouldSell).toBe(false);
+
+    // 3. Reversing +$0.40 ONETOUCH ticket ($0.35 buy, peaked at $0.75 = +$0.40, pulls back to $0.65 = +$0.30):
+    // Ratchet fires immediately and banks +$0.30 before it can ever turn into a -$0.35 loss!
+    const reversingForty = evaluateGapMidFlightExit({
+      contractType: "ONETOUCH",
+      duration: 15,
+      durationUnit: "s",
+      buyPrice: 0.35,
+      payout: 1.55,
+      bidPrice: 0.65, // liveNet = +$0.30 <= ratchetFloor (+$0.30)
+      peakBidPrice: 0.75, // peakNet = +$0.40
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 8,
+      remainingSeconds: 8,
+      entrySpot: 1000,
+      currentSpot: 1000.8,
+      barrierOffset: 2.0,
+      barrierSign: "+",
+      targetHarvestPct: 60,
+    });
+    expect(reversingForty.shouldSell).toBe(true);
+    expect(reversingForty.trigger).toBe("trailing_profit_lock");
+
+    // 4. Session-Level High-Water-Mark Ratchet locks +$0.30 at +$0.40 peak and scales to +$0.82 at +$1.20 peak
+    expect(computeSessionRatchetFloor(0.25, 0)).toBeNull();
+    expect(computeSessionRatchetFloor(0.4, 0)).toBe(0.3);
+    expect(computeSessionRatchetFloor(1.2, 0)).toBe(0.82);
   });
 });

@@ -24,6 +24,8 @@ import {
   buildGapCandidatePlan,
   clampGap,
   computeGapSessionMetrics,
+  computeSessionRatchetFloor,
+  computeTicketRatchetFloor,
   decimalsForPip,
   estimateGapMicrostructure,
   evaluateGapMidFlightExit,
@@ -273,6 +275,9 @@ export default function GapEnginePage(props: Props): ReactElement {
 
   const baseStakeRef = useRef<number>(GAP_BASE_STAKE);
   const profitScalingRef = useRef<boolean>(true);
+  const sessionRatchetRef = useRef<boolean>(true);
+  const sessionPeakPnlRef = useRef<number>(0);
+  const ratchetAnchorPnlRef = useRef<number>(0);
   const filterModeRef = useRef<GapFilterMode>("all");
   const minEvPctRef = useRef<number>(GAP_DEFAULT_MIN_EV);
   const harvestTargetPctRef = useRef<number>(GAP_DEFAULT_HARVEST_PCT);
@@ -314,6 +319,9 @@ export default function GapEnginePage(props: Props): ReactElement {
 
   const [baseStake, setBaseStake] = useState<number>(GAP_BASE_STAKE);
   const [profitScaling, setProfitScaling] = useState<boolean>(true);
+  const [sessionRatchet, setSessionRatchet] = useState<boolean>(true);
+  const [sessionPeakPnl, setSessionPeakPnl] = useState<number>(0);
+  const [ratchetAnchorPnl, setRatchetAnchorPnl] = useState<number>(0);
   const [filterMode, setFilterMode] = useState<GapFilterMode>("all");
   const [minEvPct, setMinEvPct] = useState<number>(GAP_DEFAULT_MIN_EV);
   const [harvestTargetPct, setHarvestTargetPct] = useState<number>(GAP_DEFAULT_HARVEST_PCT);
@@ -340,6 +348,7 @@ export default function GapEnginePage(props: Props): ReactElement {
   realConfirmedRef.current = realConfirmed;
   baseStakeRef.current = clampGap(baseStake, GAP_BASE_STAKE, GAP_MAX_LOSS_CAP);
   profitScalingRef.current = profitScaling;
+  sessionRatchetRef.current = sessionRatchet;
   filterModeRef.current = filterMode;
   minEvPctRef.current = Math.max(GAP_MIN_EV_HARD_FLOOR, minEvPct);
   harvestTargetPctRef.current = clampGap(harvestTargetPct, 60, 90);
@@ -855,6 +864,10 @@ export default function GapEnginePage(props: Props): ReactElement {
         if (netProfit > 0) reg.wins += 1;
 
         const metricsAfter = computeGapSessionMetrics(settledProfitsRef.current);
+        if (metricsAfter.netPnl > sessionPeakPnlRef.current) {
+          sessionPeakPnlRef.current = metricsAfter.netPnl;
+          setSessionPeakPnl(metricsAfter.netPnl);
+        }
         cooldownUntilRef.current = Date.now() + GAP_COOLDOWN_MS;
 
         pushAudit({
@@ -880,6 +893,33 @@ export default function GapEnginePage(props: Props): ReactElement {
         }
         syncOpenTicketsState();
         publishMatrixRows();
+
+        // Check Session Profit-Bank High-Water-Mark Ratchet (never caps rising runs to +$1.20+; locks pullback floor!)
+        const settledRatchetFloor = sessionRatchetRef.current
+          ? computeSessionRatchetFloor(sessionPeakPnlRef.current, ratchetAnchorPnlRef.current)
+          : null;
+        if (armedRef.current && settledRatchetFloor !== null && metricsAfter.netPnl <= settledRatchetFloor) {
+          const ratchetMsg = `Session Profit Ratchet banked ${metricsAfter.netPnl >= 0 ? "+" : ""}$${metricsAfter.netPnl.toFixed(2)} ${currencyRef.current} from +$${sessionPeakPnlRef.current.toFixed(2)} peak (floor +$${settledRatchetFloor.toFixed(2)}). Re-arm anytime to start a new run.`;
+          armedRef.current = false;
+          setArmed(false);
+          setBreakerAlert(ratchetMsg);
+          setPhaseText("Paused — Session Profit Ratchet banked green session.");
+          pushAudit({
+            event: "BREAKER",
+            symbol: "ALL",
+            archetype: "Profit Ratchet",
+            contractType: "-",
+            durationLabel: "-",
+            barrier: "-",
+            stake: 0,
+            payoutOrBid: 0,
+            profit: metricsAfter.netPnl,
+            evPct: 0,
+            volGapPct: 0,
+            note: ratchetMsg,
+          });
+          return;
+        }
 
         // Check Session Stop-Loss & Take-Profit Circuit Breakers
         if (metricsAfter.netPnl <= -Math.abs(stopLossUsdRef.current)) {
@@ -936,7 +976,46 @@ export default function GapEnginePage(props: Props): ReactElement {
         return;
       }
 
-      // Active Mid-Flight Exit Evaluation (Theta Target >= 60% + Structural Invalidation + Final-Tick Guard)
+      // Live MTM Session Profit-Bank Ratchet check (protects +$0.40+ session peaks mid-flight without capping +$1.20+ runners)
+      const realizedSoFar = settledProfitsRef.current.reduce((a, b) => a + b, 0);
+      const liveTotalSessionPnl = round2(realizedSoFar + (bidPrice - buyPrice));
+      if (liveTotalSessionPnl > sessionPeakPnlRef.current) {
+        sessionPeakPnlRef.current = liveTotalSessionPnl;
+        setSessionPeakPnl(liveTotalSessionPnl);
+      }
+      const liveSessionFloor = sessionRatchetRef.current
+        ? computeSessionRatchetFloor(sessionPeakPnlRef.current, ratchetAnchorPnlRef.current)
+        : null;
+      const canSellMidFlight =
+        frame.isValidToSell &&
+        !updated.sellInFlight &&
+        (updated.plan.durationUnit === "t" ? remainingTicks > 1 : remainingSeconds > 2);
+
+      if (
+        liveSessionFloor !== null &&
+        liveTotalSessionPnl <= liveSessionFloor &&
+        canSellMidFlight &&
+        session
+      ) {
+        updated.sellInFlight = true;
+        updated.earlyExitReason = `Session Ratchet locked +$${liveTotalSessionPnl.toFixed(2)} from +$${sessionPeakPnlRef.current.toFixed(2)} peak`;
+        openTicketsRef.current.set(frame.contractId, updated);
+        if (armedRef.current) {
+          armedRef.current = false;
+          setArmed(false);
+          setBreakerAlert(
+            `Session Profit Ratchet triggered at +$${liveTotalSessionPnl.toFixed(2)} (from +$${sessionPeakPnlRef.current.toFixed(2)} peak) — banking profit & pausing.`,
+          );
+        }
+        syncOpenTicketsState();
+        void session.sell(frame.contractId, 0).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!isBenignResaleError(msg)) onNotice(msg, "bad");
+        });
+        return;
+      }
+
+      // Active Mid-Flight Exit Evaluation (Uncapped Convexity Ratchet + Theta Target + Structural Invalidation + Final-Tick Guard)
       const exitDecision = evaluateGapMidFlightExit({
         contractType: updated.plan.contractType,
         duration: updated.plan.duration,
@@ -1275,18 +1354,26 @@ export default function GapEnginePage(props: Props): ReactElement {
       return;
     }
     setBreakerAlert(null);
+    ratchetAnchorPnlRef.current = sessionMetrics.netPnl;
+    sessionPeakPnlRef.current = sessionMetrics.netPnl;
+    setRatchetAnchorPnl(sessionMetrics.netPnl);
+    setSessionPeakPnl(sessionMetrics.netPnl);
     armedRef.current = true;
     setArmed(true);
     setPhaseText(
       `AUTO-EXEC: ARMED — hunting >= +${minEvPctRef.current.toFixed(1)}% vig-adjusted EV gaps across 10 markets.`,
     );
-  }, [accountKind, armed, connected, onConnect, realConfirmed]);
+  }, [accountKind, armed, connected, onConnect, realConfirmed, sessionMetrics.netPnl]);
 
   const handleResetLedger = useCallback(() => {
     armedRef.current = false;
     setArmed(false);
     settledProfitsRef.current = [];
     setSettledProfits([]);
+    sessionPeakPnlRef.current = 0;
+    ratchetAnchorPnlRef.current = 0;
+    setSessionPeakPnl(0);
+    setRatchetAnchorPnl(0);
     setAuditLogs([]);
     setBreakerAlert(null);
     for (const sym of GAP_SYMBOLS) recomputeSymbolPlan(sym);
@@ -1622,6 +1709,11 @@ export default function GapEnginePage(props: Props): ReactElement {
               >
                 {sessionMetrics.netPnl >= 0 ? "+" : ""}${sessionMetrics.netPnl.toFixed(2)}
               </div>
+              {sessionRatchet && computeSessionRatchetFloor(sessionPeakPnl, ratchetAnchorPnl) !== null ? (
+                <div className="mt-0.5 font-mono text-[9.5px] text-emerald-300">
+                  Floor Locked: +${computeSessionRatchetFloor(sessionPeakPnl, ratchetAnchorPnl)!.toFixed(2)}
+                </div>
+              ) : null}
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
@@ -1683,8 +1775,10 @@ export default function GapEnginePage(props: Props): ReactElement {
                         )
                       </div>
                       <div className="mt-0.5 font-mono text-[11px] text-slate-300">
-                        Buy ${t.buyPrice.toFixed(2)} · Bid ${t.bidPrice.toFixed(2)} · Capture {capPct.toFixed(0)}% /{" "}
-                        {harvestTargetPct}%
+                        Buy ${t.buyPrice.toFixed(2)} · Bid ${t.bidPrice.toFixed(2)} · Capture {capPct.toFixed(0)}%
+                        {computeTicketRatchetFloor(t.peakBidPrice - t.buyPrice) !== null
+                          ? ` · Ratchet Floor +$${computeTicketRatchetFloor(t.peakBidPrice - t.buyPrice)!.toFixed(2)}`
+                          : ` / ${harvestTargetPct}%`}
                       </div>
                     </div>
 
@@ -1719,15 +1813,27 @@ export default function GapEnginePage(props: Props): ReactElement {
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
               Quantitative Controls &amp; Circuit Breakers
             </h3>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
-              <input
-                type="checkbox"
-                checked={profitScaling}
-                onChange={(e) => setProfitScaling(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-emerald-400"
-              />
-              <span>Profit-Funded ¼-Kelly (Capped &le; $0.70; snaps to $0.35 at &le; $0.00 P&amp;L)</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-emerald-200">
+                <input
+                  type="checkbox"
+                  checked={sessionRatchet}
+                  onChange={(e) => setSessionRatchet(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-emerald-400"
+                />
+                <span>Uncapped Profit Ratchet (Banks +$0.30 on +$0.40 reversal; lets +$1.20+ run)</span>
+              </label>
+
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={profitScaling}
+                  onChange={(e) => setProfitScaling(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-emerald-400"
+                />
+                <span>Profit-Funded ¼-Kelly (&le; $0.70 cap)</span>
+              </label>
+            </div>
           </div>
 
           <div className="mb-2.5 flex flex-wrap gap-1.5 text-[11px]">
