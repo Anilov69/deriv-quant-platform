@@ -36,6 +36,7 @@ import {
   APEX_TOPOLOGY_META,
   APEX_UNIVERSE,
   APEX_WARM_TICKS,
+  apexMarketMeta,
   buildApexAuditCsv,
   buildApexBlueprint,
   clampApex,
@@ -274,6 +275,7 @@ export default function ApexSymphonyPage({
   const topologyFilterRef = useRef<ApexTopologyFilter>("auto");
   const houseCannonEnabledRef = useRef<boolean>(true);
   const sessionRatchetEnabledRef = useRef<boolean>(true);
+  const oneToOneLockRef = useRef<boolean>(false);
   const minEvPctRef = useRef<number>(APEX_DEFAULT_MIN_EV_PCT);
   const stopLossUsdRef = useRef<number>(APEX_DEFAULT_SL_USD);
   const takeProfitUsdRef = useRef<number>(APEX_DEFAULT_TP_USD);
@@ -285,6 +287,7 @@ export default function ApexSymphonyPage({
   const blueprintsRef = useRef<Map<string, ApexTradeBlueprint>>(new Map());
   const quotesRef = useRef<Map<string, CachedApexQuote>>(new Map());
   const minBarrierFloorRef = useRef<Map<string, number>>(new Map());
+  const barrierScaleRef = useRef<Map<string, number>>(new Map());
   const horizonTierRef = useRef<Map<string, number>>(new Map());
   const errorsRef = useRef<Map<string, string>>(new Map());
   const subIdsRef = useRef<Map<string, string>>(new Map());
@@ -311,6 +314,7 @@ export default function ApexSymphonyPage({
   const [topologyFilter, setTopologyFilter] = useState<ApexTopologyFilter>("auto");
   const [houseCannonEnabled, setHouseCannonEnabled] = useState<boolean>(true);
   const [sessionRatchetEnabled, setSessionRatchetEnabled] = useState<boolean>(true);
+  const [oneToOneLock, setOneToOneLock] = useState<boolean>(false);
   const [minEvPct, setMinEvPct] = useState<number>(APEX_DEFAULT_MIN_EV_PCT);
   const [stopLossUsd, setStopLossUsd] = useState<number>(APEX_DEFAULT_SL_USD);
   const [takeProfitUsd, setTakeProfitUsd] = useState<number>(APEX_DEFAULT_TP_USD);
@@ -338,6 +342,7 @@ export default function ApexSymphonyPage({
   topologyFilterRef.current = topologyFilter;
   houseCannonEnabledRef.current = houseCannonEnabled;
   sessionRatchetEnabledRef.current = sessionRatchetEnabled;
+  oneToOneLockRef.current = oneToOneLock;
   minEvPctRef.current = clampApex(minEvPct, -5, 25);
   stopLossUsdRef.current = Math.max(0.35, stopLossUsd);
   takeProfitUsdRef.current = Math.max(0.35, takeProfitUsd);
@@ -402,7 +407,9 @@ export default function ApexSymphonyPage({
       baseStake: baseStakeRef.current,
       topologyFilter: topologyFilterRef.current,
       houseCannonEnabled: houseCannonEnabledRef.current,
+      oneToOneLockEnabled: oneToOneLockRef.current,
       minBarrierFloor: minBarrierFloorRef.current.get(symbol),
+      barrierScale: barrierScaleRef.current.get(symbol) ?? 1.0,
       horizonTier: horizonTierRef.current.get(symbol) ?? 0,
     });
 
@@ -423,7 +430,7 @@ export default function ApexSymphonyPage({
       }
     }
     publishRows();
-  }, [baseStake, houseCannonEnabled, minEvPct, publishRows, recomputeBlueprint, topologyFilter]);
+  }, [baseStake, houseCannonEnabled, minEvPct, oneToOneLock, publishRows, recomputeBlueprint, topologyFilter]);
 
   // Self-healing multi-leg & ACCU quote engine
   const priceBlueprintWithHygiene = useCallback(
@@ -470,36 +477,86 @@ export default function ApexSymphonyPage({
       };
 
       const escalateSubordinateTier = async (initial: CachedApexQuote): Promise<CachedApexQuote> => {
-        if (
-          initial.blueprint.topology !== "subordinate_scissors" ||
-          initial.valuation.zeroDoubleLossGuaranteed
-        ) {
+        if (initial.blueprint.topology !== "subordinate_scissors") {
           return initial;
         }
-        const phase = phasesRef.current.get(initial.blueprint.symbol);
-        const caps = capsRef.current.get(initial.blueprint.symbol);
+        const sym = initial.blueprint.symbol;
+        const phase = phasesRef.current.get(sym);
+        const caps = capsRef.current.get(sym);
         if (!phase || !caps) return initial;
 
         let best = initial;
-        const curTier = horizonTierRef.current.get(initial.blueprint.symbol) ?? 0;
-        for (let t = curTier + 1; t <= 3; t += 1) {
+        // 1. Self-calibrate barrierScale directly against Deriv's live implied volatility surface:
+        //    - If Wing Payout < Total Ask - 0.02 (inner barrier too close), widen by 1.15x so 0% double-loss holds!
+        //    - If Shield Payout <= Shield Ask + 0.03 (outer barrier too wide), tighten by 0.88x so EV rises!
+        const qShield = best.valuation.quotes[0];
+        const qWing = best.valuation.quotes[1];
+        const curScale = barrierScaleRef.current.get(sym) ?? 1.0;
+        let nextScale: number | null = null;
+        if (!best.valuation.zeroDoubleLossGuaranteed && qWing && qWing.payout < best.valuation.totalAsk - 0.02) {
+          nextScale = clampApex(curScale * 1.16, 0.65, 2.2);
+        } else if (
+          best.valuation.zeroDoubleLossGuaranteed &&
+          !best.valuation.qualifies &&
+          qShield &&
+          qWing &&
+          qShield.payout <= qShield.ask + 0.04 &&
+          qWing.payout >= best.valuation.totalAsk + 0.16
+        ) {
+          nextScale = clampApex(curScale * 0.88, 0.65, 2.2);
+        }
+
+        if (nextScale !== null && Math.abs(nextScale - curScale) >= 0.02) {
+          const scaledBp = buildApexBlueprint({
+            phase,
+            caps,
+            sessionNetPnl: roundProfitsRef.current.reduce((a, b) => a + b, 0),
+            baseStake: baseStakeRef.current,
+            topologyFilter: "subordinate_scissors",
+            oneToOneLockEnabled: oneToOneLockRef.current,
+            minBarrierFloor: minBarrierFloorRef.current.get(sym),
+            barrierScale: nextScale,
+            horizonTier: horizonTierRef.current.get(sym) ?? 0,
+          });
+          if (scaledBp) {
+            try {
+              const scaledQuoted = await quoteOnce(scaledBp);
+              if (scaledQuoted) {
+                barrierScaleRef.current.set(sym, nextScale);
+                blueprintsRef.current.set(sym, scaledBp);
+                best = scaledQuoted;
+              }
+            } catch {
+              // Keep initial quote
+            }
+          }
+        }
+
+        if (best.valuation.zeroDoubleLossGuaranteed && best.valuation.qualifies) {
+          return best;
+        }
+
+        const curTier = horizonTierRef.current.get(sym) ?? 0;
+        for (let t = curTier + 1; t <= 2; t += 1) {
           const nextBp = buildApexBlueprint({
             phase,
             caps,
             sessionNetPnl: roundProfitsRef.current.reduce((a, b) => a + b, 0),
             baseStake: baseStakeRef.current,
             topologyFilter: "subordinate_scissors",
-            minBarrierFloor: minBarrierFloorRef.current.get(initial.blueprint.symbol),
+            oneToOneLockEnabled: oneToOneLockRef.current,
+            minBarrierFloor: minBarrierFloorRef.current.get(sym),
+            barrierScale: barrierScaleRef.current.get(sym) ?? 1.0,
             horizonTier: t,
           });
           if (!nextBp || nextBp.longHorizonSec === best.blueprint.longHorizonSec) continue;
           try {
             const nextQuoted = await quoteOnce(nextBp);
             if (nextQuoted) {
-              horizonTierRef.current.set(initial.blueprint.symbol, t);
-              blueprintsRef.current.set(initial.blueprint.symbol, nextBp);
+              horizonTierRef.current.set(sym, t);
+              blueprintsRef.current.set(sym, nextBp);
               best = nextQuoted;
-              if (nextQuoted.valuation.zeroDoubleLossGuaranteed) break;
+              if (nextQuoted.valuation.zeroDoubleLossGuaranteed && nextQuoted.valuation.qualifies) break;
             }
           } catch {
             break;
@@ -617,7 +674,7 @@ export default function ApexSymphonyPage({
       try {
         const cached = quotesRef.current.get(symbol);
         const fresh =
-          cached && Date.now() - cached.fetchedAt <= 2200 && cached.blueprint.topology === bp.topology
+          cached && Date.now() - cached.fetchedAt <= 5500 && cached.blueprint.topology === bp.topology
             ? cached
             : await priceBlueprintWithHygiene(bp);
 
@@ -644,23 +701,41 @@ export default function ApexSymphonyPage({
           `Executing ${fresh.blueprint.topologyCode} on ${symbol} (${fresh.blueprint.legs.length} leg(s), EV +${fresh.valuation.evPct.toFixed(1)}%)…`,
         );
 
-        const buyOutcomes = await Promise.allSettled(
-          fresh.valuation.quotes.map((q) => session.buy(q.id, q.ask)),
+        let activeQuotePack = fresh;
+        let buyOutcomes = await Promise.allSettled(
+          activeQuotePack.valuation.quotes.map((q) => session.buy(q.id, q.ask)),
         );
+        // If cached proposal expired mid-flight, re-quote once immediately and retry buy
+        if (buyOutcomes.every((o) => o.status === "rejected")) {
+          const requoted = await priceBlueprintWithHygiene(bp);
+          if (requoted && (origin === "manual" || requoted.valuation.qualifies)) {
+            activeQuotePack = requoted;
+            quotesRef.current.set(symbol, requoted);
+            buyOutcomes = await Promise.allSettled(
+              requoted.valuation.quotes.map((q) => session.buy(q.id, q.ask)),
+            );
+          }
+        }
 
         const liveLegs: LiveApexLeg[] = [];
         for (let i = 0; i < buyOutcomes.length; i += 1) {
           const outcome = buyOutcomes[i];
           if (outcome.status === "fulfilled" && outcome.value > 0) {
             const cid = outcome.value;
-            const q = fresh.valuation.quotes[i];
-            const spec = fresh.blueprint.legs[i];
+            const q = activeQuotePack.valuation.quotes[i];
+            const spec = activeQuotePack.blueprint.legs[i];
             let watchId = "";
             try {
               watchId = await session.watch(cid);
             } catch {
               watchId = "";
             }
+            const initSec =
+              spec.durationUnit === "m"
+                ? spec.duration * 60
+                : spec.durationUnit === "s"
+                  ? spec.duration
+                  : spec.duration * apexMarketMeta(symbol).tickSeconds;
             liveLegs.push({
               spec,
               contractId: cid,
@@ -676,7 +751,7 @@ export default function ApexSymphonyPage({
               settledReturn: 0,
               exitNote: null,
               remainingTicks: spec.durationUnit === "t" ? spec.duration : 99,
-              remainingSeconds: spec.durationUnit === "s" ? spec.duration : spec.duration,
+              remainingSeconds: initSec,
               ticksObserved: 0,
             });
           }
@@ -694,10 +769,10 @@ export default function ApexSymphonyPage({
         const round: ActiveApexRound = {
           roundId: roundCounterRef.current,
           symbol,
-          blueprint: fresh.blueprint,
-          valuation: fresh.valuation,
-          entrySpot: fresh.blueprint.spot,
-          currentSpot: fresh.blueprint.spot,
+          blueprint: activeQuotePack.blueprint,
+          valuation: activeQuotePack.valuation,
+          entrySpot: activeQuotePack.blueprint.spot,
+          currentSpot: activeQuotePack.blueprint.spot,
           openedAt: Date.now(),
           legs: liveLegs,
         };
@@ -760,9 +835,11 @@ export default function ApexSymphonyPage({
       if (frame.dateExpiry !== null) {
         const nowSec = frame.currentSpotTime ?? Math.floor(Date.now() / 1000);
         remainingSeconds = Math.max(0, frame.dateExpiry - nowSec);
-      } else if (targetLeg.spec.durationUnit === "s") {
+      } else if (targetLeg.spec.durationUnit === "s" || targetLeg.spec.durationUnit === "m") {
+        const totalSec =
+          targetLeg.spec.durationUnit === "m" ? targetLeg.spec.duration * 60 : targetLeg.spec.duration;
         const elapsed = (Date.now() - round.openedAt) / 1000;
-        remainingSeconds = Math.max(0, targetLeg.spec.duration - elapsed);
+        remainingSeconds = Math.max(0, totalSec - elapsed);
       }
 
       let settledReturn = targetLeg.settledReturn;
@@ -910,9 +987,11 @@ export default function ApexSymphonyPage({
 
       // Live Mid-Flight Session Ratchet Check across all legs
       const realizedSoFar = roundProfitsRef.current.reduce((a, b) => a + b, 0);
-      const openMtmNet = nextLegs.reduce(
-        (s, l) => s + (l.isSold ? l.settledProfit : l.bidPrice - l.buyPrice),
-        0,
+      const openMtmNet = round2(
+        nextLegs.reduce(
+          (s, l) => s + (l.isSold ? l.settledProfit : l.bidPrice - l.buyPrice),
+          0,
+        ),
       );
       const liveTotalSessionPnl = round2(realizedSoFar + openMtmNet);
       if (liveTotalSessionPnl > sessionPeakPnlRef.current) {
@@ -920,7 +999,60 @@ export default function ApexSymphonyPage({
         setSessionPeakPnl(liveTotalSessionPnl);
       }
 
-      // Evaluate Mid-Flight Optimal Stopping / Uncapped Ratchet / Phase-2 Subordinate Salvage on updatedLeg
+      // 0. Round-Wide 1:1 Base-Stake Profit Lock (+$0.35): closes all eligible open legs simultaneously!
+      const lockTargetUsd = oneToOneLockRef.current ? round2(baseStakeRef.current) : null;
+      if (lockTargetUsd !== null && openMtmNet >= lockTargetUsd - 1e-6 && session) {
+        const sellableIndices: number[] = [];
+        for (let i = 0; i < nextLegs.length; i += 1) {
+          const l = nextLegs[i];
+          const guardOk =
+            l.isValidToSell &&
+            !l.isSold &&
+            !l.sellInFlight &&
+            (l.spec.contractType === "ACCU" ||
+              (l.spec.durationUnit === "t" ? l.remainingTicks > 1 : l.remainingSeconds > 2));
+          if (guardOk) sellableIndices.push(i);
+        }
+        if (sellableIndices.length > 0) {
+          const lockNote = `1:1 Stake Lock banked +$${openMtmNet.toFixed(2)} (target +$${lockTargetUsd.toFixed(2)}) before reversal.`;
+          for (const idx of sellableIndices) {
+            nextLegs[idx] = { ...nextLegs[idx], sellInFlight: true, exitNote: lockNote };
+          }
+          activeRoundRef.current = nextRound;
+          setActiveRound(nextRound);
+          setPhaseBanner(lockNote);
+
+          appendAudit({
+            event: "RATCHET_EXIT",
+            symbol: round.symbol,
+            topologyCode: round.blueprint.topologyCode,
+            totalStake: round2(sellableIndices.reduce((s, idx) => s + nextLegs[idx].buyPrice, 0)),
+            totalReturn: round2(sellableIndices.reduce((s, idx) => s + nextLegs[idx].bidPrice, 0)),
+            netPnl: openMtmNet,
+            evPct: round.valuation.evPct,
+            summary: lockNote,
+          });
+
+          for (const idx of sellableIndices) {
+            const cid = nextLegs[idx].contractId;
+            void session.sell(cid, 0).catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              const curR = activeRoundRef.current;
+              if (curR) {
+                const li = curR.legs.findIndex((x) => x.contractId === cid);
+                if (li >= 0) {
+                  curR.legs[li].sellInFlight = false;
+                  setActiveRound({ ...curR, legs: [...curR.legs] });
+                }
+              }
+              if (!isBenignSellError(msg)) onNotice(msg, "bad");
+            });
+          }
+          return;
+        }
+      }
+
+      // Evaluate Mid-Flight Optimal Stopping / 1:1 Lock / Uncapped Ratchet / Phase-2 Subordinate Salvage on updatedLeg
       if (!updatedLeg.isSold && !updatedLeg.sellInFlight && session) {
         const shieldLeg = nextLegs.find((l) => l.spec.role === "shield_notouch");
         const companionShieldWon = Boolean(shieldLeg && shieldLeg.isSold && shieldLeg.settledProfit > 0);
@@ -944,6 +1076,8 @@ export default function ApexSymphonyPage({
           barrierOffset: updatedLeg.spec.barrierOffset,
           polarity: updatedLeg.spec.polarity,
           companionShieldWon,
+          oneToOneTargetUsd: lockTargetUsd,
+          liveRoundNet: openMtmNet,
         });
 
         if (exitDec.shouldSell) {
@@ -952,9 +1086,15 @@ export default function ApexSymphonyPage({
           nextRound.legs[legIndex] = updatedLeg;
           activeRoundRef.current = nextRound;
           setActiveRound(nextRound);
+          setPhaseBanner(exitDec.reason);
 
           appendAudit({
-            event: exitDec.trigger === "ratchet_lock" || exitDec.trigger === "theta_harvest" ? "RATCHET_EXIT" : "SALVAGE",
+            event:
+              exitDec.trigger === "one_to_one_lock" ||
+              exitDec.trigger === "ratchet_lock" ||
+              exitDec.trigger === "theta_harvest"
+                ? "RATCHET_EXIT"
+                : "SALVAGE",
             symbol: round.symbol,
             topologyCode: round.blueprint.topologyCode,
             totalStake: buyPrice,
@@ -1193,11 +1333,17 @@ export default function ApexSymphonyPage({
         ) {
           const now = Date.now();
           let best: CachedApexQuote | null = null;
+          let highestAny: CachedApexQuote | null = null;
+          let freshCount = 0;
           for (const s of APEX_INTERLEAVED_SYMBOLS) {
             if (!blueprintsRef.current.has(s)) continue;
             const c = quotesRef.current.get(s);
             if (!c || now - c.fetchedAt > APEX_QUOTE_TTL_MS) continue;
             if (topologyFilterRef.current !== "auto" && c.blueprint.topology !== topologyFilterRef.current) continue;
+            freshCount += 1;
+            if (!highestAny || c.valuation.evPct > highestAny.valuation.evPct) {
+              highestAny = c;
+            }
             if (!c.valuation.qualifies) continue;
             if (!best || c.valuation.evPerSec > best.valuation.evPerSec) {
               best = c;
@@ -1205,6 +1351,10 @@ export default function ApexSymphonyPage({
           }
           if (best) {
             await executeApexRound(best.blueprint.symbol, "auto");
+          } else if (highestAny && activeRoundRef.current === null) {
+            setPhaseBanner(
+              `AUTO-EXEC: ARMED (${freshCount}/12 quoted) — top live edge ${highestAny.valuation.evPct >= 0 ? "+" : ""}${highestAny.valuation.evPct.toFixed(1)}% on ${highestAny.blueprint.symbol} (${highestAny.blueprint.topologyCode}); awaiting >= +${minEvPctRef.current.toFixed(1)}% gate…`,
+            );
           }
         }
       } finally {
@@ -1252,12 +1402,93 @@ export default function ApexSymphonyPage({
     sessionPeakPnlRef.current = sessionSummary.netPnl;
     setRatchetAnchorPnl(sessionSummary.netPnl);
     setSessionPeakPnl(sessionSummary.netPnl);
+    cooldownUntilRef.current = 0;
     armedRef.current = true;
     setArmed(true);
     setPhaseBanner(
       "AUTO-EXEC: ARMED — synthesizing optimal Subordinate, Hybrid, Merton & House-Vault topologies.",
     );
-  }, [accountKind, armed, connected, onConnect, realOk, sessionSummary.netPnl]);
+
+    // Immediately fire if a fresh qualified quote is already warm in cache
+    if (activeRoundRef.current === null && !execBusyRef.current) {
+      const now = Date.now();
+      let best: CachedApexQuote | null = null;
+      for (const s of APEX_INTERLEAVED_SYMBOLS) {
+        if (!blueprintsRef.current.has(s)) continue;
+        const c = quotesRef.current.get(s);
+        if (!c || now - c.fetchedAt > APEX_QUOTE_TTL_MS) continue;
+        if (topologyFilterRef.current !== "auto" && c.blueprint.topology !== topologyFilterRef.current) continue;
+        if (!c.valuation.qualifies) continue;
+        if (!best || c.valuation.evPerSec > best.valuation.evPerSec) {
+          best = c;
+        }
+      }
+      if (best) {
+        void executeApexRound(best.blueprint.symbol, "auto");
+      }
+    }
+  }, [accountKind, armed, connected, executeApexRound, onConnect, realOk, sessionSummary.netPnl]);
+
+  const handleToggleOneToOneLock = useCallback(() => {
+    const next = !oneToOneLockRef.current;
+    oneToOneLockRef.current = next;
+    setOneToOneLock(next);
+    const targetUsd = round2(baseStakeRef.current);
+
+    if (!next) {
+      setPhaseBanner(`1:1 +$${targetUsd.toFixed(2)} Profit Lock OFF — Uncapped High-Water-Mark Ratchet active.`);
+      return;
+    }
+
+    // If a live round is ALREADY at >= +$0.35 (1:1 base stake) right when toggled ON, close immediately!
+    const round = activeRoundRef.current;
+    const session = sessionRef.current;
+    if (round && session) {
+      const liveRoundNet = round2(
+        round.legs.reduce((s, l) => s + (l.isSold ? l.settledProfit : l.bidPrice - l.buyPrice), 0),
+      );
+      if (liveRoundNet >= targetUsd - 1e-6) {
+        let soldNow = 0;
+        const lockNote = `1:1 Stake Lock banked +$${liveRoundNet.toFixed(2)} (target +$${targetUsd.toFixed(2)}) immediately on toggle.`;
+        const nextLegs = round.legs.map((leg) => {
+          const guardOk =
+            leg.isValidToSell &&
+            !leg.isSold &&
+            !leg.sellInFlight &&
+            (leg.spec.contractType === "ACCU" ||
+              (leg.spec.durationUnit === "t" ? leg.remainingTicks > 1 : leg.remainingSeconds > 2));
+          if (!guardOk) return leg;
+          soldNow += 1;
+          void session.sell(leg.contractId, 0).catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!isBenignSellError(msg)) onNotice(msg, "bad");
+          });
+          return { ...leg, sellInFlight: true, exitNote: lockNote };
+        });
+        if (soldNow > 0) {
+          const updated = { ...round, legs: nextLegs };
+          activeRoundRef.current = updated;
+          setActiveRound(updated);
+          setPhaseBanner(lockNote);
+          appendAudit({
+            event: "RATCHET_EXIT",
+            symbol: round.symbol,
+            topologyCode: round.blueprint.topologyCode,
+            totalStake: 0,
+            totalReturn: 0,
+            netPnl: liveRoundNet,
+            evPct: round.valuation.evPct,
+            summary: lockNote,
+          });
+          return;
+        }
+      }
+    }
+
+    setPhaseBanner(
+      `1:1 +$${targetUsd.toFixed(2)} Profit Lock ARMED — trades auto-close at +$${targetUsd.toFixed(2)} (1:1 base stake) before reversal.`,
+    );
+  }, [appendAudit, onNotice, sessionRef]);
 
   const handleResetSession = useCallback(() => {
     armedRef.current = false;
@@ -1329,7 +1560,7 @@ export default function ApexSymphonyPage({
         houseVaultUnlocked: sessionSummary.houseVaultUnlocked,
         isLiveRound: true,
         liveNetPnl: liveNet,
-        ratchetFloorPnl: computeApexTicketRatchetFloor(bestLegPeak),
+        ratchetFloorPnl: oneToOneLock ? round2(baseStake) : computeApexTicketRatchetFloor(bestLegPeak),
         recentSpots: hist.map((t) => t.quote),
       };
     }
@@ -1367,10 +1598,10 @@ export default function ApexSymphonyPage({
       houseVaultUnlocked: sessionSummary.houseVaultUnlocked,
       isLiveRound: false,
       liveNetPnl: 0,
-      ratchetFloorPnl: null,
+      ratchetFloorPnl: oneToOneLock ? round2(baseStake) : null,
       recentSpots: hist.map((t) => t.quote),
     };
-  }, [activeRound, focusedSymbol, rows, sessionSummary.houseVaultUnlocked]);
+  }, [activeRound, baseStake, focusedSymbol, oneToOneLock, rows, sessionSummary.houseVaultUnlocked]);
 
   const focusedRow = useMemo(
     () => rows.find((r) => r.symbol === (canvasState?.symbol ?? focusedSymbol)) ?? rows[0],
@@ -1452,6 +1683,20 @@ export default function ApexSymphonyPage({
               }
             >
               {armed ? "AUTO-EXEC: ARMED" : "AUTO-EXEC: PAUSED"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleOneToOneLock}
+              aria-pressed={oneToOneLock}
+              className={
+                "rounded-xl px-3 py-2 text-xs font-bold tracking-wide transition " +
+                (oneToOneLock
+                  ? "bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(52,211,153,0.35)]"
+                  : "border border-emerald-500/45 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20")
+              }
+            >
+              {`1:1 +$${baseStake.toFixed(2)} LOCK: ${oneToOneLock ? "ON" : "OFF"}`}
             </button>
 
             <button
@@ -1563,7 +1808,11 @@ export default function ApexSymphonyPage({
                     ? `Max +$${focusedRow.valuation.bestCaseNet.toFixed(2)} | Floor ${focusedRow.valuation.salvageAdjustedWorstNet >= 0 ? "+" : ""}$${focusedRow.valuation.salvageAdjustedWorstNet.toFixed(2)}`
                     : `Cost $${focusedRow.blueprint.totalStake.toFixed(2)}`}
                 </div>
-                <div className="text-[10px] text-slate-400">Uncapped Ratchet Active</div>
+                <div className="text-[10px] text-slate-400">
+                  {oneToOneLock
+                    ? `1:1 Lock Armed (+$${baseStake.toFixed(2)})`
+                    : "Uncapped Ratchet Active"}
+                </div>
               </div>
 
               <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2">
@@ -1657,9 +1906,16 @@ export default function ApexSymphonyPage({
                   Active Round #{activeRound.roundId} · {activeRound.blueprint.topologyCode}{" "}
                   {activeRound.symbol}
                 </span>
-                <span className="font-mono text-xs text-emerald-300">
-                  Spot {activeRound.currentSpot.toFixed(decimalsForPip(activeRound.blueprint.pipSize))}
-                </span>
+                <div className="flex items-center gap-2">
+                  {oneToOneLock ? (
+                    <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
+                      1:1 Target +${baseStake.toFixed(2)} Armed
+                    </span>
+                  ) : null}
+                  <span className="font-mono text-xs text-emerald-300">
+                    Spot {activeRound.currentSpot.toFixed(decimalsForPip(activeRound.blueprint.pipSize))}
+                  </span>
+                </div>
               </div>
               {activeRound.legs.map((leg) => {
                 const legNet = leg.isSold ? leg.settledProfit : round2(leg.bidPrice - leg.buyPrice);
@@ -1707,6 +1963,16 @@ export default function ApexSymphonyPage({
                   className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-amber-400"
                 />
                 <span>Ω-4 House-Money Vault (Unlocks at &ge; +$0.75)</span>
+              </label>
+
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-emerald-200">
+                <input
+                  type="checkbox"
+                  checked={oneToOneLock}
+                  onChange={handleToggleOneToOneLock}
+                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-emerald-400"
+                />
+                <span>1:1 Stake Profit Lock (+${baseStake.toFixed(2)})</span>
               </label>
 
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-emerald-200">

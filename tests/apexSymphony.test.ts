@@ -559,6 +559,166 @@ describe("Page 11 — Optimal-Stopping Exit Controller & Uncapped High-Water-Mar
     expect(phase2.shouldSell).toBe(true);
     expect(phase2.trigger).toBe("phase2_subordinate_salvage");
   });
+
+  it("executes 1:1 Base-Stake Profit Lock (+$0.35) immediately on single-leg, multi-leg, and bounded ceilings", () => {
+    // 1. Single resellable ONETOUCH leg hitting +$0.35 (bid $0.70 on $0.35 buy) while still rising -> closes immediately!
+    const singleOneToOne = evaluateApexLegExit({
+      role: "wing_onetouch",
+      contractType: "ONETOUCH",
+      duration: 2,
+      durationUnit: "m",
+      buyPrice: 0.35,
+      payout: 1.05,
+      bidPrice: 0.7,
+      peakBidPrice: 0.7,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 90,
+      remainingSeconds: 90,
+      entrySpot: 1000,
+      currentSpot: 1001.2,
+      barrierOffset: 1.8,
+      polarity: 1,
+      oneToOneTargetUsd: 0.35,
+    });
+    expect(singleOneToOne.shouldSell).toBe(true);
+    expect(singleOneToOne.trigger).toBe("one_to_one_lock");
+
+    // 2. Multi-leg Ω-2 round where Digit Subsidy settled +$0.14 and ONETOUCH MTM is +$0.21 -> liveRoundNet = +$0.35!
+    const multiRoundOneToOne = evaluateApexLegExit({
+      role: "wing_onetouch",
+      contractType: "ONETOUCH",
+      duration: 2,
+      durationUnit: "m",
+      buyPrice: 0.35,
+      payout: 0.96,
+      bidPrice: 0.56,
+      peakBidPrice: 0.56,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 105,
+      remainingSeconds: 105,
+      entrySpot: 1000,
+      currentSpot: 1000.8,
+      barrierOffset: 1.9,
+      polarity: 1,
+      oneToOneTargetUsd: 0.35,
+      liveRoundNet: 0.35,
+    });
+    expect(multiRoundOneToOne.shouldSell).toBe(true);
+    expect(multiRoundOneToOne.trigger).toBe("one_to_one_lock");
+
+    // 3. Bounded single-leg JD* contract ($0.35 -> $0.68 = +$0.33 max < +$0.35): locks at >= 80% (+$0.27) before reversal
+    const boundedLock = evaluateApexLegExit({
+      role: "jump_intraday",
+      contractType: "PUT",
+      duration: 15,
+      durationUnit: "s",
+      buyPrice: 0.35,
+      payout: 0.68,
+      bidPrice: 0.63,
+      peakBidPrice: 0.63,
+      isValidToSell: true,
+      isSold: false,
+      sellInFlight: false,
+      remainingTicks: 7,
+      remainingSeconds: 7,
+      entrySpot: 89_000,
+      currentSpot: 88_985,
+      barrierOffset: 0,
+      polarity: -1,
+      oneToOneTargetUsd: 0.35,
+    });
+    expect(boundedLock.shouldSell).toBe(true);
+    expect(boundedLock.trigger).toBe("one_to_one_lock");
+  });
+
+  it("qualifies live Deriv 2m-365d intraday Touch/No-Touch capabilities cleanly for AUTO-EXEC without stalling", () => {
+    const liveDerivOffers: ContractOffer[] = [
+      {
+        contractType: "NOTOUCH",
+        contractCategory: "touch",
+        expiryType: "tick",
+        minContractDuration: "5t",
+        maxContractDuration: "10t",
+        barrier: "+0.62",
+        minContractStake: 0.35,
+        defaultStake: 0.35,
+        pipSize: 0.01,
+        underlyingSymbol: "1HZ100V",
+      },
+      {
+        contractType: "ONETOUCH",
+        contractCategory: "touch",
+        expiryType: "tick",
+        minContractDuration: "5t",
+        maxContractDuration: "10t",
+        barrier: "+0.62",
+        minContractStake: 0.35,
+        defaultStake: 0.35,
+        pipSize: 0.01,
+        underlyingSymbol: "1HZ100V",
+      },
+      {
+        contractType: "NOTOUCH",
+        contractCategory: "touch",
+        expiryType: "intraday",
+        minContractDuration: "2m",
+        maxContractDuration: "365d",
+        barrier: "+2.70",
+        minContractStake: 0.35,
+        defaultStake: 0.35,
+        pipSize: 0.01,
+        underlyingSymbol: "1HZ100V",
+      },
+      {
+        contractType: "ONETOUCH",
+        contractCategory: "touch",
+        expiryType: "intraday",
+        minContractDuration: "2m",
+        maxContractDuration: "365d",
+        barrier: "+2.30",
+        minContractStake: 0.35,
+        defaultStake: 0.35,
+        pipSize: 0.01,
+        underlyingSymbol: "1HZ100V",
+      },
+    ];
+
+    const liveCaps = extractApexCapabilities("1HZ100V", liveDerivOffers);
+    expect(liveCaps.notouchMin?.minMin).toBe(2);
+    expect(liveCaps.onetouchMin?.minMin).toBe(2);
+
+    const calmSteps: number[] = Array.from({ length: 45 }, (_, i) => (i % 2 === 0 ? 0.26 : -0.24));
+    const phase = computeApexPhaseState(makeTicksFromSteps(1400, calmSteps, 1), "1HZ100V", 0.01);
+    const bp = buildApexBlueprint({
+      phase,
+      caps: liveCaps,
+      sessionNetPnl: 0,
+      topologyFilter: "auto",
+      oneToOneLockEnabled: true,
+    });
+    expect(bp).not.toBeNull();
+    expect(bp!.topology).toBe("subordinate_scissors");
+    expect(bp!.legs[0].durationUnit).toBe("m");
+    expect(bp!.legs[1].durationUnit).toBe("m");
+    expect(bp!.legs[0].resellable).toBe(true);
+    expect(bp!.legs[1].resellable).toBe(true);
+
+    // Typical live Deriv quotes for 2m NOTOUCH ($0.35 -> $0.49) + 3m ONETOUCH ($0.35 -> $0.74)
+    const val = evaluateApexBlueprintQuotes({
+      blueprint: bp!,
+      quotes: [
+        { id: "q-nt-2m", ask: 0.35, payout: 0.49 },
+        { id: "q-ot-3m", ask: 0.35, payout: 0.74 },
+      ],
+    });
+    expect(val).not.toBeNull();
+    expect(val!.zeroDoubleLossGuaranteed).toBe(true);
+    expect(val!.qualifies).toBe(true);
+  });
 });
 
 describe("Page 11 — Session Analytics, Audit CSV, SSR UI & Page 10 Stealth Isolation", () => {
@@ -608,6 +768,7 @@ describe("Page 11 — Session Analytics, Audit CSV, SSR UI & Page 10 Stealth Iso
 
     expect(html).toContain("THE APEX SYMPHONY ENGINE");
     expect(html).toContain("AUTO-EXEC: PAUSED");
+    expect(html).toContain("1:1 +$0.35 LOCK: OFF");
     expect(html).toContain("FLATTEN ALL");
     expect(html).toContain("Export CSV");
     for (const sym of APEX_SYMBOLS) {

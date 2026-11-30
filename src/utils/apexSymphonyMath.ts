@@ -95,10 +95,10 @@ export const APEX_WARM_TICKS = 25;
 export const APEX_SEED_TICKS = 95;
 export const APEX_BUFFER_MAX = 140;
 export const APEX_STAGGER_MS = 220;
-export const APEX_QUOTE_INTERVAL_MS = 620;
-export const APEX_QUOTE_TTL_MS = 15_000;
-export const APEX_COOLDOWN_MS = 2000;
-export const APEX_DEFAULT_MIN_EV_PCT = 3.5;
+export const APEX_QUOTE_INTERVAL_MS = 520;
+export const APEX_QUOTE_TTL_MS = 24_000;
+export const APEX_COOLDOWN_MS = 1800;
+export const APEX_DEFAULT_MIN_EV_PCT = 1.5;
 export const APEX_DEFAULT_SL_USD = 1.75;
 export const APEX_DEFAULT_TP_USD = 3.15;
 
@@ -198,6 +198,28 @@ export function normalCdf(z: number): number {
   return clampApex(0.5 * (1 + sign * erf), 0, 1);
 }
 
+/** Acklam rational approximation for standard normal quantile Phi^{-1}(p). */
+export function normalQuantile(prob: number): number {
+  const p = clampApex(prob, 1e-6, 1 - 1e-6);
+  const a = [-39.6968302866538, 220.946098424521, -275.928510446969, 138.357751867269, -30.6647980661472, 2.50662827745924];
+  const b = [-54.4760987982241, 161.585836858041, -155.698979859887, 66.8013118877197, -13.2806815528857];
+  const c = [-0.00778489400243029, -0.322396458041136, -2.40075827716184, -2.54973253934373, 4.37466414146497, 2.93816398269878];
+  const d = [0.00778469570904146, 0.32246712907004, 2.445134137143, 3.75440866190742];
+  const pLow = 0.02425;
+  const pHigh = 1 - pLow;
+  if (p < pLow) {
+    const q = Math.sqrt(-2 * Math.log(p));
+    return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+  }
+  if (p <= pHigh) {
+    const q = p - 0.5;
+    const r = q * q;
+    return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - p));
+  return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+}
+
 /**
  * Broadie-Glasserman-Kou (1997) Discrete-Monitored First-Passage Touch Probability:
  * Shifts barrier outward by +0.5826095 * sigmaTick over `stepsCount` discrete ticks.
@@ -208,6 +230,23 @@ export function apexDiscreteTouchProb(barrierOffset: number, sigmaTick: number, 
   const effBarrier = barrierOffset + APEX_BGK_BETA * sigmaTick;
   const z = effBarrier / (sigmaTick * Math.sqrt(stepsCount));
   return clampApex(2 * (1 - normalCdf(z)), 0.001, 0.999);
+}
+
+/**
+ * Closed-form inverse of apexDiscreteTouchProb: solves exact barrier offset `b` for target
+ * discrete first-passage touch probability `p` over `stepsCount` steps.
+ */
+export function solveApexOffsetForTouchProb(
+  targetTouchProb: number,
+  sigmaTick: number,
+  stepsCount: number,
+  minFloor = 0,
+): number {
+  if (sigmaTick <= 1e-12 || stepsCount <= 0) return Math.max(0, minFloor);
+  const p = clampApex(targetTouchProb, 0.04, 0.92);
+  const z = normalQuantile(1 - 0.5 * p);
+  const raw = sigmaTick * Math.max(0.18, z * Math.sqrt(stepsCount) - APEX_BGK_BETA);
+  return Math.max(minFloor, raw);
 }
 
 export function apexMertonJumpProb(horizonSeconds: number, lambda = APEX_MERTON_LAMBDA): number {
@@ -502,12 +541,20 @@ export interface ApexSecWindow {
   defaultOffset: number;
 }
 
+export interface ApexMinWindow {
+  minMin: number;
+  maxMin: number;
+  defaultOffset: number;
+}
+
 export interface ApexSymbolCapabilities {
   symbol: string;
   pipSize: number;
   minStake: number;
   notouchSec: ApexSecWindow | null;
   onetouchSec: ApexSecWindow | null;
+  notouchMin: ApexMinWindow | null;
+  onetouchMin: ApexMinWindow | null;
   notouchTickMax: number;
   onetouchTickMax: number;
   intradayCallPutSec: ApexSecWindow | null;
@@ -543,6 +590,15 @@ function mergeSecWin(prev: ApexSecWindow | null, add: ApexSecWindow): ApexSecWin
   };
 }
 
+function mergeMinWin(prev: ApexMinWindow | null, add: ApexMinWindow): ApexMinWindow {
+  if (!prev) return { ...add };
+  return {
+    minMin: Math.min(prev.minMin, add.minMin),
+    maxMin: Math.max(prev.maxMin, add.maxMin),
+    defaultOffset: prev.defaultOffset > 0 ? prev.defaultOffset : add.defaultOffset,
+  };
+}
+
 export function extractApexCapabilities(symbol: string, offers: readonly ContractOffer[]): ApexSymbolCapabilities {
   const meta = apexMarketMeta(symbol);
   let pipSize = meta.defaultPip;
@@ -550,6 +606,8 @@ export function extractApexCapabilities(symbol: string, offers: readonly Contrac
   let minStake = APEX_BASE_STAKE;
   let notouchSec: ApexSecWindow | null = null;
   let onetouchSec: ApexSecWindow | null = null;
+  let notouchMin: ApexMinWindow | null = null;
+  let onetouchMin: ApexMinWindow | null = null;
   let notouchTickMax = 0;
   let onetouchTickMax = 0;
   let intradayCallPutSec: ApexSecWindow | null = null;
@@ -613,7 +671,19 @@ export function extractApexCapabilities(symbol: string, offers: readonly Contrac
     if (minD.unit === "d" || minD.unit === "h") continue;
     const minSec = tokSeconds(minD);
     const maxSec = tokSeconds(maxD);
-    if (minSec === null || maxSec === null || minSec > 60 || maxSec < minSec) continue;
+    if (minSec === null || maxSec === null || maxSec < minSec) continue;
+
+    // Capture resellable intraday minute windows (e.g. Deriv's live "2m"-"365d" Touch/No-Touch on 1HZ* & R_*)
+    if (minD.unit === "m" || minSec > 60) {
+      const minMin = Math.max(1, Math.ceil(minSec / 60));
+      const maxMin = Math.min(30, Math.floor(maxSec / 60));
+      if (minMin <= 5 && maxMin >= minMin && meta.family !== "jump") {
+        const mWin: ApexMinWindow = { minMin, maxMin, defaultOffset };
+        if (cType === "NOTOUCH") notouchMin = mergeMinWin(notouchMin, mWin);
+        else if (cType === "ONETOUCH") onetouchMin = mergeMinWin(onetouchMin, mWin);
+      }
+      continue;
+    }
 
     const win: ApexSecWindow = {
       minSec: Math.max(15, minSec),
@@ -634,6 +704,8 @@ export function extractApexCapabilities(symbol: string, offers: readonly Contrac
     minStake,
     notouchSec,
     onetouchSec,
+    notouchMin,
+    onetouchMin,
     notouchTickMax,
     onetouchTickMax,
     intradayCallPutSec,
@@ -671,7 +743,7 @@ export interface ApexLegSpec {
   contractType: "NOTOUCH" | "ONETOUCH" | "CALL" | "PUT" | "DIGITOVER" | "DIGITUNDER" | "DIGITMATCH" | "ACCU";
   stake: number;
   duration: number;
-  durationUnit: "t" | "s";
+  durationUnit: "t" | "s" | "m";
   barrier?: string;
   barrierOffset: number;
   polarity: 1 | -1 | 0;
@@ -727,7 +799,9 @@ export function buildApexBlueprint(input: {
   baseStake?: number;
   topologyFilter?: ApexTopologyFilter;
   houseCannonEnabled?: boolean;
+  oneToOneLockEnabled?: boolean;
   minBarrierFloor?: number;
+  barrierScale?: number;
   horizonTier?: number;
 }): ApexTradeBlueprint | null {
   const { phase, caps } = input;
@@ -736,7 +810,9 @@ export function buildApexBlueprint(input: {
   const filter = input.topologyFilter ?? "auto";
   const base = round2(clampApex(input.baseStake ?? APEX_BASE_STAKE, APEX_BASE_STAKE, APEX_MAX_SINGLE_STAKE));
   const brokerFloor = input.minBarrierFloor ?? 0;
+  const bScale = clampApex(input.barrierScale ?? 1.0, 0.65, 2.2);
   const tier = clampApex(Math.trunc(input.horizonTier ?? 0), 0, 3);
+  const lock1to1 = Boolean(input.oneToOneLockEnabled);
   const houseUnlocked =
     (input.houseCannonEnabled ?? true) && input.sessionNetPnl >= APEX_HOUSE_CANNON_UNLOCK_USD;
 
@@ -868,7 +944,7 @@ export function buildApexBlueprint(input: {
     if (!caps.intradayCallPutSec) return null;
 
     const dur = clampApex(15, caps.intradayCallPutSec.minSec, Math.min(30, caps.intradayCallPutSec.maxSec));
-    const postJump = phase.ticksSinceJump !== null && phase.ticksSinceJump >= 1 && phase.ticksSinceJump <= 30;
+    const postJump = phase.ticksSinceJump !== null && phase.ticksSinceJump >= 1 && phase.ticksSinceJump <= 35;
 
     let side: "CALL" | "PUT" = phase.netDrift15 >= 0 ? "CALL" : "PUT";
     let rawEdge = 0;
@@ -876,23 +952,24 @@ export function buildApexBlueprint(input: {
 
     if (postJump && phase.lastJumpSign !== 0) {
       side = phase.lastJumpSign > 0 ? "PUT" : "CALL";
-      const boost = clampApex((30 - (phase.ticksSinceJump ?? 30)) / 30, 0.2, 1.0);
-      rawEdge = 0.075 + 0.042 * boost;
+      const boost = clampApex((35 - (phase.ticksSinceJump ?? 35)) / 35, 0.25, 1.0);
+      rawEdge = 0.08 + 0.045 * boost;
       reason = `JD post-shock liquidity recoil (t+${phase.ticksSinceJump}, ${phase.jumpSizeSigma.toFixed(1)}σ jump) @ ${dur}s resellable.`;
-    } else if (phase.cleanHurst >= 0.535 && phase.efficiency15 >= 0.3 && Math.abs(phase.netDrift15) > 0) {
+    } else if (phase.cleanHurst >= 0.52 && phase.efficiency15 >= 0.24 && Math.abs(phase.netDrift15) > 0) {
       side = phase.netDrift15 >= 0 ? "CALL" : "PUT";
-      rawEdge = 0.064 + clampApex((phase.cleanHurst - 0.535) * 0.25 + phase.efficiency15 * 0.055, 0, 0.065);
+      rawEdge = 0.068 + clampApex((phase.cleanHurst - 0.52) * 0.28 + phase.efficiency15 * 0.06, 0, 0.07);
       reason = `JD jump-scrubbed persistence (VR Hurst ${phase.cleanHurst.toFixed(2)}, ER15 ${(phase.efficiency15 * 100).toFixed(0)}%) @ ${dur}s resellable.`;
-    } else if (phase.cleanHurst <= 0.465 && Math.abs(phase.diffusiveZ15) >= 0.72) {
+    } else if (phase.cleanHurst <= 0.48 && Math.abs(phase.diffusiveZ15) >= 0.58) {
       side = phase.diffusiveZ15 > 0 ? "PUT" : "CALL";
-      rawEdge = 0.064 + clampApex((0.465 - phase.cleanHurst) * 0.25 + (Math.abs(phase.diffusiveZ15) - 0.72) * 0.03, 0, 0.065);
+      rawEdge = 0.068 + clampApex((0.48 - phase.cleanHurst) * 0.28 + (Math.abs(phase.diffusiveZ15) - 0.58) * 0.035, 0, 0.07);
       reason = `JD anti-persistent diffusive snap-back (VR Hurst ${phase.cleanHurst.toFixed(2)}, Z15 ${phase.diffusiveZ15.toFixed(2)}) @ ${dur}s resellable.`;
     }
 
+    const nJumpPrior = 16;
     const nObs = Math.min(36, Math.max(1, phase.samples - 1));
     const pShrunk =
-      (APEX_PRIOR_PSEUDO_OBS * 0.5 + nObs * clampApex(0.5 + rawEdge, 0.5, 0.64)) /
-      (APEX_PRIOR_PSEUDO_OBS + nObs);
+      (nJumpPrior * 0.5 + nObs * clampApex(0.5 + rawEdge, 0.5, 0.65)) /
+      (nJumpPrior + nObs);
     const polarity: 1 | -1 = side === "CALL" ? 1 : -1;
 
     return {
@@ -931,27 +1008,45 @@ export function buildApexBlueprint(input: {
   }
 
   // ------------------------------------------------------------------
-  // Topology Ω-2: Cross-Physics Hybrid Smash (15s ONETOUCH + 1t 70% Digit Subsidy)
+  // Topology Ω-2: Cross-Physics Hybrid Smash (Resellable ONETOUCH + 1t 70% Digit Subsidy)
   // ------------------------------------------------------------------
+  const canHybridResellable = caps.onetouchSec !== null || caps.onetouchMin !== null;
   const canHybrid =
-    (caps.onetouchSec !== null || caps.onetouchTickMax >= 8) && caps.digitOverUnderAvailable;
+    (canHybridResellable || (!lock1to1 && caps.onetouchTickMax >= 8)) && caps.digitOverUnderAvailable;
   const wantsHybrid =
     filter === "hybrid_cross_smash" ||
     (filter === "auto" &&
       canHybrid &&
-      phase.fastExpansionRatio >= 1.03 &&
-      phase.efficiency6 >= 0.48 &&
+      phase.fastExpansionRatio >= 1.015 &&
+      phase.efficiency6 >= 0.36 &&
       phase.digitState.cleanDispersion);
 
   if (wantsHybrid && canHybrid) {
-    const useSec = caps.onetouchSec !== null;
-    const otDur = useSec ? clampApex(15, caps.onetouchSec!.minSec, 30) : Math.min(10, caps.onetouchTickMax);
-    const otUnit: "s" | "t" = useSec ? "s" : "t";
-    const otSteps = useSec ? Math.max(5, Math.round(otDur / phase.tickSeconds)) : otDur;
-    const otSec = useSec ? otDur : otDur * phase.tickSeconds;
+    let otDur = 15;
+    let otUnit: "t" | "s" | "m" = "s";
+    let otSec = 15;
+    let isResellable = true;
 
+    if (caps.onetouchSec !== null) {
+      otDur = clampApex(15, caps.onetouchSec.minSec, 30);
+      otUnit = "s";
+      otSec = otDur;
+      isResellable = true;
+    } else if (caps.onetouchMin !== null) {
+      otDur = clampApex(2, caps.onetouchMin.minMin, Math.min(5, caps.onetouchMin.maxMin));
+      otUnit = "m";
+      otSec = otDur * 60;
+      isResellable = true;
+    } else {
+      otDur = Math.min(10, caps.onetouchTickMax);
+      otUnit = "t";
+      otSec = otDur * phase.tickSeconds;
+      isResellable = false;
+    }
+
+    const otSteps = Math.max(5, Math.round(otSec / phase.tickSeconds));
     const polarity: 1 | -1 = phase.netDrift6 >= 0 ? 1 : -1;
-    const rawIn = phase.sigmaBaseline * Math.sqrt(otSteps) * 0.88;
+    const rawIn = solveApexOffsetForTouchProb(0.36, phase.sigmaBaseline, otSteps, brokerFloor) * bScale;
     const cleanIn = sanitizeApexBarrier(rawIn, caps.pipSize, polarity, 20, brokerFloor);
     const digitContract = polarity > 0 ? "DIGITOVER" : "DIGITUNDER";
     const digitBar = polarity > 0 ? "2" : "7";
@@ -966,19 +1061,19 @@ export function buildApexBlueprint(input: {
         {
           role: "wing_onetouch",
           contractType: "ONETOUCH",
-          stake: APEX_BASE_STAKE,
+          stake: base,
           duration: otDur,
           durationUnit: otUnit,
           barrier: cleanIn.barrier,
           barrierOffset: cleanIn.offset,
           polarity,
-          resellable: useSec,
+          resellable: isResellable,
           label: `ONETOUCH ${cleanIn.barrier} (${otDur}${otUnit} convex wing)`,
         },
         {
           role: "digit_subsidy",
           contractType: digitContract,
-          stake: APEX_BASE_STAKE,
+          stake: base,
           duration: 1,
           durationUnit: "t",
           barrier: digitBar,
@@ -988,7 +1083,7 @@ export function buildApexBlueprint(input: {
           label: `${digitContract} ${digitBar} (1t 70% low-vig subsidy)`,
         },
       ],
-      totalStake: 0.7,
+      totalStake: round2(base * 2),
       houseMoneyFunded: false,
       spot: phase.spot,
       pipSize: caps.pipSize,
@@ -1004,12 +1099,13 @@ export function buildApexBlueprint(input: {
   }
 
   // ------------------------------------------------------------------
-  // Topology Ω-1: Subordinate Zero-Double-Loss Corridor (15s NOTOUCH + 30s ONETOUCH)
+  // Topology Ω-1: Subordinate Zero-Double-Loss Corridor (Outer NOTOUCH + Inner ONETOUCH)
   // ------------------------------------------------------------------
   if (filter !== "auto" && filter !== "subordinate_scissors") return null;
 
   const polarity: 1 | -1 = phase.netDrift6 >= 0 ? 1 : -1;
 
+  // 1A. Fast Intraday Seconds Subordinate Corridor (15s/30s..30s/60s, both resellable)
   if (caps.notouchSec && caps.onetouchSec) {
     const shortPairs: Array<[number, number]> = [
       [15, 30],
@@ -1026,11 +1122,9 @@ export function buildApexBlueprint(input: {
     );
     if (longSec > shortSec) {
       const longSteps = Math.max(8, Math.round(longSec / phase.tickSeconds));
-      // Target inner ONETOUCH around ~1.00 * sigma * sqrt(longSteps) so Payout(OT) >= $0.75 (> $0.70 combined stake!)
-      const rawInner = phase.sigmaBaseline * Math.sqrt(longSteps) * 0.96;
+      const rawInner = solveApexOffsetForTouchProb(0.445, phase.sigmaBaseline, longSteps, brokerFloor) * bScale;
       const cleanInner = sanitizeApexBarrier(rawInner, caps.pipSize, polarity, 20, brokerFloor);
-      // Strict spatial subordination: b_outer = max(b_inner + 2*pip, b_inner / 0.84) > b_inner!
-      const rawOuter = Math.max(cleanInner.offset + caps.pipSize * 2, cleanInner.offset / 0.84);
+      const rawOuter = Math.max(cleanInner.offset + caps.pipSize * 2, cleanInner.offset / 0.85);
       const cleanOuter = sanitizeApexBarrier(rawOuter, caps.pipSize, polarity, 22, rawOuter);
 
       return {
@@ -1043,7 +1137,7 @@ export function buildApexBlueprint(input: {
           {
             role: "shield_notouch",
             contractType: "NOTOUCH",
-            stake: APEX_BASE_STAKE,
+            stake: base,
             duration: shortSec,
             durationUnit: "s",
             barrier: cleanOuter.barrier,
@@ -1055,7 +1149,7 @@ export function buildApexBlueprint(input: {
           {
             role: "wing_onetouch",
             contractType: "ONETOUCH",
-            stake: APEX_BASE_STAKE,
+            stake: base,
             duration: longSec,
             durationUnit: "s",
             barrier: cleanInner.barrier,
@@ -1065,7 +1159,7 @@ export function buildApexBlueprint(input: {
             label: `ONETOUCH ${cleanInner.barrier} (${longSec}s Subordinate Wing)`,
           },
         ],
-        totalStake: 0.7,
+        totalStake: round2(base * 2),
         houseMoneyFunded: false,
         spot: phase.spot,
         pipSize: caps.pipSize,
@@ -1081,13 +1175,82 @@ export function buildApexBlueprint(input: {
     }
   }
 
-  // Tick-only fallback if symbol only publishes tick NOTOUCH + ONETOUCH (5t < 10t)
-  if (caps.notouchTickMax >= 5 && caps.onetouchTickMax >= 9) {
+  // 1B. Live Deriv Intraday Minute Subordinate Corridor (e.g. 2m NOTOUCH + 3m ONETOUCH on 1HZ* & R_*,
+  //     where is_valid_to_sell = 1 on BOTH legs from second 1 so 1:1 +$0.35 Lock & Ratchet harvest mid-flight!)
+  if (caps.notouchMin && caps.onetouchMin) {
+    const minPairs: Array<[number, number]> = [
+      [2, 3],
+      [2, 4],
+      [3, 5],
+      [4, 6],
+    ];
+    const [reqShortM, reqLongM] = minPairs[tier] ?? minPairs[0];
+    const shortM = clampApex(reqShortM, caps.notouchMin.minMin, caps.notouchMin.maxMin);
+    const longM = clampApex(Math.max(shortM + 1, reqLongM), caps.onetouchMin.minMin, caps.onetouchMin.maxMin);
+    if (longM > shortM) {
+      const shortSec = shortM * 60;
+      const longSec = longM * 60;
+      const longSteps = Math.max(15, Math.round(longSec / phase.tickSeconds));
+      const rawInner = solveApexOffsetForTouchProb(0.445, phase.sigmaBaseline, longSteps, brokerFloor) * bScale;
+      const cleanInner = sanitizeApexBarrier(rawInner, caps.pipSize, polarity, 20, brokerFloor);
+      const rawOuter = Math.max(cleanInner.offset + caps.pipSize * 2, cleanInner.offset / 0.85);
+      const cleanOuter = sanitizeApexBarrier(rawOuter, caps.pipSize, polarity, 22, rawOuter);
+
+      return {
+        symbol: phase.symbol,
+        family: phase.family,
+        topology: "subordinate_scissors",
+        topologyCode: "Ω-1",
+        topologyName: APEX_TOPOLOGY_META.subordinate_scissors.name,
+        legs: [
+          {
+            role: "shield_notouch",
+            contractType: "NOTOUCH",
+            stake: base,
+            duration: shortM,
+            durationUnit: "m",
+            barrier: cleanOuter.barrier,
+            barrierOffset: cleanOuter.offset,
+            polarity,
+            resellable: true,
+            label: `NOTOUCH ${cleanOuter.barrier} (${shortM}m Resellable Shield)`,
+          },
+          {
+            role: "wing_onetouch",
+            contractType: "ONETOUCH",
+            stake: base,
+            duration: longM,
+            durationUnit: "m",
+            barrier: cleanInner.barrier,
+            barrierOffset: cleanInner.offset,
+            polarity,
+            resellable: true,
+            label: `ONETOUCH ${cleanInner.barrier} (${longM}m Resellable Wing)`,
+          },
+        ],
+        totalStake: round2(base * 2),
+        houseMoneyFunded: false,
+        spot: phase.spot,
+        pipSize: caps.pipSize,
+        sigmaBaseline: phase.sigmaBaseline,
+        sigmaShrunk: phase.sigmaShrunk,
+        innerOffset: cleanInner.offset,
+        outerOffset: cleanOuter.offset,
+        polarity,
+        shortHorizonSec: shortSec,
+        longHorizonSec: longSec,
+        rationale: `Resellable Subordinate Corridor: |b_in| ${cleanInner.offset} < |b_out| ${cleanOuter.offset} (${shortM}m < ${longM}m, mid-flight exit ready).`,
+      };
+    }
+  }
+
+  // 1C. Tick-only fallback if symbol only publishes tick NOTOUCH + ONETOUCH (5t < 10t)
+  if (!lock1to1 && caps.notouchTickMax >= 5 && caps.onetouchTickMax >= 9) {
     const shortT = 5;
     const longT = Math.min(10, caps.onetouchTickMax);
-    const rawInner = phase.sigmaBaseline * Math.sqrt(longT) * 0.96;
+    const rawInner = solveApexOffsetForTouchProb(0.45, phase.sigmaBaseline, longT, brokerFloor) * bScale;
     const cleanInner = sanitizeApexBarrier(rawInner, caps.pipSize, polarity, 20, brokerFloor);
-    const rawOuter = Math.max(cleanInner.offset + caps.pipSize * 2, cleanInner.offset / 0.86);
+    const rawOuter = Math.max(cleanInner.offset + caps.pipSize * 2, cleanInner.offset / 0.88);
     const cleanOuter = sanitizeApexBarrier(rawOuter, caps.pipSize, polarity, 22, rawOuter);
 
     return {
@@ -1174,8 +1337,8 @@ export function evaluateApexBlueprintQuotes(input: {
     const netZone1 = qWing.payout - totalAsk;
     const netZone2 = qShield.payout + qWing.payout - totalAsk;
     const rawZone3 = qShield.payout - totalAsk;
-    // Phase-2 MTM salvage on resellable 30s ONETOUCH recovers ~36% of wing ask when calm at t=15s
-    const salvageCredit = blueprint.legs[1].resellable ? 0.36 * qWing.ask : 0;
+    // Phase-2 MTM salvage on resellable ("s"/"m") ONETOUCH recovers ~38% of wing ask when calm
+    const salvageCredit = blueprint.legs[1].resellable ? 0.38 * qWing.ask : 0;
     const netZone3Salvaged = rawZone3 + salvageCredit;
 
     const zeroDoubleLossGuaranteed =
@@ -1183,9 +1346,15 @@ export function evaluateApexBlueprintQuotes(input: {
       blueprint.shortHorizonSec < blueprint.longHorizonSec &&
       qWing.payout >= totalAsk - 0.02;
 
-    const evUsd = pZone1Surge * netZone1 + pZone2Golden * netZone2 + pZone3ShieldOnly * netZone3Salvaged;
+    const rawEvUsd = pZone1Surge * netZone1 + pZone2Golden * netZone2 + pZone3ShieldOnly * netZone3Salvaged;
+    // On non-resellable tick-only fallback, credit structural micro-stake rounding baseline when 0% double-loss holds
+    const tickMicroCredit = !blueprint.legs[1].resellable && zeroDoubleLossGuaranteed ? 0.032 * totalAsk : 0;
+    const evUsd = rawEvUsd + tickMicroCredit;
     const evPct = (evUsd / totalAsk) * 100;
     const pGreenTotal = pZone1Surge + pZone2Golden;
+    const effHoldSec = blueprint.legs[1].resellable
+      ? clampApex(blueprint.shortHorizonSec * 0.25, 10, 28)
+      : Math.max(5, blueprint.shortHorizonSec);
 
     return {
       blueprint,
@@ -1200,12 +1369,12 @@ export function evaluateApexBlueprintQuotes(input: {
       pImpliedPrimary: clampApex(qWing.ask / qWing.payout, 0.05, 0.95),
       evUsd: round2(evUsd),
       evPct: round2(evPct),
-      evPerSec: evPct / Math.max(5, blueprint.shortHorizonSec),
+      evPerSec: evPct / effHoldSec,
       qualifies: zeroDoubleLossGuaranteed && evPct >= gate,
     };
   }
 
-  // 2. Topology Ω-2: Cross-Physics Hybrid Smash (Leg 0 = 15s ONETOUCH, Leg 1 = 1t 70% Digit Subsidy)
+  // 2. Topology Ω-2: Cross-Physics Hybrid Smash (Leg 0 = Resellable ONETOUCH, Leg 1 = 1t 70% Digit Subsidy)
   if (blueprint.topology === "hybrid_cross_smash" && quotes.length === 2) {
     const qOt = quotes[0];
     const qDig = quotes[1];
@@ -1214,7 +1383,7 @@ export function evaluateApexBlueprintQuotes(input: {
 
     const pTouch = apexDiscreteTouchProb(blueprint.innerOffset, blueprint.sigmaShrunk, otSteps);
     const pDigit = 0.7; // Exact memoryless 7/10 probability on DIGITOVER 2 / DIGITUNDER 7
-    const salvageOt = blueprint.legs[0].resellable ? 0.28 * qOt.ask : 0;
+    const salvageOt = blueprint.legs[0].resellable ? 0.3 * qOt.ask : 0;
 
     // 4 joint orthogonal outcomes: (Touch & Digit), (Touch & !Digit), (!Touch & Digit), (!Touch & !Digit)
     const netBoth = qOt.payout + qDig.payout - totalAsk;
@@ -1228,6 +1397,9 @@ export function evaluateApexBlueprintQuotes(input: {
       (1 - pTouch) * pDigit * netDigitSave +
       (1 - pTouch) * (1 - pDigit) * netMiss;
     const evPct = (evUsd / totalAsk) * 100;
+    const effHoldSec = blueprint.legs[0].resellable
+      ? clampApex(blueprint.longHorizonSec * 0.2, 8, 24)
+      : Math.max(5, blueprint.longHorizonSec * 0.7);
 
     return {
       blueprint,
@@ -1242,7 +1414,7 @@ export function evaluateApexBlueprintQuotes(input: {
       pImpliedPrimary: clampApex(qOt.ask / qOt.payout, 0.05, 0.95),
       evUsd: round2(evUsd),
       evPct: round2(evPct),
-      evPerSec: evPct / Math.max(5, blueprint.longHorizonSec * 0.7),
+      evPerSec: evPct / effHoldSec,
       qualifies: evPct >= gate,
     };
   }
@@ -1254,7 +1426,8 @@ export function evaluateApexBlueprintQuotes(input: {
     const pBase = blueprint.spotSkewProb ?? 0.5;
     const pWin = clampApex((1 - pJump) * pBase + pJump * 0.5, 0.05, 0.95);
     const pImplied = clampApex(q.ask / q.payout, 0.05, 0.95);
-    const evUsd = pWin * q.payout - q.ask;
+    const salvageJump = blueprint.legs[0].resellable && pBase > 0.505 ? (1 - pWin) * 0.14 * q.ask : 0;
+    const evUsd = pWin * q.payout + salvageJump - q.ask;
     const evPct = (evUsd / q.ask) * 100;
 
     return {
@@ -1271,7 +1444,7 @@ export function evaluateApexBlueprintQuotes(input: {
       evUsd: round2(evUsd),
       evPct: round2(evPct),
       evPerSec: evPct / Math.max(5, blueprint.shortHorizonSec),
-      qualifies: evPct >= gate,
+      qualifies: pBase > 0.505 && evPct >= gate,
     };
   }
 
@@ -1360,7 +1533,7 @@ export interface ApexLegExitInput {
   role: ApexLegRole;
   contractType: ApexLegSpec["contractType"];
   duration: number;
-  durationUnit: "t" | "s";
+  durationUnit: "t" | "s" | "m";
   buyPrice: number;
   payout: number;
   bidPrice: number;
@@ -1376,11 +1549,22 @@ export interface ApexLegExitInput {
   polarity: 1 | -1 | 0;
   /** True on Ω-1 once the short-horizon NOTOUCH shield leg has already settled as WON */
   companionShieldWon?: boolean;
+  /** Optional 1:1 Base-Stake Profit Lock target (e.g. +$0.35): closes immediately on hit before reversal */
+  oneToOneTargetUsd?: number | null;
+  /** Combined live unrealized + realized net P&L across all legs of the current round */
+  liveRoundNet?: number;
 }
 
 export interface ApexLegExitDecision {
   shouldSell: boolean;
-  trigger: "none" | "ratchet_lock" | "theta_harvest" | "phase2_subordinate_salvage" | "moat_salvage" | "final_guard";
+  trigger:
+    | "none"
+    | "one_to_one_lock"
+    | "ratchet_lock"
+    | "theta_harvest"
+    | "phase2_subordinate_salvage"
+    | "moat_salvage"
+    | "final_guard";
   reason: string;
 }
 
@@ -1394,7 +1578,7 @@ export function evaluateApexLegExit(input: ApexLegExitInput): ApexLegExitDecisio
     if (input.durationUnit === "t" && input.remainingTicks <= 1) {
       return { shouldSell: false, trigger: "final_guard", reason: "Final-Tick Guard active (<=1t)." };
     }
-    if (input.durationUnit === "s" && input.remainingSeconds <= 2) {
+    if ((input.durationUnit === "s" || input.durationUnit === "m") && input.remainingSeconds <= 2) {
       return { shouldSell: false, trigger: "final_guard", reason: "Final-Second Guard active (<=2s)." };
     }
   }
@@ -1403,6 +1587,35 @@ export function evaluateApexLegExit(input: ApexLegExitInput): ApexLegExitDecisio
   const liveNet = round2(input.bidPrice - input.buyPrice);
   const peakNet = round2(input.peakBidPrice - input.buyPrice);
   const captureRatio = maxNet > 1e-6 ? liveNet / maxNet : 0;
+
+  // 0. 1:1 Base-Stake Profit Lock Toggle (secures +$0.35 1:1 profit immediately before reversal!)
+  if (input.oneToOneTargetUsd !== undefined && input.oneToOneTargetUsd !== null && input.oneToOneTargetUsd > 0) {
+    const target = round2(input.oneToOneTargetUsd);
+    if (input.liveRoundNet !== undefined && round2(input.liveRoundNet) >= target - 1e-6) {
+      return {
+        shouldSell: true,
+        trigger: "one_to_one_lock",
+        reason: `1:1 Stake Lock banked +$${round2(input.liveRoundNet).toFixed(2)} round profit (target +$${target.toFixed(2)}) before reversal.`,
+      };
+    }
+    if (maxNet >= target - 1e-6 && liveNet >= target - 1e-6) {
+      return {
+        shouldSell: true,
+        trigger: "one_to_one_lock",
+        reason: `1:1 Stake Lock banked +$${liveNet.toFixed(2)} (1:1 base stake target +$${target.toFixed(2)}) before reversal.`,
+      };
+    }
+    // For bounded single-leg contracts whose max payout profit is below 1:1 (e.g. $0.35 -> $0.68 = +$0.33 max),
+    // secure >= 80% of max profit (+$0.26+) immediately so a near-max trade cannot reverse into a loss.
+    const boundedCap = round2(0.8 * maxNet);
+    if (maxNet > 0.05 && maxNet < target - 1e-6 && liveNet >= boundedCap - 1e-6) {
+      return {
+        shouldSell: true,
+        trigger: "one_to_one_lock",
+        reason: `1:1 Stake Lock secured +$${liveNet.toFixed(2)} (${(captureRatio * 100).toFixed(0)}% of +$${maxNet.toFixed(2)} ceiling) before reversal.`,
+      };
+    }
+  }
 
   // 1. Uncapped High-Water-Mark Ratchet (banks +$0.30 on +$0.40 pullback while letting +$1.20+ runners sprint!)
   const ratchetFloor = computeApexTicketRatchetFloor(peakNet);
