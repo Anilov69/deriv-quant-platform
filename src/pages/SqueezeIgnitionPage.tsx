@@ -40,6 +40,7 @@ import {
   computeSqueezeSessionSummary,
   computeVaultLadderAllocation,
   decimalsForPip,
+  defaultSqueezeCapabilities,
   evaluateSqueezeQuotes,
   extractSqueezeCapabilities,
   round2,
@@ -372,10 +373,10 @@ export default function SqueezeIgnitionPage({
 
   const recomputeSymbol = useCallback((symbol: string) => {
     const hist = historiesRef.current.get(symbol) ?? [];
-    const caps = capsRef.current.get(symbol);
-    const tel = analyzeSqueezeConfluence(hist, symbol, caps?.pipSize);
+    const caps = capsRef.current.get(symbol) ?? defaultSqueezeCapabilities(symbol);
+    const tel = analyzeSqueezeConfluence(hist, symbol, caps.pipSize);
     telemetryRef.current.set(symbol, tel);
-    if (!tel.ready || !caps) {
+    if (!tel.ready) {
       blueprintsRef.current.delete(symbol);
       return;
     }
@@ -483,7 +484,7 @@ export default function SqueezeIgnitionPage({
 
   // Execute Round (Auto or Manual Fire)
   const executeSqueezeRound = useCallback(
-    async (symbol: string, origin: "auto" | "manual") => {
+    async (symbol: string, origin: "auto" | "manual", snapshotBp?: SqueezeBlueprint) => {
       const session = sessionRef.current;
       if (!session || !connectedRef.current) {
         if (origin === "manual") onConnect();
@@ -497,8 +498,8 @@ export default function SqueezeIgnitionPage({
       if (execBusyRef.current || activeRoundRef.current !== null) return;
       if (origin === "auto" && Date.now() < cooldownUntilRef.current) return;
 
-      recomputeSymbol(symbol);
-      const bp = blueprintsRef.current.get(symbol);
+      if (!snapshotBp) recomputeSymbol(symbol);
+      const bp = snapshotBp ?? blueprintsRef.current.get(symbol);
       if (!bp) return;
 
       execBusyRef.current = true;
@@ -509,7 +510,8 @@ export default function SqueezeIgnitionPage({
           Date.now() - cached.fetchedAt <= 3500 &&
           cached.blueprint.weapon === bp.weapon &&
           cached.blueprint.step === bp.step &&
-          cached.blueprint.direction === bp.direction
+          cached.blueprint.direction === bp.direction &&
+          (origin === "manual" || cached.valuation.qualifies)
             ? cached
             : await priceBlueprint(bp);
 
@@ -993,7 +995,7 @@ export default function SqueezeIgnitionPage({
     };
   }, [accountId, connected, publishRows, recomputeSymbol, sessionRef]);
 
-  // Priority Confluence Quote Scanner & Brisk Autonomous Execution Loop
+  // Direct Live-Signal Atomic Auto-Exec Dispatcher & Background Quote Preview Loop
   useEffect(() => {
     if (!connected) return;
 
@@ -1004,35 +1006,38 @@ export default function SqueezeIgnitionPage({
       const warmCandidates = SQUEEZE_INTERLEAVED_SYMBOLS.filter((s) => blueprintsRef.current.has(s));
       if (warmCandidates.length === 0) return;
 
-      // When armed, prioritize quoting any symbol whose live Confluence Score >= minScore first!
-      let targetSym: string | null = null;
-      if (armedRef.current) {
-        const now = Date.now();
-        const hotUnquoted = warmCandidates
-          .filter((s) => {
-            const bp = blueprintsRef.current.get(s);
-            const c = quotesRef.current.get(s);
-            return (
-              bp &&
-              bp.signalKind !== "SCANNING" &&
-              bp.confluenceScore >= minScoreRef.current &&
-              (!c || now - c.fetchedAt > 3000)
-            );
-          })
-          .sort(
-            (a, b) =>
-              (blueprintsRef.current.get(b)?.confluenceScore ?? 0) -
-              (blueprintsRef.current.get(a)?.confluenceScore ?? 0),
+      // 1. Direct Atomic Auto-Execution: inspect ALL 10 live blueprints in memory first!
+      if (armedRef.current && Date.now() >= cooldownUntilRef.current) {
+        let bestLiveBp: SqueezeBlueprint | null = null;
+        let highestAnyBp: SqueezeBlueprint | null = null;
+        for (const s of warmCandidates) {
+          const liveBp = blueprintsRef.current.get(s);
+          if (!liveBp) continue;
+          if (!highestAnyBp || liveBp.confluenceScore > highestAnyBp.confluenceScore) {
+            highestAnyBp = liveBp;
+          }
+          if (liveBp.signalKind === "SCANNING" || liveBp.confluenceScore < minScoreRef.current) continue;
+          if (!bestLiveBp || liveBp.confluenceScore > bestLiveBp.confluenceScore) {
+            bestLiveBp = liveBp;
+          }
+        }
+
+        if (bestLiveBp) {
+          await executeSqueezeRound(bestLiveBp.symbol, "auto", bestLiveBp);
+          return;
+        }
+
+        if (highestAnyBp && activeRoundRef.current === null) {
+          setStatusBanner(
+            `AUTO-EXEC: ARMED (${warmCandidates.length}/10 ready) — top live score ${highestAnyBp.confluenceScore}/100 on ${highestAnyBp.symbol}; awaiting >= ${minScoreRef.current}/100 signal…`,
           );
-        if (hotUnquoted.length > 0) targetSym = hotUnquoted[0];
+        }
       }
 
-      if (!targetSym) {
-        const idx = quoteCursorRef.current % warmCandidates.length;
-        quoteCursorRef.current += 1;
-        targetSym = warmCandidates[idx];
-      }
-
+      // 2. Round-robin quote preview for scanner table UI
+      const idx = quoteCursorRef.current % warmCandidates.length;
+      quoteCursorRef.current += 1;
+      const targetSym = warmCandidates[idx];
       const bp = blueprintsRef.current.get(targetSym);
       if (!bp) return;
 
@@ -1042,28 +1047,6 @@ export default function SqueezeIgnitionPage({
         if (quoted) {
           quotesRef.current.set(targetSym, quoted);
           publishRows();
-        }
-
-        if (
-          armedRef.current &&
-          activeRoundRef.current === null &&
-          Date.now() >= cooldownUntilRef.current
-        ) {
-          const now = Date.now();
-          let best: CachedSqueezeQuote | null = null;
-          for (const s of warmCandidates) {
-            const liveBp = blueprintsRef.current.get(s);
-            const c = quotesRef.current.get(s);
-            if (!liveBp || !c || now - c.fetchedAt > SQUEEZE_QUOTE_TTL_MS) continue;
-            if (liveBp.signalKind === "SCANNING" || liveBp.confluenceScore < minScoreRef.current) continue;
-            if (!c.valuation.qualifies) continue;
-            if (!best || liveBp.confluenceScore > best.blueprint.confluenceScore) {
-              best = c;
-            }
-          }
-          if (best) {
-            await executeSqueezeRound(best.blueprint.symbol, "auto");
-          }
         }
       } finally {
         quoteBusyRef.current = false;
@@ -1111,7 +1094,22 @@ export default function SqueezeIgnitionPage({
     setStatusBanner(
       `AUTO-EXEC: ARMED — sniping Squeeze Ignitions & SMC Liquidity Sweeps >= ${minScore}/100 across 10 markets.`,
     );
-  }, [accountKind, armed, connected, minScore, onConnect, realOk]);
+
+    // Immediate kick if any market already has an active signal >= minScore right now!
+    if (activeRoundRef.current === null && !execBusyRef.current) {
+      let bestLiveBp: SqueezeBlueprint | null = null;
+      for (const s of SQUEEZE_INTERLEAVED_SYMBOLS) {
+        const liveBp = blueprintsRef.current.get(s);
+        if (!liveBp || liveBp.signalKind === "SCANNING" || liveBp.confluenceScore < minScoreRef.current) continue;
+        if (!bestLiveBp || liveBp.confluenceScore > bestLiveBp.confluenceScore) {
+          bestLiveBp = liveBp;
+        }
+      }
+      if (bestLiveBp) {
+        void executeSqueezeRound(bestLiveBp.symbol, "auto", bestLiveBp);
+      }
+    }
+  }, [accountKind, armed, connected, executeSqueezeRound, minScore, onConnect, realOk]);
 
   const handleResetSession = useCallback(() => {
     armedRef.current = false;

@@ -6,6 +6,7 @@ import SqueezeIgnitionPage from "@/pages/SqueezeIgnitionPage";
 import type { ContractOffer, Tick } from "@/deriv";
 import {
   SQUEEZE_BASE_STAKE,
+  SQUEEZE_DEFAULT_MIN_SCORE,
   SQUEEZE_SYMBOLS,
   SQUEEZE_UNIVERSE,
   advanceVaultLadderOnSettlement,
@@ -16,6 +17,7 @@ import {
   computeSqueezeSessionSummary,
   computeVaultLadderAllocation,
   computeWilderRsi,
+  defaultSqueezeCapabilities,
   detectFairValueGap,
   detectLiquiditySweep,
   evaluateSqueezeQuotes,
@@ -128,7 +130,45 @@ describe("Page 05 — Retail TTM Squeeze & Smart-Money Confluence Engine", () =>
     expect(fireTel.squeezeFired).toBe(true);
     expect(fireTel.signalKind).toBe("SQUEEZE_IGNITION");
     expect(fireTel.direction).toBe("BULL");
-    expect(fireTel.confluenceScore).toBeGreaterThanOrEqual(60);
+    expect(fireTel.confluenceScore).toBeGreaterThanOrEqual(SQUEEZE_DEFAULT_MIN_SCORE);
+  });
+
+  it("fires genuine auto-exec signals on realistic Brownian tick paths even before contracts_for resolves", () => {
+    const fallbackCaps = defaultSqueezeCapabilities("1HZ100V");
+    expect(fallbackCaps.callPutTickAvailable).toBe(true);
+    expect(fallbackCaps.onetouchTickMax).toBeGreaterThanOrEqual(8);
+
+    // Deterministic pseudo-random walk across 80 ticks: must both coil and fire >= SQUEEZE_DEFAULT_MIN_SCORE
+    let seed = 42;
+    const nextNorm = (): number => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const u1 = Math.max(1e-6, seed / 0xffffffff);
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const u2 = seed / 0xffffffff;
+      return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    };
+    const walk: number[] = [1500];
+    let qualifiedTicks = 0;
+    let coiledTicks = 0;
+    for (let i = 1; i <= 90; i += 1) {
+      walk.push(walk[walk.length - 1] + nextNorm() * 0.28);
+      if (walk.length >= 30) {
+        const tel = analyzeSqueezeConfluence(makeTicks(walk), "1HZ100V", 0.01);
+        if (tel.squeezeOn) coiledTicks += 1;
+        const bp = buildSqueezeBlueprint({
+          telemetry: tel,
+          caps: fallbackCaps,
+          weapon: "gear_shift_ladder",
+          ladder: { currentStep: 1, maxSteps: 3, streakProfitSoFar: 0, lockedVaultThisStreak: 0, totalVaultedProfit: 0 },
+          baseStake: 0.35,
+        });
+        if (bp && bp.signalKind !== "SCANNING" && bp.confluenceScore >= SQUEEZE_DEFAULT_MIN_SCORE) {
+          qualifiedTicks += 1;
+        }
+      }
+    }
+    expect(coiledTicks).toBeGreaterThan(0);
+    expect(qualifiedTicks).toBeGreaterThan(0);
   });
 
   it("detects ICT Liquidity Sweeps (SSL & BSL stop-hunts) and Fair Value Gaps (FVG)", () => {

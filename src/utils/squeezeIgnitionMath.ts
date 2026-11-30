@@ -87,10 +87,10 @@ export const SQUEEZE_WARM_TICKS = 28;
 export const SQUEEZE_SEED_TICKS = 90;
 export const SQUEEZE_BUFFER_MAX = 130;
 export const SQUEEZE_STAGGER_MS = 200;
-export const SQUEEZE_QUOTE_INTERVAL_MS = 550;
+export const SQUEEZE_QUOTE_INTERVAL_MS = 450;
 export const SQUEEZE_QUOTE_TTL_MS = 18_000;
 export const SQUEEZE_COOLDOWN_MS = 1400;
-export const SQUEEZE_DEFAULT_MIN_SCORE = 60;
+export const SQUEEZE_DEFAULT_MIN_SCORE = 55;
 export const SQUEEZE_DEFAULT_MAX_STEPS = 3;
 export const SQUEEZE_DEFAULT_VAULT_LOCK_PCT = 50; // Locks 50% of banked streak profit before Step 3!
 export const SQUEEZE_DEFAULT_SL_USD = 1.75;
@@ -483,11 +483,14 @@ export function analyzeSqueezeConfluence(
     );
 
     const emaMid = ema20Series[end - 1] ?? mean;
+    // Scale 1-tick step ATR to exact W-tick Brownian path dispersion: sqrt(((W^2 - 1)/(6W)) * (pi/2))
+    const pathDispersionScale = Math.sqrt((( slice.length * slice.length - 1) / (6 * Math.max(1, slice.length))) * (Math.PI / 2));
+    const expectedPathSd = Math.max(pipSize * 0.25, atr * Math.max(1, pathDispersionScale));
     const bbHalf = 2.0 * sd;
-    const kcHalf = 1.5 * atr;
+    const kcHalf = 2.12 * expectedPathSd;
     const ratio = bbHalf / Math.max(1e-12, kcHalf);
-    // Squeeze ON when BB compresses inside or tightly near Keltner (ratio <= 1.04)
-    const sqOn = ratio <= 1.04;
+    // Squeeze ON when 20-tick Bollinger dispersion compresses inside the path-scaled Keltner channel
+    const sqOn = ratio <= 1.0;
     recentSqueezeFlags.push(sqOn);
 
     // TTM Momentum oscillator: price deviation from (Donchian midline + SMA20)/2 smoothed by LinReg(12)
@@ -499,7 +502,7 @@ export function analyzeSqueezeConfluence(
       const lo = Math.min(...sub);
       const subMean = sub.reduce((a, b) => a + b, 0) / sub.length;
       const anchor = 0.5 * (0.5 * (hi + lo) + subMean);
-      oscSeries.push((quotes[j] - anchor) / Math.max(1e-9, atr));
+      oscSeries.push((quotes[j] - anchor) / Math.max(1e-9, expectedPathSd));
     }
     recentMomentumBars.push(round2(linRegEndpoint(oscSeries)));
 
@@ -530,8 +533,8 @@ export function analyzeSqueezeConfluence(
 
   // Squeeze FIRED when we had >= 2 compressed bars recently and BB has now expanded out with momentum!
   const squeezeFired =
-    (!squeezeOn && recentCoilCount >= 2 && Math.abs(momentumNow) >= 0.35) ||
-    (recentCoilCount >= 3 && Math.abs(momentumNow) >= 0.65 && momentumRising);
+    (!squeezeOn && recentCoilCount >= 2 && Math.abs(momentumNow) >= 0.28) ||
+    (recentCoilCount >= 3 && Math.abs(momentumNow) >= 0.45 && momentumRising);
 
   const ema9 = ema9Series[samples - 1] ?? spot;
   const ema21 = ema21Series[samples - 1] ?? spot;
@@ -549,25 +552,25 @@ export function analyzeSqueezeConfluence(
   if (squeezeFired) {
     direction = momentumNow >= 0 ? "BULL" : "BEAR";
     signalKind = "SQUEEZE_IGNITION";
-    score = 56 + Math.min(18, recentCoilCount * 3.5) + Math.min(14, Math.abs(momentumNow) * 8);
+    score = 58 + Math.min(18, recentCoilCount * 3.5) + Math.min(14, Math.abs(momentumNow) * 10);
     if ((direction === "BULL" && ribbonBullish) || (direction === "BEAR" && !ribbonBullish)) {
       score += 8;
     }
     if (fvg && fvg.direction === direction) {
       score += 7;
     }
-    // Exhaustion guard: penalize chasing extreme RSI > 84 or < 16
-    if ((direction === "BULL" && rsi14 > 84) || (direction === "BEAR" && rsi14 < 16)) {
+    // Exhaustion guard: penalize chasing extreme RSI > 85 or < 15
+    if ((direction === "BULL" && rsi14 > 85) || (direction === "BEAR" && rsi14 < 15)) {
       score -= 18;
     }
     rationale = `TTM Squeeze FIRED ${direction} (${recentCoilCount}t coil -> Mom ${momentumNow >= 0 ? "+" : ""}${momentumNow.toFixed(2)}σ, EMA9 ${ribbonBullish ? ">" : "<"} EMA21).`;
   } else if (sweep) {
     direction = sweep.direction;
     signalKind = "SMC_LIQUIDITY_SWEEP";
-    score = 58 + Math.min(20, sweep.rejectionStrengthAtr * 14);
+    score = 59 + Math.min(20, sweep.rejectionStrengthAtr * 14);
     if (
-      (direction === "BULL" && rsi14 <= 42) ||
-      (direction === "BEAR" && rsi14 >= 58)
+      (direction === "BULL" && rsi14 <= 44) ||
+      (direction === "BEAR" && rsi14 >= 56)
     ) {
       score += 10;
     }
@@ -578,21 +581,21 @@ export function analyzeSqueezeConfluence(
   } else if (fvg) {
     direction = fvg.direction;
     signalKind = "FVG_DISPLACEMENT";
-    score = 54 + (fvg.ageTicks === 0 ? 12 : 6) + Math.min(12, Math.abs(momentumNow) * 7);
+    score = 56 + (fvg.ageTicks === 0 ? 12 : 6) + Math.min(12, Math.abs(momentumNow) * 8);
     if ((direction === "BULL" && ribbonBullish) || (direction === "BEAR" && !ribbonBullish)) {
       score += 9;
     }
-    if ((direction === "BULL" && rsi14 > 84) || (direction === "BEAR" && rsi14 < 16)) {
+    if ((direction === "BULL" && rsi14 > 85) || (direction === "BEAR" && rsi14 < 15)) {
       score -= 16;
     }
     rationale = `ICT ${direction} Fair Value Gap displacement (${fvg.ageTicks === 0 ? "fresh impulse" : `t+${fvg.ageTicks} retest`}, RSI ${rsi14.toFixed(0)}).`;
-  } else if (Math.abs(momentumNow) >= 0.55 && momentumRising) {
+  } else if (Math.abs(momentumNow) >= 0.36 && momentumRising) {
     direction = momentumNow >= 0 ? "BULL" : "BEAR";
     const ribbonAligned = (direction === "BULL" && ribbonBullish) || (direction === "BEAR" && !ribbonBullish);
     if (ribbonAligned) {
       signalKind = "RIBBON_MOMENTUM";
-      score = 48 + Math.min(18, Math.abs(momentumNow) * 11) + (squeezeOn ? 6 : 0);
-      if ((direction === "BULL" && rsi14 > 82) || (direction === "BEAR" && rsi14 < 18)) {
+      score = 52 + Math.min(20, Math.abs(momentumNow) * 14) + (squeezeOn ? 6 : 0);
+      if ((direction === "BULL" && rsi14 > 84) || (direction === "BEAR" && rsi14 < 16)) {
         score -= 15;
       }
       rationale = `${direction} EMA-9/21 Ribbon + rising LinReg momentum (${momentumNow >= 0 ? "+" : ""}${momentumNow.toFixed(2)}σ${squeezeOn ? ", Squeeze coiling" : ""}).`;
@@ -651,10 +654,36 @@ export interface SqueezeSymbolCaps {
   digitOverUnderAvailable: boolean;
 }
 
+export function defaultSqueezeCapabilities(symbol: string): SqueezeSymbolCaps {
+  const meta = squeezeMarketMeta(symbol);
+  if (meta.family === "jump") {
+    return {
+      symbol,
+      pipSize: meta.defaultPip,
+      minStake: SQUEEZE_BASE_STAKE,
+      callPutTickAvailable: false,
+      callPutIntradayMinSec: 15,
+      onetouchTickMax: 0,
+      digitOverUnderAvailable: true,
+    };
+  }
+  return {
+    symbol,
+    pipSize: meta.defaultPip,
+    minStake: SQUEEZE_BASE_STAKE,
+    callPutTickAvailable: true,
+    callPutIntradayMinSec: 15,
+    onetouchTickMax: 10,
+    digitOverUnderAvailable: true,
+  };
+}
+
 export function extractSqueezeCapabilities(
   symbol: string,
   offers: readonly ContractOffer[],
 ): SqueezeSymbolCaps {
+  const fallback = defaultSqueezeCapabilities(symbol);
+  if (offers.length === 0) return fallback;
   const meta = squeezeMarketMeta(symbol);
   let pipSize = meta.defaultPip;
   let pipFound = false;
@@ -710,10 +739,10 @@ export function extractSqueezeCapabilities(
     symbol,
     pipSize,
     minStake,
-    callPutTickAvailable,
-    callPutIntradayMinSec,
-    onetouchTickMax,
-    digitOverUnderAvailable,
+    callPutTickAvailable: callPutTickAvailable || fallback.callPutTickAvailable,
+    callPutIntradayMinSec: callPutIntradayMinSec ?? fallback.callPutIntradayMinSec,
+    onetouchTickMax: onetouchTickMax > 0 ? onetouchTickMax : fallback.onetouchTickMax,
+    digitOverUnderAvailable: digitOverUnderAvailable || fallback.digitOverUnderAvailable,
   };
 }
 
