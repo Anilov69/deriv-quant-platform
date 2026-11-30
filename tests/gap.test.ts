@@ -75,9 +75,9 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
     expect(plan.duration).toBeGreaterThanOrEqual(5);
     expect(plan.duration).toBeLessThanOrEqual(10);
 
-    // Verify implied volatility bisection recovers known sigma on continuous NOTOUCH
+    // Verify implied volatility bisection recovers known sigma on discrete BGK NOTOUCH
     const targetSigma = plan.sigmaAnchor * 1.25;
-    const syntheticPImplied = 1 - continuousFirstPassageTouchProb(plan.barrierOffset, targetSigma, plan.horizonSteps);
+    const syntheticPImplied = 1 - discreteBgkTouchProb(plan.barrierOffset, targetSigma, plan.horizonSteps);
     const invertedSigma = invertImpliedStepSigma(plan, syntheticPImplied);
     expect(invertedSigma).toBeCloseTo(targetSigma, 2);
   });
@@ -157,7 +157,17 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
     });
     expect(afterLoss.stake).toBe(0.35);
 
-    // Positive session profit (+$1.20) unlocks Quarter-Kelly scaling bounded by realized profit & <= $0.70 cap
+    // Small positive profit (+$0.14 < +$0.70 cushion) MUST stay locked at $0.35 so one loss never flips session red
+    const tinyWin = sizeGapProtectedStake({
+      sessionNetPnl: 0.14,
+      profitScalingEnabled: true,
+      pPosterior: 0.89,
+      netMultiple: 1.4,
+    });
+    expect(tinyWin.stake).toBe(0.35);
+    expect(tinyWin.profitFundedUnlocked).toBe(false);
+
+    // Positive session profit >= +$0.70 (+$1.20) unlocks Quarter-Kelly scaling bounded by realized profit & <= $0.70 cap
     const inProfit = sizeGapProtectedStake({
       sessionNetPnl: 1.2,
       profitScalingEnabled: true,
@@ -367,7 +377,8 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
         contractCategory: "callput",
         minContractDuration: "15s",
         maxContractDuration: "365d",
-        barrier: null,
+        // Real Deriv contracts_for sends unsigned absolute spot price (e.g. "89344.51") on Rise/Fall!
+        barrier: "89344.51",
         underlyingSymbol: "JD75",
       },
       {
@@ -375,7 +386,7 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
         contractCategory: "callput",
         minContractDuration: "15s",
         maxContractDuration: "365d",
-        barrier: null,
+        barrier: "89344.51",
         underlyingSymbol: "JD75",
       },
     ]);
@@ -423,7 +434,7 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
     const calmVolDeltas = Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 13.5 : -13.2));
     const volMicro = estimateGapMicrostructure(buildTickSeries(450_000, calmVolDeltas), "1HZ25V", 20);
 
-    // Tier 0 = 8t, Tier 3 = 20s when +80.88 floor is imposed
+    // Prioritizes resellable 15s intraday NOTOUCH (Tier 0 = 15s, Tier 1 = 20s) when notouchSec is offered!
     const tier0Plan = buildGapCandidatePlan({
       micro: volMicro,
       caps: volCaps,
@@ -432,27 +443,27 @@ describe("Page 01 — S-Tier Stochastic Tri-Gap Engine", () => {
       minBarrierFloor: 80.88,
       horizonTier: 0,
     })!;
-    expect(tier0Plan.duration).toBe(8);
-    expect(tier0Plan.durationUnit).toBe("t");
+    expect(tier0Plan.duration).toBe(15);
+    expect(tier0Plan.durationUnit).toBe("s");
 
-    const tier3Plan = buildGapCandidatePlan({
+    const tier1Plan = buildGapCandidatePlan({
       micro: volMicro,
       caps: volCaps,
       stake: 0.35,
       filterMode: "surface_iv_gap",
       minBarrierFloor: 80.88,
-      horizonTier: 3,
+      horizonTier: 1,
     })!;
-    expect(tier3Plan.duration).toBe(20);
-    expect(tier3Plan.durationUnit).toBe("s");
+    expect(tier1Plan.duration).toBe(20);
+    expect(tier1Plan.durationUnit).toBe("s");
 
-    // At 20s with +80.88 barrier ($0.35 -> $0.49 Deriv continuous-reflection quote), discrete BGK + calm vol clears >= +5% EV!
-    const tier3Val = evaluateGapQuote({
-      plan: tier3Plan,
+    // At 20s resellable NOTOUCH with +80.88 barrier ($0.35 -> $0.49), BGK + mid-flight salvage clears >= +5% EV!
+    const tier1Val = evaluateGapQuote({
+      plan: tier1Plan,
       quote: { id: "nt-20s", ask: 0.35, payout: 0.49 },
       minEvPct: 5.0,
     });
-    expect(tier3Val.evPct).toBeGreaterThanOrEqual(5.0);
-    expect(tier3Val.qualifies).toBe(true);
+    expect(tier1Val.evPct).toBeGreaterThanOrEqual(5.0);
+    expect(tier1Val.qualifies).toBe(true);
   });
 });

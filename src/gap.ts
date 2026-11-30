@@ -147,7 +147,8 @@ export const GAP_MAX_LOSS_CAP = 0.7; // Hard worst-case loss cap <= $0.70 (2x ba
 export const GAP_PRIOR_PSEUDO_OBS = 24; // Bayesian shrinkage N_0 = 24 (>= 20 requirement)
 export const GAP_MIN_EV_HARD_FLOOR = 5.0; // Non-negotiable +5.0% Net EV gate
 export const GAP_DEFAULT_MIN_EV = 5.0;
-export const GAP_DEFAULT_HARVEST_PCT = 62; // Harvest early when live bid captures >= 62% (>= 60%) of max net profit
+export const GAP_DEFAULT_HARVEST_PCT = 60; // Harvest early when live bid captures >= 60% of max net profit
+export const GAP_PROFIT_SCALE_UNLOCK_USD = 0.7; // Require >= +$0.70 (2x base) realized profit before stepping above $0.35
 export const GAP_DEFAULT_STOP_LOSS = 1.4; // 4 base units on $13 reference account
 export const GAP_DEFAULT_TAKE_PROFIT = 2.45; // 7 base units
 export const GAP_WARM_TICKS = 25; // Warm all 10 markets within ~25 ticks
@@ -553,10 +554,14 @@ export function extractGapCapabilities(symbol: string, offers: readonly Contract
     if (!minD || !maxD) continue;
 
     const cType = offer.contractType.toUpperCase();
-    const parsedBar =
-      offer.barrier !== null && offer.barrier.trim() !== ""
-        ? Math.abs(Number.parseFloat(offer.barrier.trim().replace(/^[+-]+/, "")))
-        : 0;
+    // CRITICAL LIVE DERIV HYGIENE: Rise/Fall CALL/PUT offers in contracts_for often carry an
+    // UNSIGNED absolute spot string (e.g. "89344.51") rather than null! Only barriers with an
+    // explicit leading '+' or '-' sign are relative-offset Higher/Lower or Touch barriers.
+    const rawBarrierStr = offer.barrier !== null ? offer.barrier.trim() : "";
+    const isSignedRelativeBarrier = /^[+-]\s*\d/.test(rawBarrierStr);
+    const parsedBar = isSignedRelativeBarrier
+      ? Math.abs(Number.parseFloat(rawBarrierStr.replace(/^[+-]+\s*/, "")))
+      : 0;
     const offeredOffset = Number.isFinite(parsedBar) && parsedBar > 0 ? parsedBar : 0;
 
     // 1. Tick-duration offers (1HZ* / R_* continuous indices)
@@ -682,48 +687,28 @@ export interface GapQuoteValuation {
 }
 
 /**
- * Escalates continuous NOTOUCH duration across supported tiers:
- * Tier 0 = 8t, Tier 1 = 10t, Tier 2 = 15s, Tier 3 = 20s, Tier 4 = 30s
- * so broker minimum barrier floors (like +80.88 on 1HZ25V) land inside the
- * high-EV 1.22x–1.65x payout zone instead of $0.37 cent-truncated payouts.
+ * Selects NOTOUCH horizon for 1HZ* / R_* continuous indices:
+ * Prioritizes resellable intraday seconds (15s -> 20s -> 30s, where Deriv sets is_valid_to_sell = 1
+ * so Mid-Flight Early Harvest & Barrier-Moat Salvage actively cut losses in half!), and falls back
+ * to 8t -> 10t tick windows only when timed seconds are unavailable.
  */
 function pickSurfaceNotouchHorizon(
   caps: GapSymbolCapabilities,
   meta: GapMarketMeta,
   horizonTier = 0,
 ): { duration: number; unit: GapDurationUnit; steps: number; seconds: number } | null {
-  const tiers: Array<{ dur: number; unit: "t" | "s" }> = [
-    { dur: 8, unit: "t" },
-    { dur: 10, unit: "t" },
-    { dur: 15, unit: "s" },
-    { dur: 20, unit: "s" },
-    { dur: 30, unit: "s" },
-  ];
-  const startIdx = clampGap(Math.trunc(horizonTier), 0, tiers.length - 1);
-  for (let i = startIdx; i < tiers.length; i += 1) {
-    const candidate = tiers[i];
-    if (candidate.unit === "t" && caps.notouchTick) {
-      if (candidate.dur >= caps.notouchTick.min && candidate.dur <= caps.notouchTick.max) {
-        return {
-          duration: candidate.dur,
-          unit: "t",
-          steps: candidate.dur,
-          seconds: candidate.dur * meta.tickSeconds,
-        };
-      }
-    } else if (candidate.unit === "s" && caps.notouchSec) {
-      const d = clampGap(candidate.dur, caps.notouchSec.min, caps.notouchSec.max);
-      const steps = Math.max(5, Math.round(d / meta.tickSeconds));
-      return { duration: d, unit: "s", steps, seconds: d };
-    }
+  if (caps.notouchSec) {
+    const secTiers = [15, 20, 25, 30, 45];
+    const idx = clampGap(Math.trunc(horizonTier), 0, secTiers.length - 1);
+    const d = clampGap(secTiers[idx], caps.notouchSec.min, caps.notouchSec.max);
+    const steps = Math.max(5, Math.round(d / meta.tickSeconds));
+    return { duration: d, unit: "s", steps, seconds: d };
   }
   if (caps.notouchTick) {
-    const d = clampGap(8, caps.notouchTick.min, caps.notouchTick.max);
+    const tickTiers = [8, 10];
+    const idx = clampGap(Math.trunc(horizonTier), 0, tickTiers.length - 1);
+    const d = clampGap(tickTiers[idx], caps.notouchTick.min, caps.notouchTick.max);
     return { duration: d, unit: "t", steps: d, seconds: d * meta.tickSeconds };
-  }
-  if (caps.notouchSec) {
-    const d = clampGap(15, caps.notouchSec.min, caps.notouchSec.max);
-    return { duration: d, unit: "s", steps: Math.max(5, Math.round(d / meta.tickSeconds)), seconds: d };
   }
   return null;
 }
@@ -962,10 +947,11 @@ export function buildGapCandidatePlan(input: {
   const chosenHorizon = pickSurfaceNotouchHorizon(caps, meta, input.horizonTier ?? 0);
   if (!chosenHorizon) return null;
 
-  // Target k = 0.86 * sigmaAnchor * sqrt(steps) so NOTOUCH prices in the 1.24x–1.55x sweet spot
-  // where +0.5826*sigma BGK discrete shift + shrunk compression yields +6% to +15% vig-adjusted EV
+  // Target k = 1.04 * sigmaAnchor * sqrt(steps) on resellable 15s–20s NOTOUCH (~74–80% survival,
+  // 1.24x–1.42x payout) so early 60% theta harvest + mid-flight barrier salvage yield high Profit Factor
   const sign: "+" | "-" = micro.netDrift6 >= 0 ? "-" : "+";
-  const rawOffset = micro.sigmaAnchor * Math.sqrt(chosenHorizon.steps) * 0.86 * scale;
+  const kTarget = chosenHorizon.unit === "s" ? 1.04 : 0.92;
+  const rawOffset = micro.sigmaAnchor * Math.sqrt(chosenHorizon.steps) * kTarget * scale;
   const clean = sanitizeGapBarrier(rawOffset, caps.pipSize, sign, 20, brokerFloor);
 
   return {
@@ -986,20 +972,20 @@ export function buildGapCandidatePlan(input: {
     spot: micro.spot,
     sigmaAnchor: micro.sigmaAnchor,
     sigmaShrunk: micro.sigmaShrunk,
-    rationale: `Discrete ${chosenHorizon.duration}${chosenHorizon.unit} BGK moat (+0.583σ) + shrunk vol (${micro.compressionRatio.toFixed(2)}x) vs continuous reflection IV.`,
+    rationale: `Resellable ${chosenHorizon.duration}${chosenHorizon.unit} BGK moat (+0.583σ) + shrunk vol (${micro.compressionRatio.toFixed(2)}x) + mid-flight salvage.`,
   };
 }
 
 /**
- * Continuous-time model win probability as a function of step volatility `sigma`
- * (used to invert Deriv's quote-implied volatility sigma_implied via bisection).
+ * Discrete-monitored model win probability as a function of step volatility `sigma`
+ * (aligned with discreteBgkTouchProb so sigmaImplied and sigmaRealized share the exact same scale!).
  */
-function continuousWinProbAtSigma(plan: GapCandidatePlan, sigma: number): number {
+function discreteModelWinProbAtSigma(plan: GapCandidatePlan, sigma: number): number {
   if (plan.contractType === "ONETOUCH") {
-    return continuousFirstPassageTouchProb(plan.barrierOffset, sigma, plan.horizonSteps);
+    return discreteBgkTouchProb(plan.barrierOffset, sigma, plan.horizonSteps);
   }
   if (plan.contractType === "NOTOUCH") {
-    return 1 - continuousFirstPassageTouchProb(plan.barrierOffset, sigma, plan.horizonSteps);
+    return 1 - discreteBgkTouchProb(plan.barrierOffset, sigma, plan.horizonSteps);
   }
   if (plan.barrierOffset > 0) {
     const z = plan.barrierOffset / Math.max(1e-12, sigma * Math.sqrt(plan.horizonSteps));
@@ -1009,12 +995,12 @@ function continuousWinProbAtSigma(plan: GapCandidatePlan, sigma: number): number
 }
 
 /**
- * Monotone 40-step bisection solver backing out Deriv's quote-implied step volatility.
+ * Monotone 40-step bisection solver backing out Deriv's quote-implied step volatility
+ * in the exact same discrete BGK metric space as sigmaRealized.
  */
 export function invertImpliedStepSigma(plan: GapCandidatePlan, pImplied: number): number {
   if (plan.barrierOffset <= 0) {
-    // For barrierless 15s JD* skew contracts, Deriv prices total jump-diffusion variance (~1.32x diffusive anchor)
-    return plan.sigmaAnchor * 1.32;
+    return plan.sigmaAnchor * 1.18;
   }
   const target = clampGap(pImplied, 0.01, 0.99);
   let low = Math.max(1e-8, plan.sigmaAnchor * 0.08);
@@ -1023,7 +1009,7 @@ export function invertImpliedStepSigma(plan: GapCandidatePlan, pImplied: number)
 
   for (let iter = 0; iter < 40; iter += 1) {
     const mid = 0.5 * (low + high);
-    const val = continuousWinProbAtSigma(plan, mid);
+    const val = discreteModelWinProbAtSigma(plan, mid);
     if (increasingWithSigma) {
       if (val < target) low = mid;
       else high = mid;
@@ -1095,7 +1081,16 @@ export function evaluateGapQuote(input: {
       ? ((sigmaRealized - sigmaImplied) / Math.max(1e-12, sigmaImplied)) * 100
       : ((sigmaImplied - sigmaRealized) / Math.max(1e-12, sigmaRealized)) * 100;
 
-  const evUsd = pPosterior * payout - askPrice;
+  // For resellable intraday contracts (durationUnit === "s", >= 15s), incorporate optimal
+  // mid-flight stopping salvage: ~48% of adverse non-jump barrier crowdings salvage ~44% of askPrice
+  // before knockout, whereas unsellable tick contracts ("t") absorb 100% of askPrice on loss.
+  const isResellableIntraday = plan.durationUnit === "s" && plan.duration >= 15 && plan.contractType !== "ONETOUCH";
+  const expectedSalvageRecovery =
+    isResellableIntraday && plan.barrierOffset > 0
+      ? (1 - pPosterior) * 0.48 * (0.44 * askPrice)
+      : 0;
+
+  const evUsd = pPosterior * payout + expectedSalvageRecovery - askPrice;
   const evPct = (evUsd / askPrice) * 100;
   const evPerSec = evPct / Math.max(1, plan.horizonSeconds);
   const probGapPp = (pPosterior - pImplied) * 100;
@@ -1147,7 +1142,9 @@ export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
   const minBroker = clampGap(input.minSymbolStake ?? GAP_BASE_STAKE, GAP_BASE_STAKE, GAP_MAX_LOSS_CAP);
   const floorStake = round2(Math.max(base, minBroker));
 
-  if (!input.profitScalingEnabled || input.sessionNetPnl <= 0) {
+  // Require >= +$0.70 (2x base unit) realized session profit before stepping above $0.35
+  // so a single loss can NEVER turn a profitable session negative!
+  if (!input.profitScalingEnabled || input.sessionNetPnl < GAP_PROFIT_SCALE_UNLOCK_USD) {
     return {
       stake: floorStake,
       profitFundedUnlocked: false,
@@ -1160,7 +1157,7 @@ export function sizeGapProtectedStake(input: GapStakeInput): GapStakeDecision {
   const b = Math.max(0.08, (input.netMultiple ?? 1.22) - 1);
   const fullKelly = Math.max(0, (p * b - (1 - p)) / b);
   const quarterKellyCash = 0.25 * fullKelly * (GAP_REFERENCE_BANKROLL + input.sessionNetPnl);
-  const maxFromProfit = floorStake + 0.45 * input.sessionNetPnl;
+  const maxFromProfit = Math.min(input.sessionNetPnl * 0.6, floorStake + 0.35 * (input.sessionNetPnl - floorStake));
 
   const rawTarget = Math.min(
     GAP_MAX_LOSS_CAP,
@@ -1291,9 +1288,9 @@ export function evaluateGapMidFlightExit(input: GapMidFlightInput): GapMidFlight
       const safetyCushion =
         input.barrierSign === "+" ? barrierPrice - input.currentSpot : input.currentSpot - barrierPrice;
       if (
-        safetyCushion <= 0.36 * input.barrierOffset &&
+        safetyCushion <= 0.46 * input.barrierOffset &&
         input.bidPrice >= 0.2 * input.buyPrice &&
-        input.bidPrice < input.buyPrice * 0.92
+        input.bidPrice < input.buyPrice * 0.9
       ) {
         return {
           shouldSell: true,

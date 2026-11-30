@@ -288,6 +288,7 @@ export default function GapEnginePage(props: Props): ReactElement {
   const minBarrierFloorRef = useRef<Map<string, number>>(new Map());
   const barrierScaleRef = useRef<Map<string, number>>(new Map());
   const horizonTierRef = useRef<Map<string, number>>(new Map());
+  const spotOnlyJumpRef = useRef<Set<string>>(new Set());
   const notesRef = useRef<Map<string, string>>(new Map());
   const subIdsRef = useRef<Map<string, string>>(new Map());
   const streamGenRef = useRef<number>(0);
@@ -421,9 +422,14 @@ export default function GapEnginePage(props: Props): ReactElement {
         profitScalingEnabled: profitScalingRef.current,
       });
 
+      const effectiveCaps =
+        spotOnlyJumpRef.current.has(symbol) && caps.plainCallPutSec
+          ? { ...caps, notouchSec: null, barrierCallPutSec: null, onetouchSec: null }
+          : caps;
+
       const plan = buildGapCandidatePlan({
         micro,
-        caps,
+        caps: effectiveCaps,
         stake: stakeDec.stake,
         filterMode: filterModeRef.current,
         minBarrierFloor: minBarrierFloorRef.current.get(symbol),
@@ -544,6 +550,49 @@ export default function GapEnginePage(props: Props): ReactElement {
       } catch (err) {
         if (isRateLimit(err)) return null;
         const msg = err instanceof Error ? err.message : String(err);
+
+        // Self-heal JD10–JD100 if Deriv rejects any barrier on Jump indices ("Invalid barrier."):
+        // permanently switch that symbol to barrierless 15s resellable CALL/PUT and quote immediately!
+        if (basePlan.family === "jump" && /invalid barrier|barrier.*not allowed|barrier/i.test(msg)) {
+          spotOnlyJumpRef.current.add(basePlan.symbol);
+          const micro = microsRef.current.get(basePlan.symbol);
+          const rawCaps = capsRef.current.get(basePlan.symbol);
+          if (micro && rawCaps) {
+            const safePlain = rawCaps.plainCallPutSec ?? {
+              unit: "s" as const,
+              min: 15,
+              max: 300,
+              defaultBarrierOffset: 0,
+            };
+            const spotCaps: GapSymbolCapabilities = {
+              ...rawCaps,
+              notouchSec: null,
+              barrierCallPutSec: null,
+              onetouchSec: null,
+              plainCallPutSec: safePlain,
+            };
+            capsRef.current.set(basePlan.symbol, spotCaps);
+            const fallbackPlan = buildGapCandidatePlan({
+              micro,
+              caps: spotCaps,
+              stake: basePlan.stake,
+              filterMode: filterModeRef.current === "surface_iv_gap" ? "all" : filterModeRef.current,
+            });
+            if (fallbackPlan) {
+              try {
+                plansRef.current.set(basePlan.symbol, fallbackPlan);
+                result = await evaluateCandidate(fallbackPlan);
+                notesRef.current.delete(basePlan.symbol);
+              } catch (spotErr) {
+                const spotMsg = spotErr instanceof Error ? spotErr.message : String(spotErr);
+                notesRef.current.set(basePlan.symbol, spotMsg.slice(0, 72));
+                return null;
+              }
+            }
+          }
+          if (result) return result;
+        }
+
         const minHint = extractMinBarrierFromError(msg);
         if (basePlan.barrierSign !== null) {
           const raisedOffset =
@@ -1786,7 +1835,7 @@ export default function GapEnginePage(props: Props): ReactElement {
                 10-Market Volatility &amp; Jump Gap Matrix
               </h3>
               <p className="text-[11px] text-slate-400">
-                1HZ* routes 5t–10t tick barriers; JD10–JD100 strictly routes &ge;15s intraday barrier contracts.
+                1HZ* routes resellable 15s–30s (or 5t–10t) barriers; JD10–JD100 routes &ge;15s sellable intraday contracts.
               </p>
             </div>
           </div>
