@@ -11,7 +11,7 @@ import GapEnginePage from "@/pages/GapEnginePage";
 import MeshHedgePage from "@/pages/MeshHedgePage";
 import TouchStraddlePage from "@/pages/TouchStraddlePage";
 import ParoliSniperPage from "@/pages/ParoliSniperPage";
-import TimeCollarPage from "@/pages/TimeCollarPage";
+import SqueezeIgnitionPage from "@/pages/SqueezeIgnitionPage";
 import QuantDeskPage from "@/pages/QuantDeskPage";
 import PhoenixEnginePage from "@/pages/PhoenixEnginePage";
 import ChronoVaultPage from "@/pages/ChronoVaultPage";
@@ -42,7 +42,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "op7x9k";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -52,7 +52,7 @@ function readRoute(): Route {
   if (path === "mesh-hedge") return "mesh";
   if (path === "touch-straddle") return "straddle";
   if (path === "paroli-sniper") return "paroli";
-  if (path === "time-collar") return "collar";
+  if (path === "squeeze-ignition" || path === "time-collar") return "squeeze";
   if (path === "quant-desk") return "quant";
   if (path === "phoenix-engine") return "phoenix";
   if (path === "chrono-vault") return "chrono";
@@ -181,12 +181,13 @@ export default function App(): ReactElement {
   const meshContractRef = useRef<((payload: any) => void) | null>(null);
   const touchContractRef = useRef<((payload: any) => void) | null>(null);
   const paroliContractRef = useRef<((payload: any) => void) | null>(null);
-  const collarContractRef = useRef<((payload: any) => void) | null>(null);
+  const squeezeContractRef = useRef<((payload: unknown) => void) | null>(null);
   const quantContractRef = useRef<((payload: unknown) => void) | null>(null);
   const phoenixContractRef = useRef<((payload: unknown) => void) | null>(null);
   const chronoContractRef = useRef<((payload: unknown) => void) | null>(null);
   const scissorsContractRef = useRef<((payload: unknown) => void) | null>(null);
   const apexContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const squeezeNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const scissorsNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const apexNavigationGuardRef = useRef<(() => string | null) | null>(null);
@@ -198,6 +199,14 @@ export default function App(): ReactElement {
   useEffect(() => {
     const onHash = () => {
       const next = readRoute();
+      if (next !== "squeeze" && routeRef.current === "squeeze") {
+        const blocked = squeezeNavigationGuardRef.current?.() ?? null;
+        if (blocked) {
+          window.history.replaceState(null, "", "#/squeeze-ignition");
+          setNotice({ tone: "bad", text: blocked });
+          return;
+        }
+      }
       if (next !== "quant" && routeRef.current === "quant") {
         const blocked = quantNavigationGuardRef.current?.() ?? null;
         if (blocked) {
@@ -251,7 +260,7 @@ export default function App(): ReactElement {
       meshContractRef.current?.(payload);
       touchContractRef.current?.(payload);
       paroliContractRef.current?.(payload);
-      collarContractRef.current?.(payload);
+      squeezeContractRef.current?.(payload);
       quantContractRef.current?.(payload);
       phoenixContractRef.current?.(payload);
       chronoContractRef.current?.(payload);
@@ -314,8 +323,12 @@ export default function App(): ReactElement {
     paroliContractRef.current = handler;
   }, []);
 
-  const bindCollarContractListener = useCallback((handler: ((payload: any) => void) | null) => {
-    collarContractRef.current = handler;
+  const bindSqueezeContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
+    squeezeContractRef.current = handler;
+  }, []);
+
+  const bindSqueezeNavigationGuard = useCallback((handler: (() => string | null) | null) => {
+    squeezeNavigationGuardRef.current = handler;
   }, []);
 
   const bindPhoenixContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
@@ -624,8 +637,8 @@ export default function App(): ReactElement {
           <a href="#/paroli-sniper" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "paroli" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
             Paroli Sniper
           </a>
-          <a href="#/time-collar" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "collar" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
-            Time Collar
+          <a href="#/squeeze-ignition" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "squeeze" ? "bg-panel text-cyan-300 font-semibold" : "text-muted hover:text-slate-100")}>
+            Squeeze Vault
           </a>
           <a href="#/quant-desk" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "quant" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
             Quant Desk
@@ -781,8 +794,8 @@ export default function App(): ReactElement {
           onNotice={notify}
           bindContractListener={bindParoliContractListener}
         />
-      ) : route === "collar" ? (
-        <TimeCollarPage
+      ) : route === "squeeze" ? (
+        <SqueezeIgnitionPage
           sessionRef={sessionRef}
           connected={live}
           symbols={symbols}
@@ -794,7 +807,8 @@ export default function App(): ReactElement {
           onConnect={() => setAuthOpen(true)}
           onAccountChange={switchAccount}
           onNotice={notify}
-          bindContractListener={bindCollarContractListener}
+          bindContractListener={bindSqueezeContractListener}
+          bindNavigationGuard={bindSqueezeNavigationGuard}
         />
       ) : route === "quant" ? (
         <QuantDeskPage
