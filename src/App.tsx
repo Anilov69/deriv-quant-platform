@@ -16,6 +16,7 @@ import QuantDeskPage from "@/pages/QuantDeskPage";
 import PhoenixEnginePage from "@/pages/PhoenixEnginePage";
 import ChronoVaultPage from "@/pages/ChronoVaultPage";
 import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
+import ApexSymphonyPage from "@/pages/ApexSymphonyPage";
 import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
 import {
   digitsFrom,
@@ -41,7 +42,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors" | "op7x9k";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "collar" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -56,6 +57,7 @@ function readRoute(): Route {
   if (path === "phoenix-engine") return "phoenix";
   if (path === "chrono-vault") return "chrono";
   if (path === "horizon-scissors") return "scissors";
+  if (path === "apex-symphony") return "apex";
   if (path === "op-mt5-7x9k") return "op7x9k";
   return "home";
 }
@@ -184,8 +186,10 @@ export default function App(): ReactElement {
   const phoenixContractRef = useRef<((payload: unknown) => void) | null>(null);
   const chronoContractRef = useRef<((payload: unknown) => void) | null>(null);
   const scissorsContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const apexContractRef = useRef<((payload: unknown) => void) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const scissorsNavigationGuardRef = useRef<(() => string | null) | null>(null);
+  const apexNavigationGuardRef = useRef<(() => string | null) | null>(null);
 
   useEffect(() => {
     routeRef.current = route;
@@ -206,6 +210,14 @@ export default function App(): ReactElement {
         const blocked = scissorsNavigationGuardRef.current?.() ?? null;
         if (blocked) {
           window.history.replaceState(null, "", "#/horizon-scissors");
+          setNotice({ tone: "bad", text: blocked });
+          return;
+        }
+      }
+      if (next !== "apex" && routeRef.current === "apex") {
+        const blocked = apexNavigationGuardRef.current?.() ?? null;
+        if (blocked) {
+          window.history.replaceState(null, "", "#/apex-symphony");
           setNotice({ tone: "bad", text: blocked });
           return;
         }
@@ -244,6 +256,7 @@ export default function App(): ReactElement {
       phoenixContractRef.current?.(payload);
       chronoContractRef.current?.(payload);
       scissorsContractRef.current?.(payload);
+      apexContractRef.current?.(payload);
       if (routeRef.current !== "home") return;
       const next = toContract(payload);
       setPositions((previous) => {
@@ -327,6 +340,14 @@ export default function App(): ReactElement {
 
   const bindScissorsNavigationGuard = useCallback((handler: (() => string | null) | null) => {
     scissorsNavigationGuardRef.current = handler;
+  }, []);
+
+  const bindApexContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
+    apexContractRef.current = handler;
+  }, []);
+
+  const bindApexNavigationGuard = useCallback((handler: (() => string | null) | null) => {
+    apexNavigationGuardRef.current = handler;
   }, []);
 
   const switchAccount = useCallback((next: string) => {
@@ -618,6 +639,9 @@ export default function App(): ReactElement {
           <a href="#/horizon-scissors" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "scissors" ? "bg-panel text-slate-100" : "text-muted hover:text-slate-100")}>
             Horizon Scissors
           </a>
+          <a href="#/apex-symphony" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "apex" ? "bg-panel text-amber-300 font-semibold" : "text-amber-300/80 hover:text-amber-200")}>
+            Apex Engine
+          </a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
@@ -831,6 +855,21 @@ export default function App(): ReactElement {
           onNotice={notify}
           bindContractListener={bindScissorsContractListener}
           bindNavigationGuard={bindScissorsNavigationGuard}
+        />
+      ) : route === "apex" ? (
+        <ApexSymphonyPage
+          sessionRef={sessionRef}
+          connected={live}
+          accounts={accounts}
+          accountId={accountId}
+          accountKind={accountKind}
+          balance={balance}
+          currency={currency}
+          onConnect={() => setAuthOpen(true)}
+          onAccountChange={switchAccount}
+          onNotice={notify}
+          bindContractListener={bindApexContractListener}
+          bindNavigationGuard={bindApexNavigationGuard}
         />
       ) : (
         <>
