@@ -19,6 +19,8 @@ import {
   extractMeshSymbolSpec,
   formatQuote,
   lastDigit,
+  meshSymbolCooldownRemaining,
+  settleMeshSymbolRound,
   sizeMeshBaseStake,
   splitStakes,
 } from "@/utils/transitionMeshMath";
@@ -90,7 +92,7 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
     ]);
   });
 
-  it("verifies Quantum Insured Cascade ($0.35 max principal risk, +$3.53 jackpot, +$0.35 +1R cushion win)", () => {
+  it("reserves 25% of gross payout and never exceeds the 75% Stage-2 budget", () => {
     const plan = buildMeshArchitecturePlan({
       mode: "quantum_cascade",
       symbol: "1HZ100V",
@@ -99,24 +101,43 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
     });
     expect(plan.isTwoStep).toBe(true);
     expect(plan.principalAtRisk).toBe(0.35);
-    expect(plan.jackpotProbPct).toBe(4.0);
-    expect(plan.cushionSaveProbPct).toBe(24.0);
-    expect(plan.combinedProtectedPct).toBe(28.0);
-    expect(plan.projectedJackpotNet).toBe(3.53);
-    expect(plan.projectedCushionNet).toBe(0.35);
-    expect(plan.blendedVigPct).toBeLessThan(4.0);
+    // $0.85 estimated payout leaves only $0.63 after a conservative 75% cents floor,
+    // below the $0.70 minimum for both Stage-2 contracts, so the preview banks Stage 1.
+    expect(plan.step2PreviewLegs).toHaveLength(0);
+    expect(plan.jackpotProbPct).toBe(0);
+    expect(plan.cushionSaveProbPct).toBe(0);
+    expect(plan.combinedProtectedPct).toBe(40);
+    expect(plan.projectedJackpotNet).toBe(0);
+    expect(plan.projectedCushionNet).toBe(0.5);
+    expect(plan.blendedVigPct).toBe(2.86);
 
-    // Dynamic Step-2 split from actual settled Step-1 payout ($0.85 -> $0.35 MATCH + $0.50 OVER 2)
-    const step2 = buildMeshStep2Legs({
+    const belowMinimum = buildMeshStep2Legs({
       mode: "quantum_cascade",
       symbol: "1HZ100V",
       step1Payout: 0.85,
       baseStake: 0.35,
       profile,
     });
-    expect(step2.legs).toHaveLength(2);
-    expect(step2.legs[0]).toMatchObject({ contractType: "DIGITMATCH", barrier: "7", stake: 0.35 });
-    expect(step2.legs[1]).toMatchObject({ contractType: "DIGITOVER", barrier: "2", stake: 0.5 });
+    expect(belowMinimum.legs).toHaveLength(0);
+    expect(belowMinimum.allocatedBudget).toBe(0.63);
+    expect(belowMinimum.lockedProfit).toBe(0.21);
+    expect(belowMinimum.skimmedProfit).toBe(0.85);
+
+    // A larger payout funds both legs, while the combined stake stays within 75% of gross payout.
+    const funded = buildMeshStep2Legs({
+      mode: "quantum_cascade",
+      symbol: "1HZ100V",
+      step1Payout: 1.2,
+      baseStake: 0.35,
+      profile,
+    });
+    expect(funded.legs).toHaveLength(2);
+    expect(funded.legs[0]).toMatchObject({ contractType: "DIGITMATCH", barrier: "7", stake: 0.35 });
+    expect(funded.legs[1]).toMatchObject({ contractType: "DIGITOVER", barrier: "2", stake: 0.55 });
+    expect(bundleTotal(funded.legs.map((leg) => leg.stake))).toBeLessThanOrEqual(funded.allocatedBudget);
+    expect(funded.allocatedBudget).toBeLessThanOrEqual(1.2 * 0.75 + 1e-9);
+    expect(funded.lockedProfit).toBe(0.3);
+    expect(funded.skimmedProfit).toBe(0.3);
   });
 
   it("verifies Twin-Sniper Insured Net (20% 9.09x jackpot, 70% covered) and Baselines A, B, C", () => {
@@ -189,11 +210,29 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
 });
 
 describe("Zero-Martingale Principal Shield, Exact Settlement Summation & CSV Export", () => {
-  it("locks $0.35 base stake when sessionPnl <= 0 and computes exact multi-stage settled P&L", () => {
-    expect(sizeMeshBaseStake({ sessionPnl: 0, requestedBase: 0.55 })).toBe(0.35);
-    expect(sizeMeshBaseStake({ sessionPnl: -1.05, requestedBase: 0.65 })).toBe(0.35);
-    expect(sizeMeshBaseStake({ sessionPnl: 2.2, requestedBase: 0.35, profitScaling: true })).toBe(0.4);
+  it("gates stake escalation on $2.50 session profit and an immediately preceding win", () => {
+    expect(sizeMeshBaseStake({ sessionPnl: 2.49, previousRoundPnl: 0.2, requestedBase: 0.6 })).toBe(0.35);
+    expect(sizeMeshBaseStake({ sessionPnl: 3, previousRoundPnl: null, requestedBase: 0.6 })).toBe(0.35);
+    expect(sizeMeshBaseStake({ sessionPnl: 3, previousRoundPnl: -0.01, requestedBase: 0.6 })).toBe(0.35);
+    expect(sizeMeshBaseStake({ sessionPnl: 3, previousRoundPnl: 0, requestedBase: 0.6 })).toBe(0.35);
+    expect(sizeMeshBaseStake({ sessionPnl: 2.5, previousRoundPnl: 0.01, requestedBase: 0.35 })).toBe(0.4);
+    expect(sizeMeshBaseStake({ sessionPnl: 10, previousRoundPnl: 0.2, requestedBase: 0.55 })).toBe(0.55);
+    // Even an otherwise eligible increase is disabled when profit scaling is off.
+    expect(sizeMeshBaseStake({ sessionPnl: 10, previousRoundPnl: 0.2, requestedBase: 0.55, profitScaling: false })).toBe(0.35);
+  });
 
+  it("snaps the base stake back to $0.35 immediately after any losing round", () => {
+    const escalated = sizeMeshBaseStake({ sessionPnl: 3, previousRoundPnl: 0.2, requestedBase: 0.35 });
+    const afterLoss = sizeMeshBaseStake({ sessionPnl: 2.8, previousRoundPnl: -0.2, requestedBase: escalated });
+    expect(escalated).toBe(0.4);
+    expect(afterLoss).toBe(0.35);
+  });
+
+  it("keeps the session stake shield below its $0.35 floor even when a venue minimum is higher", () => {
+    expect(sizeMeshBaseStake({ sessionPnl: 0, previousRoundPnl: null, requestedBase: 0.55, minStake: 0.5 })).toBe(0.35);
+  });
+
+  it("computes exact multi-stage settled P&L", () => {
     // Quantum Cascade full jackpot settlement: Step 1 ($0.35 -> $0.85), Step 2 ($0.35->$3.18 + $0.50->$0.70)
     const jackpotSettle = computeMeshRoundSettlement({
       mode: "quantum_cascade",
@@ -219,6 +258,13 @@ describe("Zero-Martingale Principal Shield, Exact Settlement Summation & CSV Exp
     expect(cushionWin.netRoundPnl).toBe(0.35);
     expect(cushionWin.cushionSaves).toBe(1);
     expect(cushionWin.outcome).toBe("CUSHION_WIN");
+
+    const bankedStageOne = computeMeshRoundSettlement({
+      mode: "quantum_cascade",
+      step1Legs: [{ role: "door", contractType: "DIGITOVER", barrier: "5", buyPrice: 0.35, collected: 0.85 }],
+    });
+    expect(bankedStageOne.netRoundPnl).toBe(0.5);
+    expect(bankedStageOne.outcome).toBe("SKIM_PARACHUTE");
 
     const spec = extractMeshSymbolSpec("1HZ100V", [
       {
@@ -246,5 +292,37 @@ describe("Zero-Martingale Principal Shield, Exact Settlement Summation & CSV Exp
     expect(buildMesh([1, 2, 3], 3).total).toBe(3);
     expect(computeRiskPlan({ baseStake: 0.35, predictionCount: 3, splitMode: "equal", martingaleEnabled: false, multiplier: 1.6, maxLevels: 2 }).autoStopLoss).toBe(1.05);
     expect(evaluateMesh([1.01, 1.02, 1.03], 2, [3], false).center).toBe(3);
+  });
+});
+
+describe("Per-symbol Quantum Cascade cold-streak cooldown", () => {
+  it("cools a symbol for six settled rounds after four consecutive Stage-1 misses", () => {
+    let ledger = new Map<string, { consecutiveStage1Misses: number; cooldownRoundsRemaining: number }>();
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "miss");
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "miss");
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "miss");
+    expect(ledger.get("1HZ100V")?.consecutiveStage1Misses).toBe(3);
+    expect(meshSymbolCooldownRemaining(ledger, "1HZ100V")).toBe(0);
+
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "miss");
+    expect(meshSymbolCooldownRemaining(ledger, "1HZ100V")).toBe(6);
+    expect(ledger.get("1HZ100V")?.consecutiveStage1Misses).toBe(0);
+
+    for (let round = 0; round < 5; round += 1) {
+      ledger = settleMeshSymbolRound(ledger, "1HZ25V", null);
+      expect(meshSymbolCooldownRemaining(ledger, "1HZ100V")).toBe(5 - round);
+    }
+    ledger = settleMeshSymbolRound(ledger, "1HZ50V", null);
+    expect(meshSymbolCooldownRemaining(ledger, "1HZ100V")).toBe(0);
+  });
+
+  it("tracks streaks independently and clears the streak after a Stage-1 win", () => {
+    let ledger = new Map<string, { consecutiveStage1Misses: number; cooldownRoundsRemaining: number }>();
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "miss");
+    ledger = settleMeshSymbolRound(ledger, "1HZ25V", "miss");
+    ledger = settleMeshSymbolRound(ledger, "1HZ100V", "win");
+
+    expect(ledger.get("1HZ100V")?.consecutiveStage1Misses).toBe(0);
+    expect(ledger.get("1HZ25V")?.consecutiveStage1Misses).toBe(1);
   });
 });

@@ -10,10 +10,10 @@
  *   1) Vig Compression: blending 9.09x DIGITMATCH (~9.14% vig) with 1.40x DIGITOVER 2 /
  *      DIGITUNDER 7 (~2.0% vig) and 2.43x DIGITOVER 5 / DIGITUNDER 4 (~2.8% vig), cutting
  *      blended house vig down to 3.88%–4.38% (less than half of naked DIGITMATCH).
- *   2) Asymmetric House-Money Subordination (Quantum Insured Cascade): risking only $0.35 of
- *      core principal on a 40% Step-1 door-opener ($0.35 -> $0.85), then deploying 100% house
- *      money into $0.35 DIGITMATCH + $0.50 70%-Cushion—yielding a 28.0% net-green sequence
- *      rate (+$0.35 on cushion saves, +$3.53 / +1,008% ROI on jackpots) on <= $0.35 risk!
+ *   2) Asymmetric House-Money Subordination (Quantum Insured Cascade): Stage 1 is capped at
+ *      $0.35 until session profit and the prior round both clear their gates. Reserve 25% of gross
+ *      Stage-1 payout and cap Stage-2 spend at 75%, skipping the two-leg hedge if venue minimums
+ *      cannot be met without crossing that cap.
  */
 import type { ContractOffer } from "@/deriv";
 
@@ -397,6 +397,10 @@ export const MESH_DEFAULT_DROUGHT_THRESHOLD = 10;
 export const MESH_AUTO_SL = 2.45;
 export const MESH_AUTO_TP = 2.8;
 export const MESH_COOLDOWN_MS = 1800;
+export const MESH_ESCALATION_PNL_THRESHOLD = 2.5;
+export const MESH_STAGE1_MISS_LIMIT = 4;
+export const MESH_SYMBOL_COOLDOWN_ROUNDS = 6;
+export const MESH_CASCADE_STEP2_SHARE = 0.75;
 
 // Exact Deriv 1-tick payout multiples on $0.35-$0.70 micro-stakes (used ONLY for pre-fire preview;
 // actual settled netRoundPnl is computed 100% from Deriv's proposal_open_contract payouts!)
@@ -453,11 +457,11 @@ export const MESH_MODE_CATALOG: readonly MeshModeInfo[] = [
     id: "quantum_cascade",
     name: "Quantum Insured Cascade (Flagship Invention)",
     shortName: "Quantum Insured Cascade",
-    badge: "$0.35 Max Risk · 28% Net Green · +1,008% Jackpot",
+    badge: "$0.35 Stage-1 Cap · 25% Gross Payout Reserved · 75% Step-2 Limit",
     isTwoStep: true,
-    blendedVigPct: 3.88,
+    blendedVigPct: 2.86,
     summary:
-      "Step 1 risks $0.35 on 40% OVER 5 / UNDER 4 ($0.85 payout). Step 2 deploys 100% house money into $0.35 DIGITMATCH + $0.50 70%-Cushion: Cushion saves pay +$0.35 (+1R net win!) and Match hits pay +$3.53 (+1,008% ROI).",
+      "Stage 1 risks $0.35 on a 40% OVER 5 / UNDER 4 door. Reserve 25% of any gross payout and cap Stage 2 at the remaining 75%; the standard $0.85 payout yields only $0.63 after cent-flooring, below the $0.70 minimum for both legs, so Stage 2 is skipped until both contract minimums fit.",
   },
   {
     id: "twin_insured_net",
@@ -597,22 +601,72 @@ export function extractMeshSymbolSpec(symbol: string, offers: readonly ContractO
 }
 
 /**
- * Zero-Martingale Micro-Bankroll Sizer ($13.00 Account Protection):
- * - Locks node base stake strictly at $0.35 (minStake) whenever sessionPnl <= 0.
- * - Optional house-profit step-up unlocks ONLY when sessionPnl >= +$1.05.
+ * Anti-escalation principal shield: the $0.35 base is fixed unless cumulative P&L is at
+ * least $2.50 and the immediately preceding settled round was profitable. A loss relocks it.
  */
 export function sizeMeshBaseStake(input: {
   sessionPnl: number;
+  previousRoundPnl?: number | null;
   requestedBase: number;
   minStake?: number;
   profitScaling?: boolean;
 }): number {
-  const floor = round2(Math.max(MIN_STAKE, input.minStake ?? MIN_STAKE));
-  const cleanReq = round2(clamp(input.requestedBase, floor, 0.7));
-  if (input.sessionPnl <= 0) return floor;
-  if (!input.profitScaling || input.sessionPnl < 1.05) return cleanReq;
+  const venueFloor = round2(Math.max(MIN_STAKE, input.minStake ?? MIN_STAKE));
+  const escalationAllowed =
+    input.sessionPnl >= MESH_ESCALATION_PNL_THRESHOLD &&
+    Number.isFinite(input.previousRoundPnl) &&
+    (input.previousRoundPnl ?? 0) > 0 &&
+    input.profitScaling !== false;
+
+  // The principal floor is always exactly $0.35. Callers must skip a symbol whose venue
+  // minimum exceeds this amount rather than silently breaching the shield.
+  if (!escalationAllowed) return MIN_STAKE;
+
+  const cleanReq = round2(clamp(input.requestedBase, venueFloor, 0.7));
   const bonus = Math.floor(input.sessionPnl / 2.1) * 0.05;
-  return round2(clamp(cleanReq + bonus, floor, 0.55));
+  return round2(clamp(cleanReq + bonus, venueFloor, 0.55));
+}
+
+export interface MeshSymbolRoundState {
+  consecutiveStage1Misses: number;
+  cooldownRoundsRemaining: number;
+}
+
+export type MeshSymbolRoundLedger = ReadonlyMap<string, MeshSymbolRoundState>;
+
+/** Advance global cooldowns once per settled round and update this symbol's Stage-1 streak. */
+export function settleMeshSymbolRound(
+  ledger: MeshSymbolRoundLedger,
+  symbol: string,
+  stage1Result: "miss" | "win" | null,
+  missLimit = MESH_STAGE1_MISS_LIMIT,
+  cooldownRounds = MESH_SYMBOL_COOLDOWN_ROUNDS,
+): Map<string, MeshSymbolRoundState> {
+  const next = new Map<string, MeshSymbolRoundState>();
+  for (const [key, state] of ledger) {
+    next.set(key, {
+      ...state,
+      cooldownRoundsRemaining: Math.max(0, state.cooldownRoundsRemaining - 1),
+    });
+  }
+
+  const current = next.get(symbol) ?? { consecutiveStage1Misses: 0, cooldownRoundsRemaining: 0 };
+  if (stage1Result === "miss") {
+    const misses = current.consecutiveStage1Misses + 1;
+    next.set(
+      symbol,
+      misses >= missLimit
+        ? { consecutiveStage1Misses: 0, cooldownRoundsRemaining: cooldownRounds }
+        : { ...current, consecutiveStage1Misses: misses },
+    );
+  } else if (stage1Result === "win") {
+    next.set(symbol, { ...current, consecutiveStage1Misses: 0 });
+  }
+  return next;
+}
+
+export function meshSymbolCooldownRemaining(ledger: MeshSymbolRoundLedger, symbol: string): number {
+  return ledger.get(symbol)?.cooldownRoundsRemaining ?? 0;
 }
 
 export function contractCoversDigit(contract: MeshDigitContract, barrier: string | null, digit: number): boolean {
@@ -912,10 +966,14 @@ export function buildMeshArchitecturePlan(input: {
   let combinedProtectedPct = 0;
 
   if (input.mode === "quantum_cascade") {
-    // P(Step 1 = 40%) * P(Step 2 Match = 10%) = 4.0% Jackpot; P(Step 1 = 40%) * P(Step 2 Shield = 60%) = 24.0% +1R Win!
-    jackpotProbPct = 4.0;
-    cushionSaveProbPct = 24.0;
-    combinedProtectedPct = 28.0;
+    if (step2PreviewLegs.length === 2) {
+      jackpotProbPct = 4.0;
+      cushionSaveProbPct = 24.0;
+      combinedProtectedPct = 28.0;
+    } else {
+      // A 40% Step-1 win still banks its payout, but no two-leg hedge is quoted below min stake.
+      combinedProtectedPct = 40.0;
+    }
   } else if (input.mode === "house_money_3x") {
     // P(Step 1 = 30%) * P(Step 2 3xMatch = 30%) = 9.0% Jackpot; 21.0% Skim Parachute
     jackpotProbPct = 9.0;
@@ -935,7 +993,7 @@ export function buildMeshArchitecturePlan(input: {
   const projectedCushionNet =
     shieldOnlyPayoffs.length > 0
       ? shieldOnlyPayoffs[0]
-      : input.mode === "house_money_3x"
+      : input.mode === "house_money_3x" || (input.mode === "quantum_cascade" && step2PreviewLegs.length === 0)
         ? round2(skimmedHouseMoney - unit)
         : -principalAtRisk;
   const projectedMissNet = -principalAtRisk;
@@ -959,7 +1017,10 @@ export function buildMeshArchitecturePlan(input: {
     projectedJackpotNet,
     projectedCushionNet,
     projectedMissNet,
-    blendedVigPct: modeInfo.blendedVigPct,
+    blendedVigPct:
+      input.mode === "quantum_cascade" && step2PreviewLegs.length === 0
+        ? 2.86
+        : modeInfo.blendedVigPct,
   };
 }
 
@@ -967,6 +1028,16 @@ export function buildMeshArchitecturePlan(input: {
  * Dynamically sizes Step-2 House-Money legs strictly from the ACTUAL settled Step-1 payout
  * (`Number(step1Contract.payout)`), ensuring Step-2 total stake never exceeds Step-1 winnings!
  */
+export interface MeshStep2Plan {
+  legs: PlannedMeshLeg[];
+  /** Step-1 payout left unspent after all Step-2 buys. */
+  skimmedProfit: number;
+  /** Maximum Step-2 stake budget; Quantum Cascade caps this at 75% of gross payout. */
+  allocatedBudget: number;
+  /** Quantum Cascade's 25% gross-payout reserve; zero for other modes. */
+  lockedProfit: number;
+}
+
 export function buildMeshStep2Legs(input: {
   mode: MeshModeId;
   symbol: string;
@@ -974,67 +1045,57 @@ export function buildMeshStep2Legs(input: {
   baseStake: number;
   minStake?: number;
   profile: DigitDroughtProfile;
-}): { legs: PlannedMeshLeg[]; skimmedProfit: number } {
+}): MeshStep2Plan {
   const minS = round2(Math.max(MIN_STAKE, input.minStake ?? MIN_STAKE));
   const bank = round2(Math.max(0, input.step1Payout));
   const [d1, d2, d3] = input.profile.top3DroughtDigits;
 
   if (input.mode === "quantum_cascade") {
-    // Split e.g. $0.85 into $0.35 DIGITMATCH d1 + $0.50 70%-Cushion wrapping d1
-    const matchStake = round2(Math.max(minS, Math.min(input.baseStake, bank - minS)));
-    const remForShield = round2(bank - matchStake);
-    if (bank >= minS * 2 && remForShield >= minS) {
-      const cushion = selectOptimal70Cushion(d1, input.profile);
-      const legs: PlannedMeshLeg[] = [
-        {
-          role: "sniper",
-          symbol: input.symbol,
-          contractType: "DIGITMATCH",
-          barrier: String(d1),
-          duration: 1,
-          durationUnit: "t",
-          stake: matchStake,
-          estimatedPayout: floorCents(matchStake * DERIV_MATCH_MULT),
-          label: "MATCH " + d1,
-        },
-        {
-          role: "cushion",
-          symbol: input.symbol,
-          contractType: cushion.contractType,
-          barrier: cushion.barrier,
-          duration: 1,
-          durationUnit: "t",
-          stake: remForShield,
-          estimatedPayout: floorCents(remForShield * DERIV_OVER2_MULT),
-          label: (cushion.contractType === "DIGITOVER" ? "OVER " : "UNDER ") + cushion.barrier + " Shield",
-        },
-      ];
-      return { legs, skimmedProfit: round2(Math.max(0, bank - matchStake - remForShield)) };
+    const allocatedBudget = floorCents(bank * MESH_CASCADE_STEP2_SHARE);
+    const lockedProfit = round2(bank * (1 - MESH_CASCADE_STEP2_SHARE));
+    // Do not violate Deriv's per-contract minimum to force a split: if the 75% budget
+    // cannot fund both legs, retain the entire payout and leave Step 2 unexecuted.
+    if (allocatedBudget < minS * 2) {
+      return { legs: [], skimmedProfit: bank, allocatedBudget, lockedProfit };
     }
-    if (bank >= minS) {
-      return {
-        legs: [
-          {
-            role: "sniper",
-            symbol: input.symbol,
-            contractType: "DIGITMATCH",
-            barrier: String(d1),
-            duration: 1,
-            durationUnit: "t",
-            stake: minS,
-            estimatedPayout: floorCents(minS * DERIV_MATCH_MULT),
-            label: "MATCH " + d1,
-          },
-        ],
-        skimmedProfit: round2(bank - minS),
-      };
+
+    const matchStake = round2(Math.max(minS, Math.min(input.baseStake, allocatedBudget - minS)));
+    const remForShield = round2(allocatedBudget - matchStake);
+    if (remForShield < minS) {
+      return { legs: [], skimmedProfit: bank, allocatedBudget, lockedProfit };
     }
-    return { legs: [], skimmedProfit: bank };
+
+    const cushion = selectOptimal70Cushion(d1, input.profile);
+    const legs: PlannedMeshLeg[] = [
+      {
+        role: "sniper",
+        symbol: input.symbol,
+        contractType: "DIGITMATCH",
+        barrier: String(d1),
+        duration: 1,
+        durationUnit: "t",
+        stake: matchStake,
+        estimatedPayout: floorCents(matchStake * DERIV_MATCH_MULT),
+        label: "MATCH " + d1,
+      },
+      {
+        role: "cushion",
+        symbol: input.symbol,
+        contractType: cushion.contractType,
+        barrier: cushion.barrier,
+        duration: 1,
+        durationUnit: "t",
+        stake: remForShield,
+        estimatedPayout: floorCents(remForShield * DERIV_OVER2_MULT),
+        label: (cushion.contractType === "DIGITOVER" ? "OVER " : "UNDER ") + cushion.barrier + " Shield",
+      },
+    ];
+    return { legs, skimmedProfit: round2(bank - allocatedBudget), allocatedBudget, lockedProfit };
   }
 
   // Baseline C (house_money_3x): Split e.g. $1.12 into 3x $0.35 DIGITMATCH ($1.05) + $0.07 skimmed profit
   const maxNodes = Math.min(3, Math.floor((bank + 1e-9) / minS));
-  if (maxNodes <= 0) return { legs: [], skimmedProfit: bank };
+  if (maxNodes <= 0) return { legs: [], skimmedProfit: bank, allocatedBudget: bank, lockedProfit: 0 };
   const perNode = round2(
     Math.max(minS, Math.min(input.baseStake, floorCents(bank / maxNodes))),
   );
@@ -1051,7 +1112,7 @@ export function buildMeshStep2Legs(input: {
     label: "MATCH " + d,
   }));
   const used = bundleTotal(legs.map((l) => l.stake));
-  return { legs, skimmedProfit: round2(Math.max(0, bank - used)) };
+  return { legs, skimmedProfit: round2(Math.max(0, bank - used)), allocatedBudget: bank, lockedProfit: 0 };
 }
 
 export interface SettledMeshLeg {
@@ -1111,7 +1172,10 @@ export function computeMeshRoundSettlement(input: {
     outcome = "CUSHION_WIN";
   } else if (cushionWon) {
     outcome = "CUSHION_SAVE";
-  } else if (s2.length > 0 && s1Col > s2Buy + 0.005) {
+  } else if (
+    (s2.length > 0 && s1Col > s2Buy + 0.005) ||
+    (getMeshModeInfo(input.mode).isTwoStep && s2.length === 0 && s1Col > s1Buy + 0.01)
+  ) {
     outcome = "SKIM_PARACHUTE";
   } else if (getMeshModeInfo(input.mode).isTwoStep && s2.length === 0) {
     outcome = "STEP1_MISS";

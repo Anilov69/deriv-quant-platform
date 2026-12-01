@@ -3,9 +3,8 @@
  *
  * Redesigned around Deriv's 9.09x DIGITMATCH payout surface across the 5 continuous
  * 1-second Volatility feeds (1HZ10V, 1HZ25V, 1HZ50V, 1HZ75V, 1HZ100V), featuring:
- * - Quantum Insured Cascade (Flagship Invention: $0.35 max principal risk, 40% Step-1 door,
- *   100% house-money Step-2 $0.35 DIGITMATCH + $0.50 70%-Cushion -> 28% net green rate,
- *   +$0.35 on cushion saves, +$3.53 / +1,008% ROI on jackpots, 3.88% blended vig).
+ * - Quantum Insured Cascade: $0.35 Stage-1 shield, 25% of gross Stage-1 payout reserved,
+ *   with at most the remaining 75% allocated across Stage-2 MATCH and 70%-Cushion legs.
  * - Twin-Sniper Insured Net (20% 9.09x jackpot rate + 50% shield recovery = 70% covered).
  * - Baselines A, B, and C preserved with full live quoteBundle pricing & settlement audit.
  */
@@ -37,7 +36,9 @@ import {
   formatQuote,
   getMeshModeInfo,
   lastDigit,
+  meshSymbolCooldownRemaining,
   round2,
+  settleMeshSymbolRound,
   sizeMeshBaseStake,
 } from "@/utils/transitionMeshMath";
 import type {
@@ -204,6 +205,8 @@ export default function MeshHedgePage({
   const staggerTimersRef = useRef<number[]>([]);
   const streamGenRef = useRef(0);
   const lastSymbolTradedRef = useRef<Mesh1HzSymbol | null>(null);
+  const symbolRoundLedgerRef = useRef(new Map<string, { consecutiveStage1Misses: number; cooldownRoundsRemaining: number }>());
+  const previousRoundPnlRef = useRef<number | null>(null);
 
   // Session Performance Counters
   const pnlRef = useRef(0);
@@ -241,6 +244,8 @@ export default function MeshHedgePage({
   const [activeRound, setActiveRound] = useState<ActiveMeshRound | null>(null);
   const [audit, setAudit] = useState<MeshAuditRow[]>([]);
   const [pnl, setPnl] = useState(0);
+  const [previousRoundPnl, setPreviousRoundPnl] = useState<number | null>(null);
+  const [symbolRoundLedger, setSymbolRoundLedger] = useState(symbolRoundLedgerRef.current);
   const [totalShots, setTotalShots] = useState(0);
   const [jackpotHits, setJackpotHits] = useState(0);
   const [cushionSaves, setCushionSaves] = useState(0);
@@ -408,7 +413,11 @@ export default function MeshHedgePage({
   }, [sessionRef]);
 
   const quoteAndBuyMeshStage = useCallback(
-    async (planned: readonly PlannedMeshLeg[], stage: 1 | 2): Promise<LiveOpenLeg[]> => {
+    async (
+      planned: readonly PlannedMeshLeg[],
+      stage: 1 | 2,
+      maxTotalAsk?: number,
+    ): Promise<LiveOpenLeg[]> => {
       const session = sessionRef.current;
       if (!session || planned.length === 0) return [];
       const acctCurrency = currencyRef.current || "USD";
@@ -433,6 +442,16 @@ export default function MeshHedgePage({
       });
 
       const quotes: Quote[] = await session.quoteBundle(requests);
+      if (maxTotalAsk !== undefined) {
+        const quotedTotal = quotes.reduce((sum, quote) => sum + quote.ask, 0);
+        if (
+          quotes.some((quote) => !Number.isFinite(quote.ask) || quote.ask < 0) ||
+          !Number.isFinite(quotedTotal) ||
+          quotedTotal > maxTotalAsk + 1e-9
+        ) {
+          throw new Error("Quoted Step-2 cost exceeds the reserved 75% payout budget.");
+        }
+      }
       const buyResults = await Promise.allSettled(quotes.map((q) => session.buy(q.id, q.ask)));
 
       const opened: LiveOpenLeg[] = [];
@@ -507,6 +526,21 @@ export default function MeshHedgePage({
         step1Legs: round.step1Legs.map(toSettled),
         step2Legs: round.step2Legs.map(toSettled),
       });
+      const stage1Cost = round2(round.step1Legs.reduce((sum, leg) => sum + leg.buyPrice, 0));
+      const stage1Collected = round2(round.step1Legs.reduce((sum, leg) => sum + leg.collected, 0));
+      const stage1Result =
+        round.mode === "quantum_cascade"
+          ? stage1Collected > stage1Cost + 0.01
+            ? "win"
+            : "miss"
+          : null;
+      const nextSymbolRoundLedger = settleMeshSymbolRound(
+        symbolRoundLedgerRef.current,
+        round.symbol,
+        stage1Result,
+      );
+      symbolRoundLedgerRef.current = nextSymbolRoundLedger;
+      setSymbolRoundLedger(nextSymbolRoundLedger);
 
       const modeInfo = getMeshModeInfo(round.mode);
       const allExecutedLegs = [...round.step1Legs, ...round.step2Legs];
@@ -540,6 +574,8 @@ export default function MeshHedgePage({
       const nextPnl = round2(pnlRef.current + summary.netRoundPnl);
       pnlRef.current = nextPnl;
       setPnl(nextPnl);
+      previousRoundPnlRef.current = summary.netRoundPnl;
+      setPreviousRoundPnl(summary.netRoundPnl);
 
       totalShotsRef.current += 1;
       setTotalShots(totalShotsRef.current);
@@ -615,6 +651,7 @@ export default function MeshHedgePage({
       const minS = spec?.minStake ?? MIN_STAKE;
       const unitStake = sizeMeshBaseStake({
         sessionPnl: pnlRef.current,
+        previousRoundPnl: previousRoundPnlRef.current,
         requestedBase: baseStakeRef.current,
         minStake: minS,
         profitScaling: profitScalingRef.current,
@@ -631,20 +668,37 @@ export default function MeshHedgePage({
 
       if (step2Plan.legs.length === 0) {
         round.transitioningStep2 = false;
+        if (round.mode === "quantum_cascade") {
+          setPhase(
+            "STEP 1 WON $" + actualStep1Payout.toFixed(2) + " — locked $" +
+              step2Plan.lockedProfit.toFixed(2) + " (25%); Step 2 skipped because the 75% budget is below the two-leg minimum.",
+          );
+        }
         finalizeMeshRound(round);
         return;
       }
 
       setPhase(
-        "STEP 1 WON $" +
-          actualStep1Payout.toFixed(2) +
-          " → deploying 100% House-Money Step-2 Mesh (" +
-          step2Plan.legs.map((l) => l.label).join(" + ") +
-          ")…",
+        round.mode === "quantum_cascade"
+          ? "STEP 1 WON $" +
+            actualStep1Payout.toFixed(2) +
+            " → locked $" +
+            step2Plan.lockedProfit.toFixed(2) +
+            " (25%); Step-2 spend capped at $" +
+            step2Plan.allocatedBudget.toFixed(2) + " (" + step2Plan.legs.map((l) => l.label).join(" + ") + ")…"
+          : "STEP 1 WON $" +
+            actualStep1Payout.toFixed(2) +
+            " → deploying house-money Step-2 Mesh (" +
+            step2Plan.legs.map((l) => l.label).join(" + ") +
+            ")…",
       );
 
       try {
-        const openedStep2 = await quoteAndBuyMeshStage(step2Plan.legs, 2);
+        const openedStep2 = await quoteAndBuyMeshStage(
+          step2Plan.legs,
+          2,
+          round.mode === "quantum_cascade" ? step2Plan.allocatedBudget : undefined,
+        );
         round.stage = 2;
         round.step2Legs = openedStep2;
         round.transitioningStep2 = false;
@@ -785,12 +839,30 @@ export default function MeshHedgePage({
 
       const spec = specsRef.current.get(targetSymbol);
       const minS = spec?.minStake ?? MIN_STAKE;
+      if (meshSymbolCooldownRemaining(symbolRoundLedgerRef.current, targetSymbol) > 0) {
+        if (origin === "manual") {
+          onNotice(
+            targetSymbol + " is on a " + meshSymbolCooldownRemaining(symbolRoundLedgerRef.current, targetSymbol) + "-round Stage-1 cooldown.",
+            "bad",
+          );
+        }
+        return;
+      }
+
       const unitStake = sizeMeshBaseStake({
         sessionPnl: pnlRef.current,
+        previousRoundPnl: previousRoundPnlRef.current,
         requestedBase: baseStakeRef.current,
         minStake: minS,
         profitScaling: profitScalingRef.current,
       });
+      if (unitStake + 1e-9 < minS) {
+        setPhase(targetSymbol + " skipped — venue minimum exceeds the $" + unitStake.toFixed(2) + " Principal Shield.");
+        if (origin === "manual") {
+          onNotice(targetSymbol + " requires a minimum stake above the protected base amount.", "bad");
+        }
+        return;
+      }
 
       const plan = buildMeshArchitecturePlan({
         mode: meshModeRef.current,
@@ -890,16 +962,36 @@ export default function MeshHedgePage({
       const q = historiesRef.current.get(sel) ?? [];
       const p = computeDigitDroughtProfile(q, decimalsFor(sel));
       if (!p.ready || p.maxDrought < droughtThresholdRef.current) return null;
+      if (meshSymbolCooldownRemaining(symbolRoundLedgerRef.current, sel) > 0) return null;
+      const minStake = specsRef.current.get(sel)?.minStake ?? MIN_STAKE;
+      const stake = sizeMeshBaseStake({
+        sessionPnl: pnlRef.current,
+        previousRoundPnl: previousRoundPnlRef.current,
+        requestedBase: baseStakeRef.current,
+        minStake,
+        profitScaling: profitScalingRef.current,
+      });
+      if (stake + 1e-9 < minStake) return null;
       return sel;
     }
 
     const candidates: Array<{ sym: Mesh1HzSymbol; score: number }> = [];
     for (const sym of MESH_1HZ_SYMBOLS) {
+      if (meshSymbolCooldownRemaining(symbolRoundLedgerRef.current, sym) > 0) continue;
       const q = historiesRef.current.get(sym) ?? [];
       const p = computeDigitDroughtProfile(q, decimalsFor(sym));
       if (!p.ready) continue;
       if (p.maxDrought < droughtThresholdRef.current) continue;
-      // Rotate naturally across the 5 1HZ feeds when drought scores are close
+      const minStake = specsRef.current.get(sym)?.minStake ?? MIN_STAKE;
+      const stake = sizeMeshBaseStake({
+        sessionPnl: pnlRef.current,
+        previousRoundPnl: previousRoundPnlRef.current,
+        requestedBase: baseStakeRef.current,
+        minStake,
+        profitScaling: profitScalingRef.current,
+      });
+      if (stake + 1e-9 < minStake) continue;
+      // Rotate naturally across the active 1HZ feeds when drought scores are close
       const repeatPenalty = lastSymbolTradedRef.current === sym ? 3.5 : 0;
       const score = p.maxDrought * 0.65 + p.top3MeanDrought * 0.35 - repeatPenalty;
       candidates.push({ sym, score });
@@ -1072,6 +1164,10 @@ export default function MeshHedgePage({
     pausedRef.current = false;
     setPaused(false);
     pnlRef.current = 0;
+    previousRoundPnlRef.current = null;
+    setPreviousRoundPnl(null);
+    symbolRoundLedgerRef.current = new Map();
+    setSymbolRoundLedger(symbolRoundLedgerRef.current);
     totalShotsRef.current = 0;
     jackpotHitsRef.current = 0;
     cushionSavesRef.current = 0;
@@ -1117,11 +1213,12 @@ export default function MeshHedgePage({
     const spec = specsRef.current.get(activeDisplaySymbol);
     return sizeMeshBaseStake({
       sessionPnl: pnl,
+      previousRoundPnl,
       requestedBase: baseStake,
       minStake: spec?.minStake ?? MIN_STAKE,
       profitScaling,
     });
-  }, [activeDisplaySymbol, baseStake, pnl, profitScaling]);
+  }, [activeDisplaySymbol, baseStake, pnl, previousRoundPnl, profitScaling]);
 
   const previewPlan = useMemo(
     () =>
@@ -1306,7 +1403,7 @@ export default function MeshHedgePage({
                     5-Feed 1HZ* Multi-Symbol Drought &amp; Node Scanner
                   </h2>
                   <p className="text-[10px] text-muted">
-                    Staggered {MESH_STAGGER_MS}ms init. Tap any feed to inspect its 10-digit coverage or fire directly.
+                    Staggered {MESH_STAGGER_MS}ms init. Four Stage-1 misses cool that symbol for six settled rounds; AUTO rotates to other eligible feeds.
                   </p>
                 </div>
                 <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[9px] text-muted">
@@ -1318,6 +1415,8 @@ export default function MeshHedgePage({
                 {feeds.map((f) => {
                   const isFocused = activeDisplaySymbol === f.symbol;
                   const [d1, d2, d3] = f.profile.top3DroughtDigits;
+                  const cooldownRounds = meshSymbolCooldownRemaining(symbolRoundLedger, f.symbol);
+                  const isCoolingSymbol = cooldownRounds > 0;
                   const meetsGate = f.profile.ready && f.profile.maxDrought >= droughtThreshold;
                   return (
                     <div
@@ -1335,12 +1434,18 @@ export default function MeshHedgePage({
                         <span
                           className={
                             "rounded px-1.5 py-0.5 font-mono text-[8px] font-semibold " +
-                            (meetsGate
-                              ? "bg-emerald-400/20 text-emerald-300"
-                              : "bg-slate-800 text-muted")
+                            (isCoolingSymbol
+                              ? "bg-rose-400/20 text-rose-300"
+                              : meetsGate
+                                ? "bg-emerald-400/20 text-emerald-300"
+                                : "bg-slate-800 text-muted")
                           }
                         >
-                          {f.profile.ready ? "MAX " + f.profile.maxDrought + "t" : f.profile.totalTicks + "/25t"}
+                          {isCoolingSymbol
+                            ? "COOLDOWN " + cooldownRounds + "r"
+                            : f.profile.ready
+                              ? "MAX " + f.profile.maxDrought + "t"
+                              : f.profile.totalTicks + "/25t"}
                         </span>
                       </div>
 
@@ -1361,7 +1466,7 @@ export default function MeshHedgePage({
 
                       <button
                         type="button"
-                        disabled={!connected || busy || cooling || paused || !f.profile.ready}
+                        disabled={!connected || busy || cooling || paused || !f.profile.ready || isCoolingSymbol}
                         onClick={(e) => {
                           e.stopPropagation();
                           triggerManualShot(f.symbol);
@@ -1652,9 +1757,15 @@ export default function MeshHedgePage({
                   </li>
                 ))}
               </ul>
+              {meshMode === "quantum_cascade" && previewPlan.step2PreviewLegs.length === 0 ? (
+                <p className="mt-2 text-amber-200">
+                  Step 2 stays unspent: 75% of the estimated payout does not cover both contract minimums.
+                </p>
+              ) : null}
               <p className="mt-2.5 border-t border-line pt-2 leading-relaxed">
-                Principal Shield locks base node stake at <span className="font-mono text-slate-200">$0.35</span> whenever
-                session P&amp;L ≤ $0.00 (Zero Martingale).
+                Principal Shield holds Stage-1 at <span className="font-mono text-slate-200">$0.35</span> until
+                session P&amp;L is at least $2.50 and the immediately prior round is profitable; any losing round
+                restores the $0.35 base. Four Cascade misses cool that symbol for six settled rounds.
               </p>
             </section>
           </aside>
