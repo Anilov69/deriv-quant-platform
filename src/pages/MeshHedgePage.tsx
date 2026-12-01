@@ -3,8 +3,8 @@
  *
  * Redesigned around Deriv's 9.09x DIGITMATCH payout surface across the 5 continuous
  * 1-second Volatility feeds (1HZ10V, 1HZ25V, 1HZ50V, 1HZ75V, 1HZ100V), featuring:
- * - Quantum Insured Cascade: $0.35 Stage-1 shield, 25% of gross Stage-1 payout reserved,
- *   with at most the remaining 75% allocated across Stage-2 MATCH and 70%-Cushion legs.
+ * - Quantum Insured Cascade: $0.35 Stage-1 shield, 75% Stage-2 budget target with a $0.70
+ *   two-leg minimum floor, and any gross payout above the allocated budget banked.
  * - Twin-Sniper Insured Net (20% 9.09x jackpot rate + 50% shield recovery = 70% covered).
  * - Baselines A, B, and C preserved with full live quoteBundle pricing & settlement audit.
  */
@@ -449,7 +449,7 @@ export default function MeshHedgePage({
           !Number.isFinite(quotedTotal) ||
           quotedTotal > maxTotalAsk + 1e-9
         ) {
-          throw new Error("Quoted Step-2 cost exceeds the reserved 75% payout budget.");
+          throw new Error("Quoted Step-2 cost exceeds the allocated payout budget.");
         }
       }
       const buyResults = await Promise.allSettled(quotes.map((q) => session.buy(q.id, q.ask)));
@@ -670,8 +670,8 @@ export default function MeshHedgePage({
         round.transitioningStep2 = false;
         if (round.mode === "quantum_cascade") {
           setPhase(
-            "STEP 1 WON $" + actualStep1Payout.toFixed(2) + " — locked $" +
-              step2Plan.lockedProfit.toFixed(2) + " (25%); Step 2 skipped because the 75% budget is below the two-leg minimum.",
+            "STEP 1 WON $" + actualStep1Payout.toFixed(2) + " — banked $" +
+              step2Plan.lockedProfit.toFixed(2) + "; Step 2 skipped because the payout cannot cover both contract minimums.",
           );
         }
         finalizeMeshRound(round);
@@ -682,9 +682,9 @@ export default function MeshHedgePage({
         round.mode === "quantum_cascade"
           ? "STEP 1 WON $" +
             actualStep1Payout.toFixed(2) +
-            " → locked $" +
+            " → banked $" +
             step2Plan.lockedProfit.toFixed(2) +
-            " (25%); Step-2 spend capped at $" +
+            "; Step-2 budget $" +
             step2Plan.allocatedBudget.toFixed(2) + " (" + step2Plan.legs.map((l) => l.label).join(" + ") + ")…"
           : "STEP 1 WON $" +
             actualStep1Payout.toFixed(2) +
@@ -1759,7 +1759,7 @@ export default function MeshHedgePage({
               </ul>
               {meshMode === "quantum_cascade" && previewPlan.step2PreviewLegs.length === 0 ? (
                 <p className="mt-2 text-amber-200">
-                  Step 2 stays unspent: 75% of the estimated payout does not cover both contract minimums.
+                  Step 2 stays unspent: the payout cannot cover both contract minimums after the budget floor.
                 </p>
               ) : null}
               <p className="mt-2.5 border-t border-line pt-2 leading-relaxed">

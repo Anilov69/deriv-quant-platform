@@ -11,9 +11,9 @@
  *      DIGITUNDER 7 (~2.0% vig) and 2.43x DIGITOVER 5 / DIGITUNDER 4 (~2.8% vig), cutting
  *      blended house vig down to 3.88%–4.38% (less than half of naked DIGITMATCH).
  *   2) Asymmetric House-Money Subordination (Quantum Insured Cascade): Stage 1 is capped at
- *      $0.35 until session profit and the prior round both clear their gates. Reserve 25% of gross
- *      Stage-1 payout and cap Stage-2 spend at 75%, skipping the two-leg hedge if venue minimums
- *      cannot be met without crossing that cap.
+ *      $0.35 until session profit and the prior round both clear their gates. Stage 2 targets 75%
+ *      of gross payout, with a $0.70 minimum bundle floor; any payout above the resulting budget
+ *      stays banked, and the two-leg sequence is skipped only when venue minimums cannot be met.
  */
 import type { ContractOffer } from "@/deriv";
 
@@ -457,11 +457,11 @@ export const MESH_MODE_CATALOG: readonly MeshModeInfo[] = [
     id: "quantum_cascade",
     name: "Quantum Insured Cascade (Flagship Invention)",
     shortName: "Quantum Insured Cascade",
-    badge: "$0.35 Stage-1 Cap · 25% Gross Payout Reserved · 75% Step-2 Limit",
+    badge: "$0.35 Stage-1 Cap · $0.70 Two-Leg Stage-2 Floor · Bank the Remainder",
     isTwoStep: true,
-    blendedVigPct: 2.86,
+    blendedVigPct: 3.88,
     summary:
-      "Stage 1 risks $0.35 on a 40% OVER 5 / UNDER 4 door. Reserve 25% of any gross payout and cap Stage 2 at the remaining 75%; the standard $0.85 payout yields only $0.63 after cent-flooring, below the $0.70 minimum for both legs, so Stage 2 is skipped until both contract minimums fit.",
+      "Stage 1 risks $0.35 on a 40% OVER 5 / UNDER 4 door. Stage 2 targets 75% of gross payout but floors its budget at the two-leg minimum ($0.70); a $0.83 payout therefore funds $0.35 MATCH + $0.35 Shield and banks $0.13.",
   },
   {
     id: "twin_insured_net",
@@ -1032,9 +1032,9 @@ export interface MeshStep2Plan {
   legs: PlannedMeshLeg[];
   /** Step-1 payout left unspent after all Step-2 buys. */
   skimmedProfit: number;
-  /** Maximum Step-2 stake budget; Quantum Cascade caps this at 75% of gross payout. */
+  /** Step-2 stake budget after the Quantum Cascade two-leg minimum floor. */
   allocatedBudget: number;
-  /** Quantum Cascade's 25% gross-payout reserve; zero for other modes. */
+  /** Gross Step-1 payout left banked after setting the Stage-2 budget. */
   lockedProfit: number;
 }
 
@@ -1051,17 +1051,21 @@ export function buildMeshStep2Legs(input: {
   const [d1, d2, d3] = input.profile.top3DroughtDigits;
 
   if (input.mode === "quantum_cascade") {
-    const allocatedBudget = floorCents(bank * MESH_CASCADE_STEP2_SHARE);
-    const lockedProfit = round2(bank * (1 - MESH_CASCADE_STEP2_SHARE));
-    // Do not violate Deriv's per-contract minimum to force a split: if the 75% budget
-    // cannot fund both legs, retain the entire payout and leave Step 2 unexecuted.
-    if (allocatedBudget < minS * 2) {
+    const twoLegMinimum = round2(Math.max(0.7, minS * 2));
+    const allocatedBudget = floorCents(
+      Math.min(bank, Math.max(twoLegMinimum, bank * MESH_CASCADE_STEP2_SHARE)),
+    );
+    const lockedProfit = round2(bank - allocatedBudget);
+    // The 75% target cannot force a sub-minimum contract: floor a valid payout to the
+    // two-leg venue minimum, then bank the remainder. If gross payout itself is too small,
+    // leave the sequence unexecuted rather than borrowing beyond the payout.
+    if (bank < twoLegMinimum || allocatedBudget < twoLegMinimum) {
       return { legs: [], skimmedProfit: bank, allocatedBudget, lockedProfit };
     }
 
-    const matchStake = round2(Math.max(minS, Math.min(input.baseStake, allocatedBudget - minS)));
-    const remForShield = round2(allocatedBudget - matchStake);
-    if (remForShield < minS) {
+    const matchStake = round2(Math.max(minS, round2(allocatedBudget * 0.45)));
+    const shieldStake = round2(Math.max(minS, round2(allocatedBudget - matchStake)));
+    if (matchStake + shieldStake > allocatedBudget + 1e-9) {
       return { legs: [], skimmedProfit: bank, allocatedBudget, lockedProfit };
     }
 
@@ -1085,8 +1089,8 @@ export function buildMeshStep2Legs(input: {
         barrier: cushion.barrier,
         duration: 1,
         durationUnit: "t",
-        stake: remForShield,
-        estimatedPayout: floorCents(remForShield * DERIV_OVER2_MULT),
+        stake: shieldStake,
+        estimatedPayout: floorCents(shieldStake * DERIV_OVER2_MULT),
         label: (cushion.contractType === "DIGITOVER" ? "OVER " : "UNDER ") + cushion.barrier + " Shield",
       },
     ];

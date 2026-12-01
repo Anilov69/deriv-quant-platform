@@ -92,7 +92,7 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
     ]);
   });
 
-  it("reserves 25% of gross payout and never exceeds the 75% Stage-2 budget", () => {
+  it("floors a $0.83 Cascade payout to the $0.70 two-leg minimum and banks $0.13", () => {
     const plan = buildMeshArchitecturePlan({
       mode: "quantum_cascade",
       symbol: "1HZ100V",
@@ -101,29 +101,54 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
     });
     expect(plan.isTwoStep).toBe(true);
     expect(plan.principalAtRisk).toBe(0.35);
-    // $0.85 estimated payout leaves only $0.63 after a conservative 75% cents floor,
-    // below the $0.70 minimum for both Stage-2 contracts, so the preview banks Stage 1.
-    expect(plan.step2PreviewLegs).toHaveLength(0);
-    expect(plan.jackpotProbPct).toBe(0);
-    expect(plan.cushionSaveProbPct).toBe(0);
-    expect(plan.combinedProtectedPct).toBe(40);
-    expect(plan.projectedJackpotNet).toBe(0);
-    expect(plan.projectedCushionNet).toBe(0.5);
-    expect(plan.blendedVigPct).toBe(2.86);
+    expect(plan.step2PreviewLegs).toHaveLength(2);
+    expect(plan.step2PreviewLegs[0]).toMatchObject({ role: "sniper", contractType: "DIGITMATCH", stake: 0.35 });
+    expect(plan.step2PreviewLegs[1]).toMatchObject({ role: "cushion", stake: 0.35 });
+    expect(plan.jackpotProbPct).toBe(4);
+    expect(plan.cushionSaveProbPct).toBe(24);
+    expect(plan.combinedProtectedPct).toBe(28);
+    expect(plan.projectedJackpotNet).toBe(3.47);
+    expect(plan.projectedCushionNet).toBe(0.29);
+    expect(plan.blendedVigPct).toBe(3.88);
+
+    const funded = buildMeshStep2Legs({
+      mode: "quantum_cascade",
+      symbol: "1HZ100V",
+      step1Payout: 0.83,
+      baseStake: 0.35,
+      profile,
+    });
+    expect(funded.allocatedBudget).toBe(0.7);
+    expect(funded.lockedProfit).toBe(0.13);
+    expect(funded.legs).toHaveLength(2);
+    expect(funded.legs[0]).toMatchObject({
+      role: "sniper",
+      contractType: "DIGITMATCH",
+      barrier: "7",
+      stake: 0.35,
+      label: "MATCH 7",
+    });
+    expect(funded.legs[1]).toMatchObject({
+      role: "cushion",
+      contractType: "DIGITOVER",
+      barrier: "2",
+      stake: 0.35,
+      label: "OVER 2 Shield",
+    });
+    expect(bundleTotal(funded.legs.map((leg) => leg.stake))).toBe(funded.allocatedBudget);
+    expect(funded.skimmedProfit).toBe(0.13);
 
     const belowMinimum = buildMeshStep2Legs({
       mode: "quantum_cascade",
       symbol: "1HZ100V",
-      step1Payout: 0.85,
+      step1Payout: 0.69,
       baseStake: 0.35,
       profile,
     });
     expect(belowMinimum.legs).toHaveLength(0);
-    expect(belowMinimum.allocatedBudget).toBe(0.63);
-    expect(belowMinimum.lockedProfit).toBe(0.21);
-    expect(belowMinimum.skimmedProfit).toBe(0.85);
+  });
 
-    // A larger payout funds both legs, while the combined stake stays within 75% of gross payout.
+  it("splits larger Stage-2 budgets at the 45% Match target while preserving both leg floors", () => {
     const funded = buildMeshStep2Legs({
       mode: "quantum_cascade",
       symbol: "1HZ100V",
@@ -131,13 +156,10 @@ describe("Five Multi-Node DIGITMATCH Architectures (Inventions + Baselines A, B,
       baseStake: 0.35,
       profile,
     });
-    expect(funded.legs).toHaveLength(2);
-    expect(funded.legs[0]).toMatchObject({ contractType: "DIGITMATCH", barrier: "7", stake: 0.35 });
-    expect(funded.legs[1]).toMatchObject({ contractType: "DIGITOVER", barrier: "2", stake: 0.55 });
-    expect(bundleTotal(funded.legs.map((leg) => leg.stake))).toBeLessThanOrEqual(funded.allocatedBudget);
-    expect(funded.allocatedBudget).toBeLessThanOrEqual(1.2 * 0.75 + 1e-9);
+    expect(funded.allocatedBudget).toBe(0.9);
+    expect(funded.legs.map((leg) => leg.stake)).toEqual([0.41, 0.49]);
+    expect(bundleTotal(funded.legs.map((leg) => leg.stake))).toBe(funded.allocatedBudget);
     expect(funded.lockedProfit).toBe(0.3);
-    expect(funded.skimmedProfit).toBe(0.3);
   });
 
   it("verifies Twin-Sniper Insured Net (20% 9.09x jackpot, 70% covered) and Baselines A, B, C", () => {
@@ -233,29 +255,29 @@ describe("Zero-Martingale Principal Shield, Exact Settlement Summation & CSV Exp
   });
 
   it("computes exact multi-stage settled P&L", () => {
-    // Quantum Cascade full jackpot settlement: Step 1 ($0.35 -> $0.85), Step 2 ($0.35->$3.18 + $0.50->$0.70)
+    // Quantum Cascade jackpot: Step 1 returns $0.83, then both $0.35 Step-2 legs settle as winners.
     const jackpotSettle = computeMeshRoundSettlement({
       mode: "quantum_cascade",
-      step1Legs: [{ role: "door", contractType: "DIGITOVER", barrier: "5", buyPrice: 0.35, collected: 0.85 }],
+      step1Legs: [{ role: "door", contractType: "DIGITOVER", barrier: "5", buyPrice: 0.35, collected: 0.83 }],
       step2Legs: [
         { role: "sniper", contractType: "DIGITMATCH", barrier: "7", buyPrice: 0.35, collected: 3.18 },
-        { role: "cushion", contractType: "DIGITOVER", barrier: "2", buyPrice: 0.5, collected: 0.7 },
+        { role: "cushion", contractType: "DIGITOVER", barrier: "2", buyPrice: 0.35, collected: 0.49 },
       ],
     });
-    expect(jackpotSettle.netRoundPnl).toBe(3.53);
+    expect(jackpotSettle.netRoundPnl).toBe(3.45);
     expect(jackpotSettle.jackpotHits).toBe(1);
     expect(jackpotSettle.outcome).toBe("JACKPOT_9X");
 
-    // Quantum Cascade cushion save (+1R win!): Step 1 ($0.35 -> $0.85), Step 2 ($0.35->$0 + $0.50->$0.70)
+    // Quantum Cascade shield-only settlement at $0.35 per Step-2 leg.
     const cushionWin = computeMeshRoundSettlement({
       mode: "quantum_cascade",
-      step1Legs: [{ role: "door", contractType: "DIGITOVER", barrier: "5", buyPrice: 0.35, collected: 0.85 }],
+      step1Legs: [{ role: "door", contractType: "DIGITOVER", barrier: "5", buyPrice: 0.35, collected: 0.83 }],
       step2Legs: [
         { role: "sniper", contractType: "DIGITMATCH", barrier: "7", buyPrice: 0.35, collected: 0 },
-        { role: "cushion", contractType: "DIGITOVER", barrier: "2", buyPrice: 0.5, collected: 0.7 },
+        { role: "cushion", contractType: "DIGITOVER", barrier: "2", buyPrice: 0.35, collected: 0.49 },
       ],
     });
-    expect(cushionWin.netRoundPnl).toBe(0.35);
+    expect(cushionWin.netRoundPnl).toBe(0.27);
     expect(cushionWin.cushionSaves).toBe(1);
     expect(cushionWin.outcome).toBe("CUSHION_WIN");
 
