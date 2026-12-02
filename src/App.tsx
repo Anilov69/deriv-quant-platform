@@ -18,6 +18,7 @@ import ChronoVaultPage from "@/pages/ChronoVaultPage";
 import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
 import ApexSymphonyPage from "@/pages/ApexSymphonyPage";
 import SingularityBossPage from "@/pages/SingularityBossPage";
+import CombinatorialMeshPage from "@/pages/CombinatorialMeshPage";
 import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
 import {
   digitsFrom,
@@ -43,7 +44,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "op7x9k";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -60,6 +61,7 @@ function readRoute(): Route {
   if (path === "horizon-scissors") return "scissors";
   if (path === "apex-symphony") return "apex";
   if (path === "omega-singularity") return "boss";
+  if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "op-mt5-7x9k") return "op7x9k";
   return "home";
 }
@@ -190,11 +192,13 @@ export default function App(): ReactElement {
   const scissorsContractRef = useRef<((payload: unknown) => void) | null>(null);
   const apexContractRef = useRef<((payload: unknown) => void) | null>(null);
   const bossContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const combinatorialContractRef = useRef<((payload: unknown) => void) | null>(null);
   const squeezeNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const scissorsNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const apexNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const bossNavigationGuardRef = useRef<(() => string | null) | null>(null);
+  const combinatorialNavigationGuardRef = useRef<(() => string | null) | null>(null);
 
   useEffect(() => {
     routeRef.current = route;
@@ -243,6 +247,14 @@ export default function App(): ReactElement {
           return;
         }
       }
+      if (next !== "combinatorial" && routeRef.current === "combinatorial") {
+        const blocked = combinatorialNavigationGuardRef.current?.() ?? null;
+        if (blocked) {
+          window.history.replaceState(null, "", "#/combinatorial-mesh");
+          setNotice({ tone: "bad", text: blocked });
+          return;
+        }
+      }
       setRoute(next);
     };
     window.addEventListener("hashchange", onHash);
@@ -279,6 +291,7 @@ export default function App(): ReactElement {
       scissorsContractRef.current?.(payload);
       apexContractRef.current?.(payload);
       bossContractRef.current?.(payload);
+      combinatorialContractRef.current?.(payload);
       if (routeRef.current !== "home") return;
       const next = toContract(payload);
       setPositions((previous) => {
@@ -378,6 +391,14 @@ export default function App(): ReactElement {
 
   const bindBossContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
     bossContractRef.current = handler;
+  }, []);
+
+  const bindCombinatorialContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
+    combinatorialContractRef.current = handler;
+  }, []);
+
+  const bindCombinatorialNavigationGuard = useCallback((handler: (() => string | null) | null) => {
+    combinatorialNavigationGuardRef.current = handler;
   }, []);
 
   const bindBossNavigationGuard = useCallback((handler: (() => string | null) | null) => {
@@ -679,6 +700,9 @@ export default function App(): ReactElement {
           <a href="#/omega-singularity" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "boss" ? "bg-panel text-fuchsia-300 font-bold" : "text-fuchsia-300/85 hover:text-fuchsia-200")}>
             Final Boss
           </a>
+          <a href="#/combinatorial-mesh" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "combinatorial" ? "bg-panel text-emerald-300 font-bold" : "text-emerald-300/85 hover:text-emerald-200")}>
+            Combinatorial Mesh
+          </a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
@@ -923,6 +947,22 @@ export default function App(): ReactElement {
           onNotice={notify}
           bindContractListener={bindBossContractListener}
           bindNavigationGuard={bindBossNavigationGuard}
+        />
+      ) : route === "combinatorial" ? (
+        <CombinatorialMeshPage
+          sessionRef={sessionRef}
+          connected={live}
+          symbols={symbols}
+          accounts={accounts}
+          accountId={accountId}
+          accountKind={accountKind}
+          balance={balance}
+          currency={currency}
+          onConnect={() => setAuthOpen(true)}
+          onAccountChange={switchAccount}
+          onNotice={notify}
+          bindContractListener={bindCombinatorialContractListener}
+          bindNavigationGuard={bindCombinatorialNavigationGuard}
         />
       ) : (
         <>
