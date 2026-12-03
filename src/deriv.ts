@@ -42,11 +42,14 @@ export interface QuoteRequest {
   symbol: string;
   contract: string;
   barrier?: string;
-  duration: number;
-  /** Defaults to ticks so Pages 1 and 2 keep their existing behavior. */
+  /** Omit duration for multiplier proposals; tick contracts specify it explicitly. */
+  duration?: number;
+  /** Defaults to ticks when duration is supplied. */
   durationUnit?: "t" | "s" | "m";
   stake: number;
   currency: string;
+  multiplier?: number;
+  limitOrder?: { takeProfit?: number; stopLoss?: number };
 }
 
 export interface AccumulatorQuoteRequest {
@@ -65,6 +68,19 @@ export interface Contract {
   payout: number;
   status: string;
   profit: number;
+}
+
+export interface PortfolioContract {
+  contractId: number;
+  symbol: string;
+  contractType: string;
+  multiplier: number;
+  buyPrice: number;
+  payout: number;
+  currentSpot: number;
+  startedAt: number;
+  stopLoss: number;
+  takeProfit: number;
 }
 
 /** A normalized entry from Deriv's contracts_for capability response. */
@@ -366,6 +382,26 @@ export class DerivSession {
     return symbols;
   }
 
+  async portfolio(): Promise<PortfolioContract[]> {
+    const message = await this.send({ portfolio: 1 });
+    const rows: unknown[] = Array.isArray(message?.portfolio?.contracts) ? message.portfolio.contracts : [];
+    return rows.map((row) => {
+      const item = typeof row === "object" && row !== null ? (row as Record<string, unknown>) : {};
+      return {
+        contractId: num(item.contract_id),
+        symbol: String(item.underlying ?? item.underlying_symbol ?? item.symbol ?? ""),
+        contractType: String(item.contract_type ?? "").toUpperCase(),
+        multiplier: num(item.multiplier),
+        buyPrice: num(item.buy_price),
+        payout: num(item.payout),
+        currentSpot: num(item.current_spot),
+        startedAt: num(item.date_start),
+        stopLoss: num((item.limit_order as Record<string, unknown> | undefined)?.stop_loss ?? item.stop_loss),
+        takeProfit: num((item.limit_order as Record<string, unknown> | undefined)?.take_profit ?? item.take_profit),
+      };
+    }).filter((item) => item.contractId > 0);
+  }
+
   async contractsFor(symbol: string): Promise<ContractOffer[]> {
     // Deriv rejects currency/product_type here. Send only the symbol.
     const message = await this.send({ contracts_for: symbol });
@@ -446,11 +482,20 @@ export class DerivSession {
       basis: "stake",
       contract_type: input.contract,
       currency: input.currency,
-      duration: input.duration,
-      duration_unit: input.durationUnit ?? "t",
       underlying_symbol: input.symbol,
     };
+    if (input.duration !== undefined) {
+      payload.duration = input.duration;
+      payload.duration_unit = input.durationUnit ?? "t";
+    }
     if (input.barrier !== undefined) payload.barrier = input.barrier;
+    if (input.multiplier !== undefined) payload.multiplier = input.multiplier;
+    if (input.limitOrder !== undefined) {
+      const limitOrder: Record<string, number> = {};
+      if (input.limitOrder.takeProfit !== undefined) limitOrder.take_profit = input.limitOrder.takeProfit;
+      if (input.limitOrder.stopLoss !== undefined) limitOrder.stop_loss = input.limitOrder.stopLoss;
+      if (Object.keys(limitOrder).length > 0) payload.limit_order = limitOrder;
+    }
     return payload;
   }
 

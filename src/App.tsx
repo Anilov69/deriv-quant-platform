@@ -19,6 +19,7 @@ import HorizonScissorsPage from "@/pages/HorizonScissorsPage";
 import ApexSymphonyPage from "@/pages/ApexSymphonyPage";
 import SingularityBossPage from "@/pages/SingularityBossPage";
 import CombinatorialMeshPage from "@/pages/CombinatorialMeshPage";
+import Page14MultiplierRiskPage from "@/pages/Page14MultiplierRiskPage";
 import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
 import {
   digitsFrom,
@@ -44,7 +45,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "op7x9k";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "multiplier14" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -62,6 +63,7 @@ function readRoute(): Route {
   if (path === "apex-symphony") return "apex";
   if (path === "omega-singularity") return "boss";
   if (path === "combinatorial-mesh") return "combinatorial";
+  if (path === "page-14-multiplier-risk") return "multiplier14";
   if (path === "op-mt5-7x9k") return "op7x9k";
   return "home";
 }
@@ -193,6 +195,8 @@ export default function App(): ReactElement {
   const apexContractRef = useRef<((payload: unknown) => void) | null>(null);
   const bossContractRef = useRef<((payload: unknown) => void) | null>(null);
   const combinatorialContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const multiplier14ContractRef = useRef<((payload: unknown) => void) | null>(null);
+  const multiplier14NavigationGuardRef = useRef<(() => string | null) | null>(null);
   const squeezeNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const scissorsNavigationGuardRef = useRef<(() => string | null) | null>(null);
@@ -255,6 +259,14 @@ export default function App(): ReactElement {
           return;
         }
       }
+      if (next !== "multiplier14" && routeRef.current === "multiplier14") {
+        const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
+        if (blocked) {
+          window.history.replaceState(null, "", "#/page-14-multiplier-risk");
+          setNotice({ tone: "bad", text: blocked });
+          return;
+        }
+      }
       setRoute(next);
     };
     window.addEventListener("hashchange", onHash);
@@ -292,6 +304,7 @@ export default function App(): ReactElement {
       apexContractRef.current?.(payload);
       bossContractRef.current?.(payload);
       combinatorialContractRef.current?.(payload);
+      multiplier14ContractRef.current?.(payload);
       if (routeRef.current !== "home") return;
       const next = toContract(payload);
       setPositions((previous) => {
@@ -401,11 +414,26 @@ export default function App(): ReactElement {
     combinatorialNavigationGuardRef.current = handler;
   }, []);
 
+  const bindMultiplier14ContractListener = useCallback((handler: ((payload: unknown) => void) | null) => {
+    multiplier14ContractRef.current = handler;
+  }, []);
+
+  const bindMultiplier14NavigationGuard = useCallback((handler: (() => string | null) | null) => {
+    multiplier14NavigationGuardRef.current = handler;
+  }, []);
+
   const bindBossNavigationGuard = useCallback((handler: (() => string | null) | null) => {
     bossNavigationGuardRef.current = handler;
   }, []);
 
   const switchAccount = useCallback((next: string) => {
+    if (routeRef.current === "multiplier14") {
+      const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
+      if (blocked) {
+        setNotice({ tone: "bad", text: blocked });
+        return;
+      }
+    }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
     setAccountId(next);
@@ -608,6 +636,13 @@ export default function App(): ReactElement {
   }, [currency, symbol]);
 
   const disconnect = useCallback((): void => {
+    if (routeRef.current === "multiplier14") {
+      const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
+      if (blocked) {
+        setNotice({ tone: "bad", text: blocked });
+        return;
+      }
+    }
     sessionRef.current?.disconnect();
     clearCredentials();
     setAccounts([]);
@@ -702,6 +737,9 @@ export default function App(): ReactElement {
           </a>
           <a href="#/combinatorial-mesh" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "combinatorial" ? "bg-panel text-emerald-300 font-bold" : "text-emerald-300/85 hover:text-emerald-200")}>
             Combinatorial Mesh
+          </a>
+          <a href="#/page-14-multiplier-risk" className={"whitespace-normal rounded px-1 py-1 text-center text-[9px] sm:whitespace-nowrap sm:px-2 sm:text-xs " + (route === "multiplier14" ? "bg-panel text-cyan-300 font-semibold" : "text-cyan-300/80 hover:text-cyan-200")}>
+            Multiplier Risk
           </a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
@@ -963,6 +1001,22 @@ export default function App(): ReactElement {
           onNotice={notify}
           bindContractListener={bindCombinatorialContractListener}
           bindNavigationGuard={bindCombinatorialNavigationGuard}
+        />
+      ) : route === "multiplier14" ? (
+        <Page14MultiplierRiskPage
+          sessionRef={sessionRef}
+          connected={live}
+          symbols={symbols}
+          accounts={accounts}
+          accountId={accountId}
+          accountKind={accountKind}
+          balance={balance}
+          currency={currency}
+          onConnect={() => setAuthOpen(true)}
+          onAccountChange={switchAccount}
+          onNotice={notify}
+          bindContractListener={bindMultiplier14ContractListener}
+          bindNavigationGuard={bindMultiplier14NavigationGuard}
         />
       ) : (
         <>
