@@ -1,27 +1,40 @@
-/**
- * Page 6 — The Quant Desk (Multi-Horizon Volatility-Surface & Stochastic-Control Edition).
- *
- * Scans 5t–20t tick and 15s–60s intraday horizons across NOTOUCH, ONETOUCH,
- * RANGE, UPORDOWN, CALL, and PUT on 10 continuous & jump synthetic indices.
- * Backs out implied volatility from live proposals, compares against N_0=20
- * Bayesian-shrunk realized volatility, maximizes EV/E[tau], projects a 60fps
- * 420-path Stochastic Cone + discrete Greeks, and enforces an asymmetric
- * early-exit engine with a final-tick race guard and $13.00 Principal Shield.
- */
+import {
+  assess,
+  pc,
+  money,
+  amount,
+  checkTerms,
+  evidence,
+  follow,
+  lossCheck,
+  MIN_WINDOWS,
+  QUOTE_LIFE,
+  type Evidence,
+  type Result,
+  type Trial,
+} from "@/utils/quantCheck";
+import QuantReview, { ReviewQuote } from "@/components/QuantReview";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
-import type { Account, ContractOffer, DerivSession, Quote, QuoteRequest, Tick } from "@/deriv";
+import type {
+  Account,
+  ContractOffer,
+  DerivSession,
+  Quote,
+  QuoteRequest,
+  Tick,
+} from "@/deriv";
 import { DerivError, isRateLimit } from "@/deriv";
 import QuantRegimeScanner from "@/components/QuantRegimeScanner";
 import type { QuantScannerRow } from "@/components/QuantRegimeScanner";
 import QuantStochasticCone from "@/components/QuantStochasticCone";
 import type { StochasticConeInput } from "@/components/QuantStochasticCone";
 import SessionAdvisorModal from "@/components/SessionAdvisorModal";
-import type { SessionAdvisorMode, SessionAdvisorState } from "@/components/SessionAdvisorModal";
+import type {
+  SessionAdvisorMode,
+  SessionAdvisorState,
+} from "@/components/SessionAdvisorModal";
 import {
-  QUANT_AUTO_STOP_LOSS,
-  QUANT_AUTO_TAKE_PROFIT,
-  QUANT_BREAKER_MIN_TRADES,
   QUANT_BUFFER_SIZE,
   QUANT_CAPTURE_CEILING,
   QUANT_CAPTURE_FLOOR,
@@ -31,14 +44,11 @@ import {
   QUANT_HORIZON_MODES,
   QUANT_INTERLEAVED_SYMBOLS,
   QUANT_JD_TARGET_SHARE,
-  QUANT_KELLY_UNLOCK_PNL,
   QUANT_MAX_EV_FLOOR,
   QUANT_MAX_STAKE,
   QUANT_MIN_EV_FLOOR,
   QUANT_MIN_STAKE,
-  QUANT_SEED_COUNT,
   QUANT_STAGGER_MS,
-  QUANT_STAKE_STEP,
   QUANT_SYMBOLS,
   QUANT_TRAILING_ARM_PCT,
   QUANT_UNIVERSE,
@@ -57,11 +67,8 @@ import {
   quantAutoTakeProfit,
   quantFamily,
   quantQuoteMetrics,
-  quantStakeCap,
   rankDualPoolCandidates,
   round2,
-  sanitizeDualBarriers,
-  sanitizeSingleBarrier,
   shouldHarvest,
   sizeQuantStake,
 } from "@/utils/quantEngineMath";
@@ -137,6 +144,8 @@ interface QuantPosition {
 }
 
 interface QuantQuoteSnapshot {
+  evidence: Evidence;
+  raw: number;
   key: string;
   plan: QuantTradePlan;
   quote: Quote;
@@ -166,6 +175,9 @@ interface QuantAuditRow {
 interface ConfirmIntent {
   kind: "arm" | "execute";
   symbol?: string;
+  key?: string;
+  ask?: number;
+  payout?: number;
 }
 
 interface SeedBuffer {
@@ -208,11 +220,14 @@ function emptyRow(market: (typeof QUANT_UNIVERSE)[number]): QuantScannerRow {
 }
 
 function recordOf(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 function numeric(value: unknown, fallback = 0): number {
-  if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? value : fallback;
   if (typeof value === "string" && value.trim() !== "") {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : fallback;
@@ -250,18 +265,30 @@ function parseContractFrame(raw: unknown): ContractFrame | null {
   const id = Math.trunc(numeric(source.contract_id));
   if (id <= 0) return null;
   const status = textOf(source.status).toLowerCase();
-  const isSold = boolish(source.is_sold) || boolish(source.sold) || status === "sold" || status === "won" || status === "lost";
+  const isSold =
+    boolish(source.is_sold) ||
+    boolish(source.sold) ||
+    status === "sold" ||
+    status === "won" ||
+    status === "lost";
   const profitRaw = source.profit ?? source.sell_profit;
   const profit =
     typeof profitRaw === "number" && Number.isFinite(profitRaw)
       ? profitRaw
-      : typeof profitRaw === "string" && profitRaw.trim() !== "" && Number.isFinite(Number(profitRaw))
+      : typeof profitRaw === "string" &&
+          profitRaw.trim() !== "" &&
+          Number.isFinite(Number(profitRaw))
         ? Number(profitRaw)
         : null;
-  const sellRaw = numeric(source.sell_price, -1) >= 0 ? numeric(source.sell_price, -1) : numeric(source.sold_for, -1);
+  const sellRaw =
+    numeric(source.sell_price, -1) >= 0
+      ? numeric(source.sell_price, -1)
+      : numeric(source.sold_for, -1);
   const expiryRaw = numeric(source.date_expiry, 0);
   const tickCountRaw = numeric(source.tick_count, 0);
-  const tickStreamRaw = Array.isArray(source.tick_stream) ? source.tick_stream.length : numeric(source.current_spot_Index, 0);
+  const tickStreamRaw = Array.isArray(source.tick_stream)
+    ? source.tick_stream.length
+    : numeric(source.current_spot_Index, 0);
   return {
     id,
     buyPrice: numeric(source.buy_price),
@@ -278,15 +305,22 @@ function parseContractFrame(raw: unknown): ContractFrame | null {
   };
 }
 
-function mergeHistory(existing: readonly Tick[], incoming: readonly Tick[]): Tick[] {
+function mergeHistory(
+  existing: readonly Tick[],
+  incoming: readonly Tick[],
+): Tick[] {
   const byEpoch = new Map<number, Tick>();
   const withoutEpoch: Tick[] = [];
   for (const tick of [...existing, ...incoming]) {
     if (!Number.isFinite(tick.quote) || tick.quote <= 0) continue;
-    if (Number.isFinite(tick.epoch) && tick.epoch > 0) byEpoch.set(tick.epoch, tick);
+    if (Number.isFinite(tick.epoch) && tick.epoch > 0)
+      byEpoch.set(tick.epoch, tick);
     else withoutEpoch.push(tick);
   }
-  return [...byEpoch.values()].sort((left, right) => left.epoch - right.epoch).concat(withoutEpoch).slice(-QUANT_BUFFER_SIZE);
+  return [...byEpoch.values()]
+    .sort((left, right) => left.epoch - right.epoch)
+    .concat(withoutEpoch)
+    .slice(-QUANT_BUFFER_SIZE);
 }
 
 function horizonTimeoutMs(duration: number, unit: QuantDurationUnit): number {
@@ -298,149 +332,69 @@ function horizonTimeoutMs(duration: number, unit: QuantDurationUnit): number {
         : duration * 60_000 + 45_000;
   return Math.max(90_000, raw);
 }
-
-function initialStake(
-  plan: QuantTradePlan,
-  balance: number | null,
-  mode: "kelly" | "fixed",
-  fixedStake: number,
-  snapshot: QuantQuoteSnapshot | null,
-  sessionPnl: number,
-): number {
-  const floor = Math.max(QUANT_MIN_STAKE, plan.minStake ?? QUANT_MIN_STAKE);
-  if (sessionPnl < QUANT_KELLY_UNLOCK_PNL) return QUANT_MIN_STAKE;
-  const quote = snapshot && snapshot.key === plan.key ? snapshot.quote : { ask: floor, payout: floor * 1.85 };
-  return Math.max(
-    floor,
-    sizeQuantStake({
-      mode,
-      balance: balance ?? 0,
-      quote,
-      pRealized: plan.pRealized,
-      fixedStake,
-      sessionPnl,
-    }),
-  );
-}
-
-/**
- * Sends a proposal through the shared DerivSession while strictly enforcing:
- * - ACCU: growth_rate + limit_order.take_profit, omitting duration/duration_unit/barrier/barrier2
- * - Dual-barrier RANGE/UPORDOWN/EXPIRYRANGE/EXPIRYMISS: +offset / -offset (>= 20 * pipSize)
- * - Single-barrier NOTOUCH/ONETOUCH & Higher/Lower CALL/PUT: Math.abs(parseFloat(String(raw))) (>= 20 * pipSize), delete barrier2
- * - Self-healing barrier retry if Deriv rejects barrier distance or Higher/Lower barrier permission
- */
+// A rejected quote must never inherit the probability of a different payoff.
 async function requestPlanProposal(
   session: DerivSession,
   plan: QuantTradePlan,
   stake: number,
   currency: string,
-  spotOnlyCallPut?: Set<string>,
-): Promise<Quote> {
-  if (plan.contract === "ACCU") {
-    const minAccu = Math.max(QUANT_MIN_STAKE, plan.minStake ?? 1.0);
-    const accuStake = round2(Math.max(minAccu, stake));
-    const takeProfit = round2(Math.max(0.1, accuStake * (plan.takeProfitPct ?? 0.24)));
-    const rawQuote = await session.quoteAccumulator({
-      symbol: plan.symbol,
-      stake: accuStake,
-      currency,
-      growthRate: plan.growthRate ?? 0.03,
-      takeProfit,
-    });
-    // Normalize payout to ask + takeProfit (target limit_order cashout) instead of open-ended max_payout
-    return {
-      id: rawQuote.id,
-      ask: rawQuote.ask,
-      payout: round2(rawQuote.ask + takeProfit),
-    };
-  }
-
-  const sendDual = async (offsetVal: number): Promise<Quote> => {
-    const dual = sanitizeDualBarriers(offsetVal, plan.pipSize);
-    const internal = session as unknown as {
-      sendProposal?: (payload: Record<string, unknown>) => Promise<unknown>;
-      toQuote?: (msg: unknown) => Quote;
-    };
-    if (typeof internal.sendProposal === "function" && typeof internal.toQuote === "function") {
-      const payload: Record<string, unknown> = {
-        proposal: 1,
-        amount: stake,
-        basis: "stake",
-        contract_type: plan.contract,
-        currency,
-        duration: plan.duration,
-        duration_unit: plan.unit,
-        underlying_symbol: plan.symbol,
-        barrier: dual.barrier,
-        barrier2: dual.barrier2,
-      };
-      return internal.toQuote(await internal.sendProposal(payload));
-    }
-    return session.quote({
-      symbol: plan.symbol,
-      contract: plan.contract,
-      duration: plan.duration,
-      durationUnit: plan.unit,
-      stake,
-      currency,
-      barrier: dual.barrier,
-    });
+  spotOnly: Set<string>,
+) {
+  if (!checkTerms(plan) || stake < (plan.minStake ?? QUANT_MIN_STAKE))
+    throw Error("Unsupported payoff or stake below minimum");
+  if (plan.hlBarrier && spotOnly.has(plan.symbol))
+    throw Error(
+      "Higher/lower unavailable. Waiting for a separately priced spot contract.",
+    );
+  const request: QuoteRequest = {
+    symbol: plan.symbol,
+    contract: plan.contract,
+    stake,
+    currency,
+    duration: plan.duration,
+    durationUnit: plan.unit,
+    ...(plan.barrier ? { barrier: plan.barrier } : {}),
+    ...(plan.barrier2 ? { barrier2: plan.barrier2 } : {}),
   };
-
-  if (plan.barrier && plan.barrier2) {
-    try {
-      return await sendDual(plan.barrierOffset);
-    } catch (err) {
-      const msg = describeError(err);
-      if (/away from the spot|too close|barrier|offers no return/i.test(msg)) {
-        const factor = /offers no return/i.test(msg) ? 0.6 : 1.7;
-        return sendDual(plan.barrierOffset * factor);
-      }
-      throw err;
-    }
-  }
-
-  const forceSpot =
-    (plan.contract === "CALL" || plan.contract === "PUT") && Boolean(spotOnlyCallPut?.has(plan.symbol));
-
-  const sendSingleOrSpot = async (rawBarrier: string | null): Promise<Quote> => {
-    const req: QuoteRequest & { barrier2?: unknown } = {
-      symbol: plan.symbol,
-      contract: plan.contract,
-      duration: plan.duration,
-      durationUnit: plan.unit,
-      stake,
-      currency,
-    };
-    if (rawBarrier && !forceSpot) {
-      const sign: "+" | "-" = rawBarrier.trim().startsWith("-") ? "-" : "+";
-      req.barrier = sanitizeSingleBarrier(rawBarrier, plan.pipSize, sign, true).barrier;
-    } else {
-      delete req.barrier;
-    }
-    delete req.barrier2;
-    return session.quote(req);
-  };
-
   try {
-    return await sendSingleOrSpot(plan.barrier);
-  } catch (err) {
-    const msg = describeError(err);
-    // Self-heal Higher/Lower CALL/PUT if Deriv only permits barrierless Rise/Fall on this symbol
-    if ((plan.contract === "CALL" || plan.contract === "PUT") && plan.barrier && /barrier|not allowed/i.test(msg)) {
-      spotOnlyCallPut?.add(plan.symbol);
-      return sendSingleOrSpot(null);
-    }
-    // Self-heal single-barrier NOTOUCH / ONETOUCH distance bounds
-    if (plan.barrier && /away from the spot|too close|barrier|offers no return/i.test(msg)) {
-      const sign: "+" | "-" = plan.barrier.trim().startsWith("-") ? "-" : "+";
-      const factor = /offers no return/i.test(msg) ? 0.58 : 1.7;
-      const adjusted = sanitizeSingleBarrier(plan.barrierOffset * factor, plan.pipSize, sign, true);
-      return sendSingleOrSpot(adjusted.barrier);
-    }
-    throw err;
+    const q = await session.quote(request);
+    if (
+      q.ask !== stake ||
+      !q.id ||
+      !Number.isFinite(q.payout) ||
+      q.payout <= stake
+    )
+      throw Error("Price or stake mismatch");
+    return q;
+  } catch (e) {
+    if (plan.hlBarrier && /barrier|not allowed/i.test(describeError(e)))
+      spotOnly.add(plan.symbol);
+    throw e;
   }
+}
+function checkedQuote(
+  plan: QuantTradePlan,
+  quote: Quote,
+  ticks: Tick[],
+  stress: number,
+): QuantQuoteSnapshot {
+  const e = evidence(plan, ticks),
+    v = assess(plan, quote, e, stress);
+  const m = quantQuoteMetrics(quote, v.p, plan);
+  return {
+    plan,
+    quote,
+    key: plan.key,
+    evidence: e,
+    raw: v.raw,
+    pRealized: v.p,
+    pImplied: v.breakEven,
+    evPct: v.ev,
+    evPerSec: m.evPerSec ?? v.ev / 10,
+    sigmaImplied: m.sigmaImplied ?? null,
+    fetchedAt: Date.now(),
+    stake: quote.ask,
+  };
 }
 
 function describeError(error: unknown): string {
@@ -451,11 +405,13 @@ function describeError(error: unknown): string {
 
 function isAmbiguousPurchase(error: unknown): boolean {
   if (!(error instanceof DerivError)) return true;
-  return error.code === "Timeout" || error.code === "Socket";
+  return ["Timeout", "Socket", "Closed", "NoContract"].includes(error.code);
 }
 
 function isBenignClosedPositionError(detail: string): boolean {
-  return /not found among your open positions|already sold|contract.*expired|resale.*not offered/i.test(detail);
+  return /not found among your open positions|already sold|contract.*expired|resale.*not offered/i.test(
+    detail,
+  );
 }
 
 function csvCell(value: string | number): string {
@@ -476,11 +432,20 @@ function Modal({
 }): ReactElement | null {
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3" role="dialog" aria-modal="true" aria-label={title}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
       <div className="w-full max-w-lg rounded-lg border border-line bg-panel p-4 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
-          <button type="button" onClick={onClose} className="rounded border border-line px-2 py-1 text-[10px] text-muted hover:text-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded border border-line px-2 py-1 text-[10px] text-muted hover:text-slate-100"
+          >
             Close
           </button>
         </div>
@@ -490,16 +455,73 @@ function Modal({
   );
 }
 
-function Stat({ label, value, tone }: { label: string; value: ReactNode; tone?: string }): ReactElement {
+function Stat({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: ReactNode;
+  tone?: string;
+}): ReactElement {
   return (
     <div className="min-w-0 rounded border border-line bg-ink/50 px-2.5 py-2">
-      <p className="truncate text-[8px] uppercase tracking-widest text-muted">{label}</p>
-      <p className={"mt-0.5 truncate font-mono text-[12px] " + (tone ?? "text-slate-100")}>{value}</p>
+      <p className="truncate text-[8px] uppercase tracking-widest text-muted">
+        {label}
+      </p>
+      <p
+        className={
+          "mt-0.5 truncate font-mono text-[12px] " + (tone ?? "text-slate-100")
+        }
+      >
+        {value}
+      </p>
     </div>
   );
 }
 
-export default function QuantDeskPage({
+function useDeskSettings() {
+  const [watched, setWatched] = useState<Set<string>>(
+    () => new Set(QUANT_SYMBOLS),
+  );
+  const [horizonMode, setHorizonMode] = useState<QuantHorizonMode>("auto");
+  const [maxTrades, setMaxTrades] = useState(8);
+  const [stress, setStress] = useState(2);
+  const [fields, setFields] = useState(["0.35", "2.10", "3.00"]);
+  const [minEv, setMinEv] = useState(QUANT_DEFAULT_MIN_EV);
+  const [sizingMode, setSizingMode] = useState<"kelly" | "fixed">("fixed");
+  const [earlyExit, setEarlyExit] = useState(false);
+  const [capturePct, setCapturePct] = useState(QUANT_DEFAULT_CAPTURE_PCT);
+  return {
+    watched,
+    setWatched,
+    horizonMode,
+    setHorizonMode,
+    maxTrades,
+    setMaxTrades,
+    stress,
+    setStress,
+    fields,
+    setFields,
+    minEv,
+    setMinEv,
+    sizingMode,
+    setSizingMode,
+    earlyExit,
+    setEarlyExit,
+    capturePct,
+    setCapturePct,
+  };
+}
+
+// Keep the user's inputs across sign-in, while separating orders, quotes and results by account.
+export default function QuantDeskPage(props: Props) {
+  const settings = useDeskSettings();
+  return <QuantSession key={props.accountId} {...props} settings={settings} />;
+}
+
+function QuantSession({
+  settings,
   sessionRef,
   connected,
   accounts,
@@ -512,8 +534,27 @@ export default function QuantDeskPage({
   onNotice,
   bindContractListener,
   bindNavigationGuard,
-}: Props): ReactElement {
-  // Hoist ALL useRef declarations above all state/useMemo/useCallback to eliminate any TDZ crash risk.
+}: Props & { settings: ReturnType<typeof useDeskSettings> }): ReactElement {
+  const {
+    watched,
+    setWatched,
+    horizonMode,
+    setHorizonMode,
+    maxTrades,
+    setMaxTrades,
+    stress,
+    setStress,
+    fields,
+    setFields,
+    minEv,
+    setMinEv,
+    sizingMode,
+    setSizingMode,
+    earlyExit,
+    setEarlyExit,
+    capturePct,
+    setCapturePct,
+  } = settings;
   const aliveRef = useRef(true);
   const sessionLiveRef = useRef<DerivSession | null>(null);
   const connectedRef = useRef(connected);
@@ -524,9 +565,9 @@ export default function QuantDeskPage({
   const watchedRef = useRef<Set<string>>(new Set(QUANT_SYMBOLS));
   const horizonModeRef = useRef<QuantHorizonMode>("auto");
   const minEvRef = useRef(QUANT_DEFAULT_MIN_EV);
-  const sizingModeRef = useRef<"kelly" | "fixed">("kelly");
+  const sizingModeRef = useRef<"kelly" | "fixed">("fixed");
   const fixedStakeRef = useRef(QUANT_MIN_STAKE);
-  const earlyExitRef = useRef(true);
+  const earlyExitRef = useRef(false);
   const captureRef = useRef(QUANT_DEFAULT_CAPTURE_PCT);
   const stopLossRef = useRef(quantAutoStopLoss());
   const takeProfitRef = useRef(quantAutoTakeProfit());
@@ -534,7 +575,37 @@ export default function QuantDeskPage({
   const pausedRef = useRef(false);
   const hardLockedRef = useRef(false);
   const coolingRef = useRef(false);
-  const realOkRef = useRef(false);
+  const received = useRef(new Map<string, number>());
+  const archive = useRef(new Map<string, Tick[]>());
+  const trials = useRef(new Map<string, Trial>());
+  const [paper, setPaper] = useState<Result[]>([]);
+  const [gaps, setGaps] = useState(0);
+
+  const config = useRef({ maxTrades, stress, error: "" });
+  const version = useRef(0);
+  const activity = useRef(0);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const ticker = setInterval(() => setClock(Date.now()), 1000);
+    const pause = () => {
+      if (document.hidden && accountKindRef.current === "real") {
+        activity.current++;
+        setConfirmIntent(null);
+        setConfirmChecked(false);
+        armedRef.current = false;
+        setArmed(false);
+        if (!hardLockedRef.current)
+          setPhase(
+            "Auto Trade paused while hidden. Open contracts still settle.",
+          );
+      }
+    };
+    document.addEventListener("visibilitychange", pause);
+    return () => {
+      clearInterval(ticker);
+      document.removeEventListener("visibilitychange", pause);
+    };
+  }, []);
   const execRef = useRef(false);
   const activeRef = useRef<QuantPosition | null>(null);
   const activeIdsRef = useRef<Set<number>>(new Set());
@@ -543,7 +614,9 @@ export default function QuantDeskPage({
   const winsRef = useRef(0);
   const lossesRef = useRef(0);
   const historiesRef = useRef<Map<string, Tick[]>>(new Map());
-  const featuresRef = useRef(new Map<string, ReturnType<typeof computeQuantFeatures>>());
+  const featuresRef = useRef(
+    new Map<string, ReturnType<typeof computeQuantFeatures>>(),
+  );
   const signalsRef = useRef(new Map<string, QuantRegimeSignal>());
   const candidatePlansRef = useRef(new Map<string, QuantTradePlan[]>());
   const plansRef = useRef(new Map<string, QuantTradePlan>());
@@ -574,15 +647,20 @@ export default function QuantDeskPage({
   const spotOnlyCallPutRef = useRef<Set<string>>(new Set());
   const requestQuoteRef = useRef<(symbol: string) => void>(() => undefined);
   const maybeAutoRef = useRef<() => void>(() => undefined);
-  const tickHandlerRef = useRef<(symbol: string, tick: Tick) => void>(() => undefined);
-  const contractHandlerRef = useRef<(payload: unknown) => void>(() => undefined);
+  const tickHandlerRef = useRef<(symbol: string, tick: Tick) => void>(
+    () => undefined,
+  );
+  const contractHandlerRef = useRef<(payload: unknown) => void>(
+    () => undefined,
+  );
   const previousAccountRef = useRef(accountId);
   const previousConnectedRef = useRef(connected);
 
-  const [watched, setWatched] = useState<Set<string>>(() => new Set(QUANT_SYMBOLS));
-  const [rows, setRows] = useState<QuantScannerRow[]>(() => QUANT_UNIVERSE.map(emptyRow));
+  const [rows, setRows] = useState<QuantScannerRow[]>(() =>
+    QUANT_UNIVERSE.map(emptyRow),
+  );
   const [focusedSymbol, setFocusedSymbol] = useState<string>("JD75");
-  const [horizonMode, setHorizonMode] = useState<QuantHorizonMode>("auto");
+
   const [active, setActive] = useState<QuantPosition | null>(null);
   const [audit, setAudit] = useState<QuantAuditRow[]>([]);
   const [pnl, setPnl] = useState(0);
@@ -590,25 +668,54 @@ export default function QuantDeskPage({
   const [losses, setLosses] = useState(0);
   const [jdRounds, setJdRounds] = useState(0);
   const [volRounds, setVolRounds] = useState(0);
-  const [minEv, setMinEv] = useState(QUANT_DEFAULT_MIN_EV);
-  const [sizingMode, setSizingMode] = useState<"kelly" | "fixed">("kelly");
-  const [fixedStake, setFixedStake] = useState(QUANT_MIN_STAKE);
-  const [earlyExit, setEarlyExit] = useState(true);
-  const [capturePct, setCapturePct] = useState(QUANT_DEFAULT_CAPTURE_PCT);
-  const [stopLoss, setStopLoss] = useState(quantAutoStopLoss());
-  const [takeProfit, setTakeProfit] = useState(quantAutoTakeProfit());
-  const [slManual, setSlManual] = useState(false);
-  const [tpManual, setTpManual] = useState(false);
+
   const [armed, setArmed] = useState(false);
   const [paused, setPaused] = useState(false);
   const [hardLocked, setHardLocked] = useState(false);
   const [cooling, setCooling] = useState(false);
-  const [phase, setPhase] = useState("Warming the 10-symbol multi-horizon surface.");
+  const [phase, setPhase] = useState(
+    "Scanning only. Review the price check or let the forward test run.",
+  );
   const [quoteScanning, setQuoteScanning] = useState(false);
   const [executingSymbol, setExecutingSymbol] = useState<string | null>(null);
-  const [confirmIntent, setConfirmIntent] = useState<ConfirmIntent | null>(null);
+  const [confirmIntent, setConfirmIntent] = useState<ConfirmIntent | null>(
+    null,
+  );
   const [confirmChecked, setConfirmChecked] = useState(false);
-  const [realOk, setRealOk] = useState(false);
+  const [base, loss, target] = fields.map(amount);
+  const fixedStake =
+    base >= QUANT_MIN_STAKE && base <= QUANT_MAX_STAKE ? base : QUANT_MIN_STAKE;
+  const stopLoss = loss,
+    takeProfit = target;
+  const fieldError =
+    base < 0.35 || base > 1.5
+      ? "Stake must be $0.35 to $1.50."
+      : loss < base || loss > 100
+        ? "Stop loss must cover a stake and be at most $100."
+        : target < 0.05 || target > 100
+          ? "Take profit must be $0.05 to $100."
+          : connected && (accountKind === "unknown" || currency !== "USD")
+            ? "Use a connected USD account."
+            : "";
+  config.current = { maxTrades, stress, error: fieldError };
+  function invalidate() {
+    version.current++;
+    quotesRef.current.clear();
+    lastQuoteAttemptRef.current.clear();
+    setRows((prev) =>
+      prev.map((r) => ({
+        ...r,
+        evPct: null,
+        evPerSec: null,
+        pImplied: null,
+        quoteAgeMs: null,
+      })),
+    );
+  }
+  function updateField(i: number, v: string) {
+    setFields((prev) => prev.map((a, j) => (i === j ? v : a)));
+    if (i === 0) invalidate();
+  }
   const [advisor, setAdvisor] = useState<SessionAdvisorState | null>(null);
 
   // Synchronously mirror all interactive UI state into refs so WebSocket handlers never read stale closures.
@@ -623,14 +730,17 @@ export default function QuantDeskPage({
   sizingModeRef.current = sizingMode;
   fixedStakeRef.current = Math.max(QUANT_MIN_STAKE, fixedStake);
   earlyExitRef.current = earlyExit;
-  captureRef.current = clamp(capturePct, QUANT_CAPTURE_FLOOR, QUANT_CAPTURE_CEILING);
+  captureRef.current = clamp(
+    capturePct,
+    QUANT_CAPTURE_FLOOR,
+    QUANT_CAPTURE_CEILING,
+  );
   stopLossRef.current = Math.max(QUANT_MIN_STAKE, stopLoss);
   takeProfitRef.current = Math.max(0.05, takeProfit);
   armedRef.current = armed;
   pausedRef.current = paused;
   hardLockedRef.current = hardLocked;
   coolingRef.current = cooling;
-  realOkRef.current = realOk;
 
   const publishRows = useCallback(() => {
     const now = Date.now();
@@ -640,14 +750,28 @@ export default function QuantDeskPage({
       const signal = signalsRef.current.get(market.symbol);
       const plan = plansRef.current.get(market.symbol);
       const snapshot = quotesRef.current.get(market.symbol);
-      const fresh = plan && snapshot && snapshot.key === plan.key ? snapshot : null;
+      const fresh =
+        plan &&
+        snapshot &&
+        snapshot.key === plan.key &&
+        now - snapshot.fetchedAt <= QUOTE_LIFE
+          ? snapshot
+          : null;
       const history = historiesRef.current.get(market.symbol) ?? [];
       const prices = history.map((t) => t.quote);
-      const vol = prices.length >= 2 ? bayesianShrunkVolatility(prices, market.symbol) : null;
+      const vol =
+        prices.length >= 2
+          ? bayesianShrunkVolatility(prices, market.symbol)
+          : null;
       const bpv =
-        market.family === "jump" && prices.length >= 2 ? bipowerVolatility(prices, market.symbol) : null;
-      const effHorizon =
-        plan ? (plan.unit === "m" ? plan.duration * 60 : plan.duration) : 10;
+        market.family === "jump" && prices.length >= 2
+          ? bipowerVolatility(prices, market.symbol)
+          : null;
+      const effHorizon = plan
+        ? plan.unit === "m"
+          ? plan.duration * 60
+          : plan.duration
+        : 10;
       return {
         ...base,
         watched: watchedRef.current.has(market.symbol),
@@ -658,7 +782,9 @@ export default function QuantDeskPage({
         diffusiveAtrRatio: features?.diffusiveAtrRatio ?? null,
         efficiency30:
           market.family === "jump"
-            ? (features?.diffusiveEfficiency30 ?? features?.efficiency30 ?? null)
+            ? (features?.diffusiveEfficiency30 ??
+              features?.efficiency30 ??
+              null)
             : (features?.efficiency30 ?? null),
         hurst: features?.hurst ?? null,
         jumpCleanHurst: features?.jumpCleanHurst ?? null,
@@ -681,10 +807,12 @@ export default function QuantDeskPage({
         sigmaRealized: plan?.sigmaRealized ?? vol?.sigmaRealized ?? null,
         sigmaBpv: plan?.sigmaBpv ?? bpv?.sigmaBpv ?? null,
         sigmaImplied: fresh?.sigmaImplied ?? null,
-        pRealized: fresh?.pRealized ?? plan?.pRealized ?? null,
+        pRealized:
+          fresh && fresh.evidence.n >= MIN_WINDOWS ? fresh.pRealized : null,
         pImplied: fresh?.pImplied ?? null,
-        evPct: fresh?.evPct ?? null,
-        evPerSec: fresh?.evPerSec ?? null,
+        evPct: fresh && fresh.evidence.n >= MIN_WINDOWS ? fresh.evPct : null,
+        evPerSec:
+          fresh && fresh.evidence.n >= MIN_WINDOWS ? fresh.evPerSec : null,
         quoteAgeMs: fresh ? now - fresh.fetchedAt : null,
         historyError: historyErrorsRef.current.get(market.symbol) ?? null,
         contractError: contractErrorsRef.current.get(market.symbol) ?? null,
@@ -711,13 +839,7 @@ export default function QuantDeskPage({
       if (signal) signalsRef.current.set(symbol, signal);
       else signalsRef.current.delete(symbol);
       const capabilities = capabilitiesRef.current.get(symbol);
-      const maxAllowedStake =
-        pnlRef.current >= QUANT_KELLY_UNLOCK_PNL
-          ? Math.min(
-              QUANT_MAX_STAKE,
-              Math.max(quantStakeCap(balanceRef.current ?? 0), Number((QUANT_MIN_STAKE + pnlRef.current * 0.5).toFixed(2))),
-            )
-          : QUANT_MIN_STAKE;
+      const maxAllowedStake = fixedStakeRef.current;
       const rawCandidates =
         signal && capabilities
           ? buildMultiHorizonCandidates({
@@ -735,13 +857,29 @@ export default function QuantDeskPage({
       );
       const fallback =
         candidates.length === 0 && signal && capabilities
-          ? buildQuantTradePlan({ symbol, features, signal, capabilities, history, horizonMode: horizonModeRef.current })
+          ? buildQuantTradePlan({
+              symbol,
+              features,
+              signal,
+              capabilities,
+              history,
+              horizonMode: horizonModeRef.current,
+            })
           : null;
-      const list = candidates.length > 0 ? candidates : fallback ? [fallback] : [];
+      const list = (
+        candidates.length > 0 ? candidates : fallback ? [fallback] : []
+      ).filter(
+        (p) =>
+          checkTerms(p) &&
+          !(p.hlBarrier && spotOnlyCallPutRef.current.has(symbol)) &&
+          (p.minStake ?? QUANT_MIN_STAKE) <= fixedStakeRef.current,
+      );
       if (list.length > 0) {
         candidatePlansRef.current.set(symbol, list);
         const existingSnap = quotesRef.current.get(symbol);
-        const matching = existingSnap ? list.find((item) => item.key === existingSnap.key) : undefined;
+        const matching = existingSnap
+          ? list.find((item) => item.key === existingSnap.key)
+          : undefined;
         plansRef.current.set(symbol, matching ?? list[0]);
       } else {
         candidatePlansRef.current.delete(symbol);
@@ -764,7 +902,11 @@ export default function QuantDeskPage({
 
   const loadCapabilities = useCallback(
     async (symbol: string) => {
-      if (capabilitiesRef.current.has(symbol) || capabilityLoadingRef.current.has(symbol)) return;
+      if (
+        capabilitiesRef.current.has(symbol) ||
+        capabilityLoadingRef.current.has(symbol)
+      )
+        return;
       const session = sessionRef.current;
       if (!session) return;
       const generation = streamGenerationRef.current;
@@ -778,18 +920,33 @@ export default function QuantDeskPage({
             break;
           } catch (error) {
             if (attempt === 1) throw error;
-            await new Promise<void>((resolve) => window.setTimeout(resolve, 600));
-            if (!aliveRef.current || generation !== streamGenerationRef.current || !watchedRef.current.has(symbol)) return;
+            await new Promise<void>((resolve) =>
+              window.setTimeout(resolve, 600),
+            );
+            if (
+              !aliveRef.current ||
+              generation !== streamGenerationRef.current ||
+              !watchedRef.current.has(symbol)
+            )
+              return;
           }
         }
-        if (!aliveRef.current || generation !== streamGenerationRef.current || !watchedRef.current.has(symbol)) return;
+        if (
+          !aliveRef.current ||
+          generation !== streamGenerationRef.current ||
+          !watchedRef.current.has(symbol)
+        )
+          return;
         const capabilities = extractQuantCapabilities(offers);
         capabilitiesRef.current.set(symbol, capabilities);
         contractErrorsRef.current.delete(symbol);
         recomputeSymbol(symbol);
       } catch (error) {
         if (aliveRef.current && watchedRef.current.has(symbol)) {
-          contractErrorsRef.current.set(symbol, "contracts_for: " + describeError(error));
+          contractErrorsRef.current.set(
+            symbol,
+            "contracts_for: " + describeError(error),
+          );
           publishRows();
         }
       } finally {
@@ -812,6 +969,9 @@ export default function QuantDeskPage({
         if (session) void session.forget(subscriptionId).catch(() => undefined);
       }
       historiesRef.current.delete(symbol);
+      received.current.delete(symbol);
+      archive.current.delete(symbol);
+      if (trials.current.delete(symbol)) setGaps((n) => n + 1);
       featuresRef.current.delete(symbol);
       signalsRef.current.delete(symbol);
       candidatePlansRef.current.delete(symbol);
@@ -829,8 +989,13 @@ export default function QuantDeskPage({
   const startSymbol = useCallback(
     async (symbol: string) => {
       const session = sessionRef.current;
-      if (!session || !connectedRef.current || !watchedRef.current.has(symbol)) return;
-      if (pendingSubsRef.current.has(symbol) || activeStreamsRef.current.has(symbol)) return;
+      if (!session || !connectedRef.current || !watchedRef.current.has(symbol))
+        return;
+      if (
+        pendingSubsRef.current.has(symbol) ||
+        activeStreamsRef.current.has(symbol)
+      )
+        return;
       const token = ++streamTokenRef.current;
       const generation = streamGenerationRef.current;
       pendingSubsRef.current.set(symbol, token);
@@ -841,11 +1006,18 @@ export default function QuantDeskPage({
       publishRows();
       let history: Tick[] = [];
       try {
-        history = await session.history(symbol, QUANT_SEED_COUNT, "ticks");
+        history = await session.history(symbol, 5000, "ticks");
       } catch (error) {
         // RateLimit fallback: skip retrying ticks_history and subscribe directly to { ticks: symbol, subscribe: 1 }
-        if (!isRateLimit(error) && aliveRef.current && watchedRef.current.has(symbol)) {
-          historyErrorsRef.current.set(symbol, "history: " + describeError(error));
+        if (
+          !isRateLimit(error) &&
+          aliveRef.current &&
+          watchedRef.current.has(symbol)
+        ) {
+          historyErrorsRef.current.set(
+            symbol,
+            "history: " + describeError(error),
+          );
         }
       }
       const stillCurrent =
@@ -855,16 +1027,26 @@ export default function QuantDeskPage({
         watchedRef.current.has(symbol);
       if (!stillCurrent) return;
       const seed = seedBuffersRef.current.get(symbol);
-      historiesRef.current.set(symbol, mergeHistory(history, seed?.ticks ?? []));
+      archive.current.set(
+        symbol,
+        [...history, ...(seed?.ticks ?? [])].slice(-5000),
+      );
+      historiesRef.current.set(
+        symbol,
+        mergeHistory(history, seed?.ticks ?? []),
+      );
       seedBuffersRef.current.delete(symbol);
       recomputeSymbol(symbol);
       void loadCapabilities(symbol);
       try {
         const subscriptionId = await session.subscribeTicksFor(symbol);
         const canKeep =
-          aliveRef.current && generation === streamGenerationRef.current && watchedRef.current.has(symbol);
+          aliveRef.current &&
+          generation === streamGenerationRef.current &&
+          watchedRef.current.has(symbol);
         if (!canKeep) {
-          if (subscriptionId) void session.forget(subscriptionId).catch(() => undefined);
+          if (subscriptionId)
+            void session.forget(subscriptionId).catch(() => undefined);
           return;
         }
         if (subscriptionId) streamsRef.current.set(symbol, subscriptionId);
@@ -873,11 +1055,15 @@ export default function QuantDeskPage({
         if (error instanceof DerivError && error.code === "AlreadySubscribed") {
           activeStreamsRef.current.add(symbol);
         } else if (aliveRef.current && watchedRef.current.has(symbol)) {
-          historyErrorsRef.current.set(symbol, "stream: " + describeError(error));
+          historyErrorsRef.current.set(
+            symbol,
+            "stream: " + describeError(error),
+          );
           publishRows();
         }
       } finally {
-        if (pendingSubsRef.current.get(symbol) === token) pendingSubsRef.current.delete(symbol);
+        if (pendingSubsRef.current.get(symbol) === token)
+          pendingSubsRef.current.delete(symbol);
         if (aliveRef.current) recomputeSymbol(symbol);
       }
     },
@@ -892,7 +1078,9 @@ export default function QuantDeskPage({
           return;
         }
         const timer = window.setTimeout(() => {
-          staggerTimersRef.current = staggerTimersRef.current.filter((id) => id !== timer);
+          staggerTimersRef.current = staggerTimersRef.current.filter(
+            (id) => id !== timer,
+          );
           if (aliveRef.current && watchedRef.current.has(symbol)) {
             void startSymbol(symbol);
           }
@@ -950,6 +1138,9 @@ export default function QuantDeskPage({
       coolingRef.current = false;
       setCooling(false);
       clearCooldownTimer();
+      setPhase(
+        mode === "TP_HIT" ? "Take profit reached." : "Stop loss reached.",
+      );
       setAdvisor({
         mode,
         pnl: pnlRef.current,
@@ -973,15 +1164,20 @@ export default function QuantDeskPage({
         cooldownTimerRef.current = null;
         coolingRef.current = false;
         setCooling(false);
-        if (!aliveRef.current || pausedRef.current || hardLockedRef.current) return;
+        if (!aliveRef.current || pausedRef.current || hardLockedRef.current)
+          return;
         lastScanWindowStartRef.current = Date.now();
-        setPhase("Scanning 1HZ* + JD* multi-horizon surface for +EV.");
+        setPhase(
+          "Scanning prices. Only quotes that pass the price check qualify.",
+        );
         // Advance interleaved cursor so JD* and 1HZ* alternate first-quote priority after every trade
         for (let step = 0; step < QUANT_INTERLEAVED_SYMBOLS.length; step += 1) {
-          const idx = (quoteCursorRef.current + step) % QUANT_INTERLEAVED_SYMBOLS.length;
+          const idx =
+            (quoteCursorRef.current + step) % QUANT_INTERLEAVED_SYMBOLS.length;
           const sym = QUANT_INTERLEAVED_SYMBOLS[idx];
           if (watchedRef.current.has(sym) && plansRef.current.has(sym)) {
-            quoteCursorRef.current = (idx + 1) % QUANT_INTERLEAVED_SYMBOLS.length;
+            quoteCursorRef.current =
+              (idx + 1) % QUANT_INTERLEAVED_SYMBOLS.length;
             requestQuoteRef.current(sym);
             break;
           }
@@ -1008,18 +1204,26 @@ export default function QuantDeskPage({
       if (quoteBusyRef.current) return;
       const candidates = candidatePlansRef.current.get(symbol) ?? [];
       const fallback = plansRef.current.get(symbol);
-      const list = candidates.length > 0 ? candidates : fallback ? [fallback] : [];
+      const list =
+        candidates.length > 0 ? candidates : fallback ? [fallback] : [];
       if (list.length === 0) return;
 
       const now = Date.now();
       const snapshot = quotesRef.current.get(symbol);
-      if (snapshot && list.some((p) => p.key === snapshot.key) && now - snapshot.fetchedAt < 6_500) return;
+      if (
+        snapshot &&
+        list.some((p) => p.key === snapshot.key) &&
+        now - snapshot.fetchedAt < 6_500
+      )
+        return;
       const lastAttempt = lastQuoteAttemptRef.current.get(symbol) ?? 0;
       if (now - lastAttempt < 2_500) return;
 
       const session = sessionRef.current;
       if (!session) return;
 
+      const generation = version.current;
+      const sourceAccount = accountIdRef.current;
       quoteBusyRef.current = true;
       setQuoteScanning(true);
       lastQuoteAttemptRef.current.set(symbol, now);
@@ -1031,16 +1235,15 @@ export default function QuantDeskPage({
           let bestSnap: QuantQuoteSnapshot | null = null;
           let lastErr = "";
           for (const candidate of list.slice(0, 2)) {
-            if (!aliveRef.current || !connectedRef.current || !watchedRef.current.has(symbol)) break;
-            const stake = initialStake(
-              candidate,
-              balanceRef.current,
-              sizingModeRef.current,
-              fixedStakeRef.current,
-              snapshot ?? null,
-              pnlRef.current,
-            );
+            if (
+              !aliveRef.current ||
+              !connectedRef.current ||
+              !watchedRef.current.has(symbol)
+            )
+              break;
+            const stake = fixedStakeRef.current;
             try {
+              const requestedAt = Date.now();
               const quote = await requestPlanProposal(
                 session,
                 candidate,
@@ -1048,32 +1251,78 @@ export default function QuantDeskPage({
                 currencyRef.current || "USD",
                 spotOnlyCallPutRef.current,
               );
-              const healedPlan =
-                candidate.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
-                  ? { ...candidate, barrier: null, barrierOffset: 0, hlBarrier: false }
-                  : candidate;
-              const metrics = quantQuoteMetrics(quote, healedPlan.pRealized, healedPlan);
-              const snap: QuantQuoteSnapshot = {
-                key: candidate.key,
-                plan: healedPlan,
+              const current = candidatePlansRef.current
+                .get(symbol)
+                ?.find((p) => p.key === candidate.key);
+              if (
+                !current ||
+                Date.now() - requestedAt > 3000 ||
+                generation !== version.current ||
+                sourceAccount !== session.accountId
+              )
+                continue;
+              const snap = checkedQuote(
+                current,
                 quote,
-                pRealized: healedPlan.pRealized,
-                pImplied: metrics.pImplied,
-                evPct: metrics.evPct,
-                evPerSec: metrics.evPerSec ?? metrics.evPct / 10,
-                sigmaImplied: metrics.sigmaImplied ?? null,
-                fetchedAt: Date.now(),
-                stake: quote.ask,
-              };
-              if (!bestSnap || snap.evPerSec > bestSnap.evPerSec) {
+                archive.current.get(symbol) ?? [],
+                config.current.stress,
+              );
+              if (
+                !bestSnap ||
+                (snap.evPct >= minEvRef.current &&
+                  bestSnap.evPct < minEvRef.current) ||
+                (snap.evPct >= minEvRef.current ===
+                  bestSnap.evPct >= minEvRef.current &&
+                  snap.evPerSec > bestSnap.evPerSec)
+              )
                 bestSnap = snap;
-              }
             } catch (err) {
               lastErr = describeError(err);
             }
           }
-          if (!aliveRef.current || !connectedRef.current || !watchedRef.current.has(symbol)) return;
-          if (bestSnap) {
+          if (
+            !aliveRef.current ||
+            !connectedRef.current ||
+            !watchedRef.current.has(symbol)
+          )
+            return;
+          if (
+            generation !== version.current ||
+            sourceAccount !== accountIdRef.current ||
+            sourceAccount !== session.accountId ||
+            activeRef.current ||
+            execRef.current
+          )
+            return;
+          if (
+            bestSnap &&
+            Date.now() - bestSnap.fetchedAt < 3000 &&
+            candidatePlansRef.current
+              .get(symbol)
+              ?.some((p) => p.key === bestSnap?.key)
+          ) {
+            const ticks = archive.current.get(symbol);
+            const last = ticks?.at(-1);
+            if (
+              last &&
+              Date.now() - (received.current.get(symbol) ?? 0) < 5000 &&
+              bestSnap.evidence.n >= MIN_WINDOWS &&
+              bestSnap.raw >= minEvRef.current &&
+              !trials.current.has(symbol) &&
+              activeStreamsRef.current.has(symbol)
+            ) {
+              trials.current.set(symbol, {
+                plan: bestSnap.plan,
+                quote: bestSnap.quote,
+                ev: bestSnap.evPct,
+                raw: bestSnap.raw,
+                p: bestSnap.pRealized,
+                step: bestSnap.evidence.step,
+                last: last.epoch,
+                signalTime: Date.now(),
+                gate: minEvRef.current,
+              });
+            }
             plansRef.current.set(symbol, bestSnap.plan);
             quotesRef.current.set(symbol, bestSnap);
             quoteErrorsRef.current.delete(symbol);
@@ -1094,9 +1343,30 @@ export default function QuantDeskPage({
   requestQuoteRef.current = requestQuote;
 
   const executePlan = useCallback(
-    async (symbol: string, origin: "manual" | "auto") => {
-      if (!aliveRef.current || !connectedRef.current || execRef.current || activeRef.current || activeIdsRef.current.size > 0) return;
-      if (hardLockedRef.current || pausedRef.current || coolingRef.current) return;
+    async (
+      symbol: string,
+      origin: "manual" | "auto",
+      approval?: ConfirmIntent,
+    ) => {
+      const kind = accountKindRef.current,
+        turn = activity.current;
+      if (
+        config.current.error ||
+        kind === "unknown" ||
+        (kind === "real" && origin === "manual" && !approval)
+      )
+        return;
+      if (origin === "auto" && !armedRef.current) return;
+      if (
+        !aliveRef.current ||
+        !connectedRef.current ||
+        execRef.current ||
+        activeRef.current ||
+        activeIdsRef.current.size > 0
+      )
+        return;
+      if (hardLockedRef.current || pausedRef.current || coolingRef.current)
+        return;
       if (pnlRef.current >= takeProfitRef.current) {
         showAdvisor("TP_HIT");
         return;
@@ -1109,7 +1379,19 @@ export default function QuantDeskPage({
       if (!session) return;
       const initialPlan = plansRef.current.get(symbol);
       if (!initialPlan) {
-        if (origin === "manual") onNotice("No executable regime is active for " + symbol + ".", "bad");
+        if (origin === "manual")
+          onNotice("No executable regime is active for " + symbol + ".", "bad");
+        return;
+      }
+      const seen = quotesRef.current.get(symbol);
+      if (
+        !seen ||
+        seen.key !== initialPlan.key ||
+        Date.now() - seen.fetchedAt > QUOTE_LIFE ||
+        seen.evPct < minEvRef.current ||
+        (approval && approval.key !== initialPlan.key)
+      ) {
+        setPhase("The reviewed setup expired. Wait for a new quote.");
         return;
       }
       execRef.current = true;
@@ -1127,83 +1409,131 @@ export default function QuantDeskPage({
       const accountAtStart = accountIdRef.current;
       try {
         let planNow = initialPlan;
-        let stake = initialStake(
-          planNow,
-          balanceRef.current,
-          sizingModeRef.current,
-          fixedStakeRef.current,
-          quotesRef.current.get(symbol) ?? null,
-          pnlRef.current,
-        );
-        let quote = await requestPlanProposal(
+        const desired =
+          sizingModeRef.current === "fixed"
+            ? fixedStakeRef.current
+            : Math.min(
+                fixedStakeRef.current,
+                sizeQuantStake({
+                  mode: "kelly",
+                  balance: balanceRef.current ?? 0,
+                  quote: seen.quote,
+                  pRealized: seen.pRealized,
+                  fixedStake: fixedStakeRef.current,
+                  sessionPnl: pnlRef.current,
+                }),
+              );
+        if (desired < (initialPlan.minStake ?? QUANT_MIN_STAKE)) {
+          setPhase("Stake is below this contract's minimum.");
+          return;
+        }
+        const start = Date.now();
+        const quote = await requestPlanProposal(
           session,
           planNow,
-          stake,
-          currencyRef.current || "USD",
+          desired,
+          currencyRef.current,
           spotOnlyCallPutRef.current,
         );
-        let currentPlan = plansRef.current.get(symbol);
-        if (!currentPlan || currentPlan.key !== planNow.key) {
-          setPhase("Setup changed while quoting — no order sent.");
+        const currentPlan = plansRef.current.get(symbol);
+        if (
+          !currentPlan ||
+          currentPlan.key !== initialPlan.key ||
+          Date.now() - start > 3000 ||
+          !watchedRef.current.has(symbol)
+        ) {
+          setPhase("Setup changed or quote was slow. No order sent.");
           return;
         }
-        planNow =
-          currentPlan.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
-            ? { ...currentPlan, barrier: null, barrierOffset: 0, hlBarrier: false }
-            : currentPlan;
-        let desired = Math.max(
-          planNow.minStake ?? QUANT_MIN_STAKE,
-          sizeQuantStake({
-            mode: sizingModeRef.current,
-            balance: balanceRef.current ?? 0,
-            quote,
-            pRealized: planNow.pRealized,
-            fixedStake: fixedStakeRef.current,
-            sessionPnl: pnlRef.current,
-          }),
-        );
-        if (Math.abs(desired - stake) >= 0.01) {
-          stake = desired;
-          quote = await requestPlanProposal(
-            session,
-            planNow,
-            stake,
-            currencyRef.current || "USD",
-            spotOnlyCallPutRef.current,
-          );
-          currentPlan = plansRef.current.get(symbol);
-          if (!currentPlan || currentPlan.key !== planNow.key) {
-            setPhase("Setup changed on re-quote — no order sent.");
-            return;
-          }
-          planNow =
-            currentPlan.hlBarrier && spotOnlyCallPutRef.current.has(symbol)
-              ? { ...currentPlan, barrier: null, barrierOffset: 0, hlBarrier: false }
-              : currentPlan;
+        if (
+          approval &&
+          (quote.ask > (approval.ask ?? 0) ||
+            quote.payout / quote.ask + 1e-9 <
+              (approval.payout ?? Infinity) / (approval.ask ?? 1))
+        ) {
+          setPhase("Terms changed since review. Confirm a new quote.");
+          return;
         }
-        const metrics = quantQuoteMetrics(quote, planNow.pRealized, planNow);
-        quotesRef.current.set(symbol, {
-          key: planNow.key,
-          plan: planNow,
+        planNow = currentPlan;
+        const metrics = checkedQuote(
+          planNow,
           quote,
-          pRealized: planNow.pRealized,
-          pImplied: metrics.pImplied,
-          evPct: metrics.evPct,
-          evPerSec: metrics.evPerSec ?? metrics.evPct / 10,
-          sigmaImplied: metrics.sigmaImplied ?? null,
-          fetchedAt: Date.now(),
-          stake: quote.ask,
-        });
+          archive.current.get(symbol) ?? [],
+          config.current.stress,
+        );
+        quotesRef.current.set(symbol, metrics);
         publishRows();
         if (metrics.evPct < minEvRef.current) {
-          setPhase("EV gate rejected " + symbol + " at " + metrics.evPct.toFixed(1) + "% (need +" + minEvRef.current.toFixed(1) + "%).");
+          setPhase(
+            "EV gate rejected " +
+              symbol +
+              " at " +
+              metrics.evPct.toFixed(1) +
+              "% (need +" +
+              minEvRef.current.toFixed(1) +
+              "%).",
+          );
           if (origin === "manual") {
-            onNotice("The fresh proposal is below the +" + minEvRef.current.toFixed(1) + "% EV gate. No order sent.", "bad");
+            onNotice(
+              "The fresh proposal is below the +" +
+                minEvRef.current.toFixed(1) +
+                "% EV gate. No order sent.",
+              "bad",
+            );
           }
           return;
         }
-        if (!aliveRef.current || !connectedRef.current || accountIdRef.current !== accountAtStart || activeRef.current || hardLockedRef.current) {
+        if (
+          !aliveRef.current ||
+          !connectedRef.current ||
+          accountIdRef.current !== accountAtStart ||
+          activeRef.current ||
+          hardLockedRef.current
+        ) {
           setPhase("Session changed before the buy — no order sent.");
+          return;
+        }
+        const reason = lossCheck(
+          pnlRef.current,
+          quote.ask,
+          stopLossRef.current,
+          takeProfitRef.current,
+          auditRef.current.length,
+          config.current.maxTrades,
+        );
+        if (reason) {
+          armedRef.current = false;
+          setArmed(false);
+          setPhase(reason);
+          return;
+        }
+        if (Date.now() - (received.current.get(symbol) ?? 0) > 5000) {
+          armedRef.current = false;
+          setArmed(false);
+          setPhase("Feed stale. No order sent.");
+          return;
+        }
+        if (
+          kind !== accountKindRef.current ||
+          turn !== activity.current ||
+          !session.live ||
+          session !== sessionRef.current ||
+          session.accountId !== accountAtStart ||
+          !activeStreamsRef.current.has(symbol) ||
+          currencyRef.current !== "USD" ||
+          pausedRef.current ||
+          config.current.error ||
+          (origin === "auto" && !armedRef.current) ||
+          (kind === "real" && document.hidden) ||
+          balanceRef.current === null ||
+          !Number.isFinite(balanceRef.current) ||
+          balanceRef.current < quote.ask
+        ) {
+          armedRef.current = false;
+          setArmed(false);
+          setPhase(
+            "Paused, balance too low or account changed. No order sent.",
+          );
           return;
         }
         const buyPrice = quote.ask;
@@ -1217,19 +1547,27 @@ export default function QuantDeskPage({
           contractId = await session.buy(quote.id, buyPrice);
         } catch (error) {
           if (isAmbiguousPurchase(error)) {
-            lockEngine("Buy confirmation timed out. Execution locked; refresh before placing another order.");
+            lockEngine(
+              "Buy confirmation timed out. Execution locked; refresh before placing another order.",
+            );
           } else {
+            armedRef.current = false;
+            setArmed(false);
+            quotesRef.current.delete(symbol);
             setPhase("Buy rejected: " + describeError(error));
-            if (origin === "manual") onNotice("Buy rejected: " + describeError(error), "bad");
+            if (origin === "manual")
+              onNotice("Buy rejected: " + describeError(error), "bad");
           }
           return;
         }
-        if (!Number.isFinite(contractId) || contractId <= 0) {
-          lockEngine("Broker returned no contract id. Execution locked; refresh to reconcile.");
+        if (!Number.isSafeInteger(contractId) || contractId <= 0) {
+          lockEngine(
+            "Broker returned no contract id. Execution locked; refresh to reconcile.",
+          );
           return;
         }
         if (!aliveRef.current) {
-          void session.sell(contractId, 0).catch(() => undefined);
+          // Never send an unsolicited sell after unmount.
           return;
         }
         const currentFeatures = featuresRef.current.get(symbol);
@@ -1259,7 +1597,7 @@ export default function QuantDeskPage({
           stake: buyPrice,
           buyPrice,
           payout,
-          pRealized: planNow.pRealized,
+          pRealized: metrics.pRealized,
           pImplied: metrics.pImplied,
           posterior: planNow.posterior,
           evPct: metrics.evPct,
@@ -1288,14 +1626,29 @@ export default function QuantDeskPage({
         activeIdsRef.current.add(contractId);
         quotesRef.current.delete(symbol);
         clearSettlementTimer();
-        settleTimerRef.current = window.setTimeout(() => {
-          settleTimerRef.current = null;
-          const current = activeRef.current;
-          if (current && current.id === contractId && !current.isSold) {
-            lockEngine("Settlement update timed out for contract " + contractId + ". Execution locked; refresh and reconcile before trading.");
-          }
-        }, horizonTimeoutMs(planNow.duration, planNow.unit));
-        setPhase("OPEN — tracking contract #" + contractId + " (" + planNow.contract + " " + formatQuantDuration(planNow.duration, planNow.unit) + ").");
+        settleTimerRef.current = window.setTimeout(
+          () => {
+            settleTimerRef.current = null;
+            const current = activeRef.current;
+            if (current && current.id === contractId && !current.isSold) {
+              lockEngine(
+                "Settlement update timed out for contract " +
+                  contractId +
+                  ". Execution locked; refresh and reconcile before trading.",
+              );
+            }
+          },
+          horizonTimeoutMs(planNow.duration, planNow.unit),
+        );
+        setPhase(
+          "OPEN — tracking contract #" +
+            contractId +
+            " (" +
+            planNow.contract +
+            " " +
+            formatQuantDuration(planNow.duration, planNow.unit) +
+            ").",
+        );
         let watchId = "";
         for (let attempt = 0; attempt < 2 && !watchId; attempt += 1) {
           try {
@@ -1309,7 +1662,11 @@ export default function QuantDeskPage({
           return;
         }
         if (!watchId) {
-          lockEngine("Contract " + contractId + " opened but its settlement stream could not be attached. Execution locked; refresh to reconcile.");
+          lockEngine(
+            "Contract " +
+              contractId +
+              " opened but its settlement stream could not be attached. Execution locked; refresh to reconcile.",
+          );
           return;
         }
         watchIdsRef.current.set(contractId, watchId);
@@ -1318,14 +1675,25 @@ export default function QuantDeskPage({
         activeRef.current = next;
         setActive(next);
       } catch (error) {
+        armedRef.current = false;
+        setArmed(false);
+        quotesRef.current.delete(symbol);
         setPhase("Quote/watch error: " + describeError(error));
-        if (origin === "manual") onNotice("Execution error: " + describeError(error), "bad");
+        if (origin === "manual")
+          onNotice("Execution error: " + describeError(error), "bad");
       } finally {
         execRef.current = false;
         setExecutingSymbol(null);
       }
     },
-    [clearSettlementTimer, lockEngine, onNotice, publishRows, sessionRef, showAdvisor],
+    [
+      clearSettlementTimer,
+      lockEngine,
+      onNotice,
+      publishRows,
+      sessionRef,
+      showAdvisor,
+    ],
   );
 
   const triggerSell = useCallback(
@@ -1354,14 +1722,24 @@ export default function QuantDeskPage({
       };
       activeRef.current = next;
       setActive(next);
-      setPhase("Asymmetric early-exit sell sent on #" + position.id + " (attempt " + attempt + "/3).");
+      setPhase(
+        "Asymmetric early-exit sell sent on #" +
+          position.id +
+          " (attempt " +
+          attempt +
+          "/3).",
+      );
       // Clean sell call: sends { sell: contractId, price: 0, req_id } only (no loginid).
       void session
         .sell(position.id, 0)
         .then(() => {
           const current = activeRef.current;
           if (!current || current.id !== position.id || current.isSold) return;
-          const cleared = { ...current, sellInFlight: false, sellAcknowledged: true };
+          const cleared = {
+            ...current,
+            sellInFlight: false,
+            sellAcknowledged: true,
+          };
           activeRef.current = cleared;
           setActive(cleared);
           setPhase("Early sell accepted — awaiting sold settlement frame.");
@@ -1381,7 +1759,9 @@ export default function QuantDeskPage({
             };
             activeRef.current = benign;
             setActive(benign);
-            setPhase("Contract reached expiry settlement before sell — awaiting final payout frame.");
+            setPhase(
+              "Contract reached expiry settlement before sell — awaiting final payout frame.",
+            );
             return;
           }
           const blocked = attempt >= 3;
@@ -1396,9 +1776,13 @@ export default function QuantDeskPage({
           activeRef.current = failed;
           setActive(failed);
           if (blocked) {
-            setPhase("Early sell rejected three times; holding cleanly to expiry.");
+            setPhase(
+              "Early sell rejected three times; holding cleanly to expiry.",
+            );
           } else {
-            setPhase("Early sell rejected: " + detail + ". Will retry on a valid bid.");
+            setPhase(
+              "Early sell rejected: " + detail + ". Will retry on a valid bid.",
+            );
           }
           onNotice("Early-exit sell rejected: " + detail, "bad");
         });
@@ -1408,6 +1792,17 @@ export default function QuantDeskPage({
 
   const finalizePosition = useCallback(
     (position: QuantPosition, frame: ContractFrame) => {
+      if (
+        frame.profit === null &&
+        frame.sellPrice === null &&
+        frame.status !== "lost" &&
+        !(frame.status === "won" && frame.payout > 0)
+      ) {
+        lockEngine(
+          "Settlement amount missing. Check your statement before continuing.",
+        );
+        return;
+      }
       if (finalizingRef.current.has(position.id)) return;
       finalizingRef.current.add(position.id);
       clearSettlementTimer();
@@ -1415,24 +1810,24 @@ export default function QuantDeskPage({
       activeIdsRef.current.delete(position.id);
 
       const buyCost = frame.buyPrice > 0 ? frame.buyPrice : position.buyPrice;
-      let net: number;
-      if (frame.sellPrice !== null) {
-        net = round2(frame.sellPrice - buyCost);
-      } else if (frame.status === "won" && frame.payout > 0) {
-        net = round2(frame.payout - buyCost);
-      } else if (frame.status === "lost") {
-        net = round2(-buyCost);
-      } else if (frame.profit !== null) {
-        net = round2(frame.profit);
-      } else {
-        const fallbackProceeds = frame.bidPrice > 0 ? frame.bidPrice : 0;
-        net = round2(fallbackProceeds - buyCost);
-      }
-
+      const net = round2(
+        frame.profit ??
+          (frame.sellPrice !== null
+            ? frame.sellPrice - buyCost
+            : frame.status === "won"
+              ? frame.payout - buyCost
+              : -buyCost),
+      );
       const won = net > 0;
-      const earlyProceeds = frame.sellPrice !== null && frame.sellPrice < position.payout - 0.005 && frame.sellPrice > 0;
+      const earlyProceeds =
+        frame.sellPrice !== null &&
+        frame.sellPrice < position.payout - 0.005 &&
+        frame.sellPrice > 0;
       const exitLabel: "EARLY SELL" | "EXPIRY" =
-        position.sellAcknowledged || (position.exitMode === "early" && earlyProceeds) ? "EARLY SELL" : "EXPIRY";
+        position.sellAcknowledged ||
+        (position.exitMode === "early" && earlyProceeds)
+          ? "EARLY SELL"
+          : "EXPIRY";
 
       const row: QuantAuditRow = {
         at: new Date().toISOString(),
@@ -1473,7 +1868,9 @@ export default function QuantDeskPage({
       setActive(null);
       quotesRef.current.delete(position.symbol);
       setPhase(
-        (exitLabel === "EARLY SELL" ? "Early harvest booked " : "Expiry booked ") +
+        (exitLabel === "EARLY SELL"
+          ? "Early harvest booked "
+          : "Expiry booked ") +
           (net >= 0 ? "+" : "") +
           net.toFixed(2) +
           " " +
@@ -1490,14 +1887,54 @@ export default function QuantDeskPage({
         showAdvisor(nextWins > 0 ? "SL_PARTIAL_WINS" : "SL_ZERO_WINS");
         return;
       }
-      const breaker = edgeDriftBreaker([...auditRef.current].reverse());
-      if (breaker.triggered) {
-        showAdvisor(nextWins > 0 ? "SL_PARTIAL_WINS" : "SL_ZERO_WINS");
+      const stop = lossCheck(
+        nextPnl,
+        sizingModeRef.current === "fixed"
+          ? fixedStakeRef.current
+          : QUANT_MIN_STAKE,
+        stopLossRef.current,
+        takeProfitRef.current,
+        nextAudit.length,
+        config.current.maxTrades,
+      );
+      if (stop) {
+        armedRef.current = false;
+        setArmed(false);
+        setPhase(stop);
         return;
       }
-      beginCooldown("Settled — " + QUANT_COOLDOWN_MS / 1_000 + "s cooldown before next surface scan.");
+      const breaker = edgeDriftBreaker(
+        [...auditRef.current].reverse().filter((r) => r.exitMode === "EXPIRY"),
+      );
+      if (breaker.triggered) {
+        armedRef.current = false;
+        setArmed(false);
+        pausedRef.current = true;
+        setPaused(true);
+        setPhase(
+          "Accuracy pause · " +
+            pc(breaker.winRate) +
+            " expiry wins vs " +
+            pc(breaker.breakeven) +
+            " average break-even over " +
+            breaker.trades +
+            " trades. Review before reset.",
+        );
+        return;
+      }
+      beginCooldown(
+        "Settled — " +
+          QUANT_COOLDOWN_MS / 1_000 +
+          "s cooldown before next surface scan.",
+      );
     },
-    [beginCooldown, clearSettlementTimer, publishRows, releaseWatch, showAdvisor],
+    [
+      beginCooldown,
+      clearSettlementTimer,
+      publishRows,
+      releaseWatch,
+      showAdvisor,
+    ],
   );
 
   const handleContract = useCallback(
@@ -1511,7 +1948,10 @@ export default function QuantDeskPage({
         return;
       }
       const nowSec = Date.now() / 1000;
-      const elapsedSeconds = Math.max(0, (Date.now() - current.openedAt) / 1000);
+      const elapsedSeconds = Math.max(
+        0,
+        (Date.now() - current.openedAt) / 1000,
+      );
       const totalSeconds =
         current.unit === "t"
           ? current.duration
@@ -1530,18 +1970,29 @@ export default function QuantDeskPage({
           : current.unit === "t"
             ? frame.tickCount !== null && frame.currentTick !== null
               ? Math.max(0, frame.tickCount - frame.currentTick)
-              : Math.max(0, current.duration - Math.max(current.ticksObserved, Math.floor(elapsedSeconds)))
+              : Math.max(
+                  0,
+                  current.duration -
+                    Math.max(current.ticksObserved, Math.floor(elapsedSeconds)),
+                )
             : Math.ceil(remainingSeconds);
 
       const buyPrice = frame.buyPrice > 0 ? frame.buyPrice : current.buyPrice;
       const unrealized = frame.bidPrice - buyPrice;
       const bidHistory =
-        frame.bidPrice > 0 ? [...current.bidHistory.slice(-39), frame.bidPrice] : current.bidHistory;
+        frame.bidPrice > 0
+          ? [...current.bidHistory.slice(-39), frame.bidPrice]
+          : current.bidHistory;
 
       const next: QuantPosition = {
         ...current,
         buyPrice,
-        payout: current.contract === "ACCU" ? current.payout : frame.payout > 0 ? frame.payout : current.payout,
+        payout:
+          current.contract === "ACCU"
+            ? current.payout
+            : frame.payout > 0
+              ? frame.payout
+              : current.payout,
         bidPrice: frame.bidPrice,
         bidHistory,
         unrealized,
@@ -1579,16 +2030,24 @@ export default function QuantDeskPage({
 
   const maybeAuto = useCallback(() => {
     if (!aliveRef.current || !connectedRef.current || !armedRef.current) return;
-    if (pausedRef.current || hardLockedRef.current || coolingRef.current) return;
-    if (execRef.current || activeRef.current || activeIdsRef.current.size > 0) return;
+    if (pausedRef.current || hardLockedRef.current || coolingRef.current)
+      return;
+    if (execRef.current || activeRef.current || activeIdsRef.current.size > 0)
+      return;
     const now = Date.now();
-    const plans = [...plansRef.current.values()].filter((p) => watchedRef.current.has(p.symbol));
+    const plans = [...plansRef.current.values()].filter((p) =>
+      watchedRef.current.has(p.symbol),
+    );
     const hasReadyJdPlan = plans.some((p) => p.family === "jump");
     const hasReadyVolPlan = plans.some((p) => p.family !== "jump");
 
     const freshQuotes = [...quotesRef.current.values()].filter((snapshot) => {
       const plan = plans.find((item) => item.key === snapshot.key);
-      return plan !== undefined && now - snapshot.fetchedAt <= 14_000;
+      return (
+        plan !== undefined &&
+        now - (received.current.get(plan.symbol) ?? 0) <= 5000 &&
+        now - snapshot.fetchedAt <= QUOTE_LIFE
+      );
     });
 
     // Prevent continuous 1HZ* indices from jumping the queue before at least one JD* proposal arrives
@@ -1604,7 +2063,10 @@ export default function QuantDeskPage({
     }
 
     const totalTrades = jdRoundsRef.current + volRoundsRef.current;
-    const jdShare = totalTrades > 0 ? jdRoundsRef.current / totalTrades : QUANT_JD_TARGET_SHARE;
+    const jdShare =
+      totalTrades > 0
+        ? jdRoundsRef.current / totalTrades
+        : QUANT_JD_TARGET_SHARE;
     const ranked = rankDualPoolCandidates(
       freshQuotes.map((snapshot) => ({
         symbol: snapshot.plan.symbol,
@@ -1633,11 +2095,21 @@ export default function QuantDeskPage({
       onConnect();
       return;
     }
-    if (hardLockedRef.current || pausedRef.current || activeRef.current || execRef.current) return;
+    if (
+      hardLockedRef.current ||
+      pausedRef.current ||
+      activeRef.current ||
+      execRef.current
+    )
+      return;
     lastScanWindowStartRef.current = Date.now();
     setArmed(true);
     armedRef.current = true;
-    setPhase("ARMED — fair 1HZ* + JD* capital allocator active (gate +" + minEvRef.current.toFixed(1) + "%).");
+    setPhase(
+      "Auto Trade on. Waiting for a checked return of +" +
+        minEvRef.current.toFixed(1) +
+        "%.",
+    );
     for (const sym of QUANT_INTERLEAVED_SYMBOLS) {
       if (watchedRef.current.has(sym) && plansRef.current.has(sym)) {
         requestQuoteRef.current(sym);
@@ -1648,6 +2120,11 @@ export default function QuantDeskPage({
   }, [onConnect]);
 
   const openConfirm = useCallback((intent: ConfirmIntent) => {
+    if (intent.symbol) {
+      const q = quotesRef.current.get(intent.symbol);
+      if (!q) return;
+      intent = { ...intent, key: q.key, ask: q.stake, payout: q.quote.payout };
+    }
     confirmAccountRef.current = accountIdRef.current;
     setConfirmChecked(false);
     setConfirmIntent(intent);
@@ -1659,18 +2136,27 @@ export default function QuantDeskPage({
       return;
     }
     if (hardLockedRef.current) {
-      onNotice("Execution is hard-locked. Refresh and reconcile the open contract first.", "bad");
+      onNotice(
+        "Execution is hard-locked. Refresh and reconcile the open contract first.",
+        "bad",
+      );
       return;
     }
     if (pausedRef.current) {
-      onNotice("The session is paused by the risk advisor. Reset the session before arming.", "bad");
+      onNotice(
+        "The session is paused by the risk advisor. Reset the session before arming.",
+        "bad",
+      );
       return;
     }
     if (activeRef.current || activeIdsRef.current.size > 0 || execRef.current) {
-      onNotice("Wait for the open contract to settle before arming again.", "bad");
+      onNotice(
+        "Wait for the open contract to settle before arming again.",
+        "bad",
+      );
       return;
     }
-    if (accountKindRef.current !== "demo" && !realOkRef.current) {
+    if (accountKindRef.current !== "demo") {
       openConfirm({ kind: "arm" });
       return;
     }
@@ -1684,33 +2170,58 @@ export default function QuantDeskPage({
         return;
       }
       if (hardLockedRef.current) {
-        onNotice("Execution is hard-locked. Refresh before placing another order.", "bad");
+        onNotice(
+          "Execution is hard-locked. Refresh before placing another order.",
+          "bad",
+        );
         return;
       }
       if (pausedRef.current) {
-        onNotice("The session is paused by the risk advisor. Reset before executing.", "bad");
+        onNotice(
+          "The session is paused by the risk advisor. Reset before executing.",
+          "bad",
+        );
         return;
       }
-      if (activeRef.current || activeIdsRef.current.size > 0 || execRef.current) {
+      if (
+        activeRef.current ||
+        activeIdsRef.current.size > 0 ||
+        execRef.current
+      ) {
         onNotice("Another execution lock is active.", "bad");
         return;
       }
       if (coolingRef.current) {
-        onNotice("Post-trade cooldown active. Wait briefly before executing.", "bad");
+        onNotice(
+          "Post-trade cooldown active. Wait briefly before executing.",
+          "bad",
+        );
         return;
       }
       const plan = plansRef.current.get(symbol);
       const snapshot = quotesRef.current.get(symbol);
       if (!plan || !snapshot || snapshot.key !== plan.key) {
-        onNotice("No live proposal for " + symbol + " yet. Requesting quote now.", "bad");
+        onNotice(
+          "No live proposal for " + symbol + " yet. Requesting quote now.",
+          "bad",
+        );
         requestQuoteRef.current(symbol);
         return;
       }
+      if (armedRef.current || config.current.error) return;
       if (snapshot.evPct < minEvRef.current) {
-        onNotice(symbol + " is at " + snapshot.evPct.toFixed(1) + "% EV, below the +" + minEvRef.current.toFixed(1) + "% gate.", "bad");
+        onNotice(
+          symbol +
+            " is at " +
+            snapshot.evPct.toFixed(1) +
+            "% EV, below the +" +
+            minEvRef.current.toFixed(1) +
+            "% gate.",
+          "bad",
+        );
         return;
       }
-      if (accountKindRef.current !== "demo" && !realOkRef.current) {
+      if (accountKindRef.current !== "demo") {
         openConfirm({ kind: "execute", symbol });
         return;
       }
@@ -1722,23 +2233,35 @@ export default function QuantDeskPage({
   const confirmReal = useCallback(() => {
     const intent = confirmIntent;
     if (!intent || !confirmChecked) return;
-    if (confirmAccountRef.current !== accountIdRef.current || accountKindRef.current === "demo") {
+    if (
+      confirmAccountRef.current !== accountIdRef.current ||
+      accountKindRef.current === "demo"
+    ) {
       setConfirmIntent(null);
-      onNotice("Account changed while confirming. The real-money action was cancelled.", "bad");
+      onNotice(
+        "Account changed while confirming. The real-money action was cancelled.",
+        "bad",
+      );
       return;
     }
-    realOkRef.current = true;
-    setRealOk(true);
+
     setConfirmIntent(null);
     setConfirmChecked(false);
     if (intent.kind === "arm") armNow();
-    else if (intent.symbol) void executePlan(intent.symbol, "manual");
+    else if (intent.symbol) void executePlan(intent.symbol, "manual", intent);
   }, [armNow, confirmChecked, confirmIntent, executePlan, onNotice]);
 
   const toggleWatch = useCallback(
     (symbol: string) => {
-      if (activeRef.current || activeIdsRef.current.size > 0 || execRef.current) {
-        onNotice("Symbol routing is locked while a contract is being executed or is open.", "bad");
+      if (
+        activeRef.current ||
+        activeIdsRef.current.size > 0 ||
+        execRef.current
+      ) {
+        onNotice(
+          "Symbol routing is locked while a contract is being executed or is open.",
+          "bad",
+        );
         return;
       }
       const next = new Set(watchedRef.current);
@@ -1758,26 +2281,36 @@ export default function QuantDeskPage({
 
   const applyHorizonMode = useCallback(
     (nextMode: QuantHorizonMode) => {
+      version.current++;
       horizonModeRef.current = nextMode;
       setHorizonMode(nextMode);
       quotesRef.current.clear();
       for (const market of QUANT_UNIVERSE) {
-        if (watchedRef.current.has(market.symbol)) recomputeSymbol(market.symbol);
+        if (watchedRef.current.has(market.symbol))
+          recomputeSymbol(market.symbol);
       }
     },
     [recomputeSymbol],
   );
 
   const resetSession = useCallback(() => {
-    if (activeRef.current) {
-      onNotice("Wait for the open contract to settle before resetting the session.", "bad");
+    if (activeRef.current || execRef.current) {
+      onNotice(
+        "Wait for the open contract to settle before resetting the session.",
+        "bad",
+      );
       return;
     }
     if (hardLockedRef.current) {
-      onNotice("Hard lock requires a page refresh and reconciliation; the session cannot be reset in place.", "bad");
+      onNotice(
+        "Hard lock requires a page refresh and reconciliation; the session cannot be reset in place.",
+        "bad",
+      );
       return;
     }
     clearCooldownTimer();
+    activity.current++;
+    invalidate();
     auditRef.current = [];
     setAudit([]);
     pnlRef.current = 0;
@@ -1795,11 +2328,11 @@ export default function QuantDeskPage({
     pausedRef.current = false;
     setArmed(false);
     armedRef.current = false;
-    setRealOk(false);
-    realOkRef.current = false;
+
     setPhase("Session reset — risk counters cleared.");
     for (const market of QUANT_UNIVERSE) {
-      if (watchedRef.current.has(market.symbol)) requestQuoteRef.current(market.symbol);
+      if (watchedRef.current.has(market.symbol))
+        requestQuoteRef.current(market.symbol);
     }
   }, [clearCooldownTimer, onNotice]);
 
@@ -1814,7 +2347,7 @@ export default function QuantDeskPage({
       "Symbol",
       "Regime",
       "Contract",
-      "P_realized / P_implied",
+      "P_checked / P_implied",
       "EV %",
       "Stake",
       "Exit Mode (EARLY SELL / EXPIRY)",
@@ -1833,11 +2366,14 @@ export default function QuantDeskPage({
         csvCell(row.net.toFixed(2)),
       ].join(","),
     );
-    const blob = new Blob([[header, ...body].join("\n")], { type: "text/csv;charset=utf-8" });
+    const blob = new Blob([[header, ...body].join("\n")], {
+      type: "text/csv;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = "quant-desk-audit-" + new Date().toISOString().slice(0, 10) + ".csv";
+    anchor.download =
+      "quant-desk-audit-" + new Date().toISOString().slice(0, 10) + ".csv";
     anchor.click();
     URL.revokeObjectURL(url);
     onNotice("Quant Desk audit CSV exported.", "ok");
@@ -1849,8 +2385,10 @@ export default function QuantDeskPage({
     staggerTimersRef.current = [];
     const session = sessionRef.current;
     if (session) {
-      for (const subscriptionId of streamsRef.current.values()) void session.forget(subscriptionId).catch(() => undefined);
-      for (const watchId of watchIdsRef.current.values()) void session.forget(watchId).catch(() => undefined);
+      for (const subscriptionId of streamsRef.current.values())
+        void session.forget(subscriptionId).catch(() => undefined);
+      for (const watchId of watchIdsRef.current.values())
+        void session.forget(watchId).catch(() => undefined);
     }
     streamsRef.current.clear();
     activeStreamsRef.current.clear();
@@ -1858,6 +2396,10 @@ export default function QuantDeskPage({
     seedBuffersRef.current.clear();
     watchIdsRef.current.clear();
     historiesRef.current.clear();
+    archive.current.clear();
+    received.current.clear();
+    trials.current.clear();
+    version.current++;
     featuresRef.current.clear();
     signalsRef.current.clear();
     candidatePlansRef.current.clear();
@@ -1881,7 +2423,22 @@ export default function QuantDeskPage({
       }
       const history = historiesRef.current.get(symbol) ?? [];
       const last = history[history.length - 1];
-      if (last && last.epoch > 0 && tick.epoch > 0 && tick.epoch <= last.epoch) return;
+      if (last && last.epoch > 0 && tick.epoch > 0 && tick.epoch <= last.epoch)
+        return;
+      received.current.set(symbol, Date.now());
+      const tape = archive.current.get(symbol) ?? [];
+      tape.push(tick);
+      if (tape.length > 5000) tape.shift();
+      archive.current.set(symbol, tape);
+      const trial = trials.current.get(symbol);
+      if (trial) {
+        const result = follow(trial, tick);
+        if (result !== null) {
+          trials.current.delete(symbol);
+          if (result === "gap") setGaps((n) => n + 1);
+          else setPaper((old) => [result, ...old].slice(0, 500));
+        }
+      }
       historiesRef.current.set(symbol, mergeHistory(history, [tick]));
       historyErrorsRef.current.delete(symbol);
 
@@ -1890,8 +2447,14 @@ export default function QuantDeskPage({
       if (openPos && openPos.symbol === symbol && !openPos.isSold) {
         const nextTicksObserved = openPos.ticksObserved + 1;
         const nextRemTicks =
-          openPos.unit === "t" ? Math.max(0, openPos.duration - nextTicksObserved) : openPos.remainingTicks;
-        const updatedPos = { ...openPos, ticksObserved: nextTicksObserved, remainingTicks: nextRemTicks };
+          openPos.unit === "t"
+            ? Math.max(0, openPos.duration - nextTicksObserved)
+            : openPos.remainingTicks;
+        const updatedPos = {
+          ...openPos,
+          ticksObserved: nextTicksObserved,
+          remainingTicks: nextRemTicks,
+        };
         activeRef.current = updatedPos;
         setActive(updatedPos);
       }
@@ -1918,7 +2481,8 @@ export default function QuantDeskPage({
     const session = sessionRef.current;
     if (!session || !connected) return;
     sessionLiveRef.current = session;
-    const handler = (symbol: string, tick: Tick) => tickHandlerRef.current(symbol, tick);
+    const handler = (symbol: string, tick: Tick) =>
+      tickHandlerRef.current(symbol, tick);
     session.onTickAny = handler;
     return () => {
       if (session.onTickAny === handler) session.onTickAny = null;
@@ -1935,7 +2499,11 @@ export default function QuantDeskPage({
     const guard = (): string | null => {
       const current = activeRef.current;
       if (current) {
-        return "Contract #" + current.id + " is still open. Use early exit or wait for settlement before leaving Quant Desk.";
+        return (
+          "Contract #" +
+          current.id +
+          " is still open. Use early exit or wait for settlement before leaving Quant Desk."
+        );
       }
       if (activeIdsRef.current.size > 0 || execRef.current) {
         return "An execution is in flight. Wait for the broker acknowledgement before leaving Quant Desk.";
@@ -2004,7 +2572,9 @@ export default function QuantDeskPage({
   useEffect(() => {
     if (previousConnectedRef.current && !connected) {
       if (activeRef.current) {
-        lockEngine("Broker connection lost while a contract is open. Execution locked; refresh and reconcile before trading.");
+        lockEngine(
+          "Broker connection lost while a contract is open. Execution locked; refresh and reconcile before trading.",
+        );
       } else {
         armedRef.current = false;
         setArmed(false);
@@ -2014,20 +2584,27 @@ export default function QuantDeskPage({
       publishRows();
     }
     if (!previousConnectedRef.current && connected) {
-      setPhase("Connected — staggered 280ms seeding across 10 markets.");
+      setPhase(
+        "Scanning only. Review the price check or let the forward test run.",
+      );
     }
     previousConnectedRef.current = connected;
   }, [connected, lockEngine, publishRows, teardownStreams]);
 
   useEffect(() => {
-    if (previousAccountRef.current && previousAccountRef.current !== accountId) {
+    if (
+      previousAccountRef.current &&
+      previousAccountRef.current !== accountId
+    ) {
       armedRef.current = false;
       setArmed(false);
-      realOkRef.current = false;
-      setRealOk(false);
+
       setConfirmIntent(null);
       quotesRef.current.clear();
-      if (activeRef.current) lockEngine("Account changed while a contract is open. Execution locked; refresh and reconcile.");
+      if (activeRef.current)
+        lockEngine(
+          "Account changed while a contract is open. Execution locked; refresh and reconcile.",
+        );
       publishRows();
     }
     previousAccountRef.current = accountId;
@@ -2038,26 +2615,32 @@ export default function QuantDeskPage({
   }, [armed, minEv]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active && !executingSymbol) return;
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [active]);
+  }, [active, executingSymbol]);
 
   // Build Stochastic Cone target from either the live open position or the focused / best-EV scanner row
   const coneTarget = useMemo<StochasticConeInput | null>(() => {
     if (active) {
       const history = historiesRef.current.get(active.symbol) ?? [];
-      const currentSpot = history.length > 0 ? history[history.length - 1].quote : active.entrySpot;
+      const currentSpot =
+        history.length > 0
+          ? history[history.length - 1].quote
+          : active.entrySpot;
       const activePlan = plansRef.current.get(active.symbol);
       return {
         symbol: active.symbol,
         family: quantFamily(active.symbol) ?? undefined,
         contract: active.contract,
-        hlBarrier: Boolean(active.barrier && (active.contract === "CALL" || active.contract === "PUT")),
+        hlBarrier: Boolean(
+          active.barrier &&
+          (active.contract === "CALL" || active.contract === "PUT"),
+        ),
         growthRate: activePlan?.growthRate ?? null,
         direction: active.direction,
         duration: active.duration,
@@ -2071,7 +2654,9 @@ export default function QuantDeskPage({
         sigmaRealized: active.sigmaRealized,
         sigmaImplied: active.sigmaImplied,
         jumpHazardPct:
-          quantFamily(active.symbol) === "jump" ? mertonJumpHazard(Math.max(1, active.remainingTicks)) * 100 : null,
+          quantFamily(active.symbol) === "jump"
+            ? mertonJumpHazard(Math.max(1, active.remainingTicks)) * 100
+            : null,
         remainingTicks: Math.max(1, active.remainingTicks),
         payout: active.payout,
         buyPrice: active.buyPrice,
@@ -2084,7 +2669,10 @@ export default function QuantDeskPage({
     }
 
     const bestRow =
-      rows.find((r) => r.symbol === focusedSymbol && r.spot !== null && r.contract !== null) ??
+      rows.find(
+        (r) =>
+          r.symbol === focusedSymbol && r.spot !== null && r.contract !== null,
+      ) ??
       rows.find((r) => r.evPct !== null && r.contract !== null) ??
       rows.find((r) => r.spot !== null);
     if (!bestRow || bestRow.spot === null) return null;
@@ -2093,11 +2681,16 @@ export default function QuantDeskPage({
     const plan = plansRef.current.get(sym);
     const snap = quotesRef.current.get(sym);
     const history = historiesRef.current.get(sym) ?? [];
-    const vol = bayesianShrunkVolatility(history.map((t) => t.quote), sym);
+    const vol = bayesianShrunkVolatility(
+      history.map((t) => t.quote),
+      sym,
+    );
     const duration = plan?.duration ?? 12;
     const unit = plan?.unit ?? "t";
-    const effTicks = unit === "t" ? duration : unit === "s" ? duration : duration * 60;
-    const offset = plan?.barrierOffset ?? Math.max(0.1, vol.sigmaRealized * 3.2);
+    const effTicks =
+      unit === "t" ? duration : unit === "s" ? duration : duration * 60;
+    const offset =
+      plan?.barrierOffset ?? Math.max(0.1, vol.sigmaRealized * 3.2);
     return {
       symbol: sym,
       family: bestRow.family,
@@ -2115,7 +2708,8 @@ export default function QuantDeskPage({
       pipSize: plan?.pipSize ?? 0.01,
       sigmaRealized: Math.max(1e-4, plan?.sigmaRealized ?? vol.sigmaRealized),
       sigmaImplied: snap?.sigmaImplied ?? null,
-      jumpHazardPct: bestRow.family === "jump" ? mertonJumpHazard(effTicks) * 100 : null,
+      jumpHazardPct:
+        bestRow.family === "jump" ? mertonJumpHazard(effTicks) * 100 : null,
       remainingTicks: effTicks,
       payout: snap?.quote.payout ?? QUANT_MIN_STAKE * 1.85,
       buyPrice: snap?.quote.ask ?? QUANT_MIN_STAKE,
@@ -2128,24 +2722,26 @@ export default function QuantDeskPage({
   }, [active, focusedSymbol, rows]);
 
   const currencyCode = currency || "USD";
-  const kellyUnlocked = pnl >= QUANT_KELLY_UNLOCK_PNL;
-  const stakeCap = kellyUnlocked
-    ? Math.min(QUANT_MAX_STAKE, Math.max(quantStakeCap(balance ?? 0), Number((QUANT_MIN_STAKE + pnl * 0.5).toFixed(2))))
-    : QUANT_MIN_STAKE;
   const gatePct = clamp(minEv, QUANT_MIN_EV_FLOOR, QUANT_MAX_EV_FLOOR);
-  const effectiveCapturePct = clamp(capturePct, QUANT_CAPTURE_FLOOR, QUANT_CAPTURE_CEILING);
+  const effectiveCapturePct = clamp(
+    capturePct,
+    QUANT_CAPTURE_FLOOR,
+    QUANT_CAPTURE_CEILING,
+  );
   const totalSettled = wins + losses;
-  const winRate = totalSettled > 0 ? wins / totalSettled : null;
-  const activeMaxProfit = active ? Math.max(0, active.payout - active.buyPrice) : 0;
-  const isBreakoutContract = active ? active.contract === "ONETOUCH" || active.contract === "UPORDOWN" : false;
+  const activeMaxProfit = active
+    ? Math.max(0, active.payout - active.buyPrice)
+    : 0;
+  const isBreakoutContract = active
+    ? active.contract === "ONETOUCH" || active.contract === "UPORDOWN"
+    : false;
   const activeHarvestTarget = isBreakoutContract
     ? activeMaxProfit * QUANT_TRAILING_ARM_PCT
     : (activeMaxProfit * effectiveCapturePct) / 100;
   const activeProgress =
-    active && activeHarvestTarget > 0 ? clamp((active.unrealized / activeHarvestTarget) * 100, 0, 100) : 0;
-  const selectedAccount = accounts.find((account) => account.id === accountId) ?? null;
-  const confirmPlan = confirmIntent?.symbol ? (plansRef.current.get(confirmIntent.symbol) ?? null) : null;
-  const confirmQuote = confirmIntent?.symbol ? (quotesRef.current.get(confirmIntent.symbol) ?? null) : null;
+    active && activeHarvestTarget > 0
+      ? clamp((active.unrealized / activeHarvestTarget) * 100, 0, 100)
+      : 0;
   const phaseTone = hardLocked
     ? "border-danger/50 bg-danger/10 text-danger"
     : paused
@@ -2156,191 +2752,402 @@ export default function QuantDeskPage({
   const busy = executingSymbol !== null || active !== null || hardLocked;
 
   const disarm = () => {
+    activity.current++;
     armedRef.current = false;
     setArmed(false);
-    setPhase("Disarmed — manual Execute Setup remains available.");
+    setPhase("Auto Trade off. Open contracts are still monitored.");
   };
-
-  const changeAccount = (next: string) => {
-    if (activeRef.current || execRef.current) {
-      onNotice("Finish the open execution before switching accounts.", "bad");
-      return;
-    }
-    if (!next || next === accountId) return;
-    onAccountChange(next);
-  };
-
-  const resetStopLoss = () => {
-    setSlManual(false);
-    setStopLoss(quantAutoStopLoss());
-    stopLossRef.current = quantAutoStopLoss();
-  };
-
-  const resetTakeProfit = () => {
-    setTpManual(false);
-    setTakeProfit(quantAutoTakeProfit());
-    takeProfitRef.current = quantAutoTakeProfit();
-  };
-
+  const freeze = busy || armed || !!confirmIntent;
+  const blocked =
+    fieldError ||
+    lossCheck(
+      pnl,
+      sizingMode === "fixed" ? fixedStake : 0.35,
+      stopLoss,
+      takeProfit,
+      totalSettled,
+      maxTrades,
+    );
+  const liveQuotes = [...quotesRef.current.values()]
+    .filter(
+      (q) =>
+        watched.has(q.plan.symbol) &&
+        clock - q.fetchedAt <= QUOTE_LIFE &&
+        clock - (received.current.get(q.plan.symbol) ?? 0) <= 5000 &&
+        plansRef.current.get(q.plan.symbol)?.key === q.key,
+    )
+    .sort((a, b) => b.evPct - a.evPct);
+  const [pin, setPin] = useState("");
+  const sample = liveQuotes.find((s) => s.plan.symbol === pin) ?? liveQuotes[0];
+  const passing = liveQuotes.filter((q) => q.evPct >= gatePct).length;
+  const field =
+    "mt-1 block w-full min-w-0 rounded-lg border border-line bg-ink px-2 py-2.5 font-mono text-sm text-slate-100";
+  const gated =
+    !!blocked || paused || cooling || busy || armed || !!confirmIntent;
+  const real = accountKind === "real";
   return (
-    <div className="min-h-full w-full max-w-full overflow-x-hidden p-2.5 sm:p-4 lg:p-5">
-      <div className="mx-auto max-w-[1520px] min-w-0 space-y-3 sm:space-y-4">
-        <header className="rounded-lg border border-line bg-panel/60 p-3 sm:p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4">
-            <div className="min-w-0">
-              <p className="text-[9px] uppercase tracking-[0.26em] text-accent">
-                Page 06 · Multi-Horizon Volatility-Surface Desk
-              </p>
-              <h1 className="mt-1 text-lg font-semibold tracking-tight text-slate-100 sm:text-2xl">THE QUANT DESK</h1>
-              <p className="mt-1 max-w-3xl text-[11px] leading-relaxed text-muted">
-                Unconstrained term-structure solver (5t–20t &amp; 15s–60s) across NOTOUCH, RANGE, ONETOUCH, UPORDOWN, CALL, and PUT.
-                Inverts Deriv proposals into <span className="font-mono text-slate-200">σ_implied</span> vs{" "}
-                <span className="font-mono text-slate-200">N₀=20</span> Bayesian-shrunk <span className="font-mono text-slate-200">σ_realized</span>,
-                routing to peak <span className="font-mono text-emerald-300">EV / E[τ]</span>.
-              </p>
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                <span
-                  className={
-                    "rounded border px-2 py-1 text-[8px] font-semibold tracking-wide " +
-                    (accountKind === "real" ? "border-danger/40 bg-danger/10 text-danger" : "border-line bg-ink text-muted")
-                  }
-                >
-                  {accountKind === "real" ? "REAL MONEY" : accountKind === "demo" ? "DEMO" : "ACCOUNT"}
-                </span>
-                {accountId ? (
-                  <span className="rounded border border-line bg-ink px-2 py-1 font-mono text-[8px] text-muted">{accountId}</span>
-                ) : null}
-                <span className="rounded border border-line bg-ink px-2 py-1 font-mono text-[8px] text-slate-200">
-                  {balance === null ? "BALANCE —" : balance.toFixed(2) + " " + currencyCode}
-                </span>
-                <span
-                  className={
-                    "rounded border px-2 py-1 text-[8px] font-semibold tracking-wide " +
-                    (connected
-                      ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
-                      : "border-danger/40 bg-danger/10 text-danger")
-                  }
-                >
-                  {connected ? "WS LIVE" : "WS OFFLINE"}
-                </span>
-                <span className="rounded border border-sky-400/30 bg-sky-400/10 px-2 py-1 font-mono text-[8px] text-sky-200">
-                  {horizonMode === "auto" ? "AUTO-HORIZON (5t-60s)" : "LOCKED " + horizonMode}
-                </span>
-                <span
-                  className={
-                    "rounded border px-2 py-1 font-mono text-[8px] " +
-                    (kellyUnlocked ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200" : "border-line bg-ink text-muted")
-                  }
-                >
-                  {kellyUnlocked ? "0.25x KELLY UNLOCKED" : "$0.35 PRINCIPAL SHIELD"}
-                </span>
-                <span className="rounded border border-line bg-ink px-2 py-1 text-[8px] text-muted">
-                  {quoteScanning ? "QUOTING…" : watched.size + "/10 watched"}
-                </span>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="sr-only" htmlFor="quant-account">
-                Account
-              </label>
+    <div className="min-h-full max-w-full overflow-x-hidden p-3 text-sm text-slate-200 sm:p-5">
+      <div className="mx-auto max-w-6xl min-w-0 space-y-3">
+        <header className="flex flex-wrap items-center gap-2 justify-between">
+          <div>
+            <p className="text-[10px] uppercase tracking-widest text-teal-300">
+              Options
+            </p>
+            <h1 className="text-xl font-semibold text-white sm:text-2xl">
+              THE QUANT DESK
+            </h1>
+          </div>
+          {connected ? (
+            <div className="flex items-center gap-2">
               <select
-                id="quant-account"
+                aria-label="Account"
                 value={accountId}
-                onChange={(event) => changeAccount(event.target.value)}
-                disabled={accounts.length <= 1 || Boolean(active) || Boolean(executingSymbol) || connected === false}
-                className="max-w-[165px] rounded border border-line bg-ink px-2 py-1.5 text-[10px] text-slate-200 disabled:opacity-50"
+                disabled={freeze}
+                onChange={(e) => onAccountChange(e.target.value)}
+                className={
+                  "max-w-[190px] rounded-lg bg-panel p-2 text-xs " +
+                  (real ? "text-rose-200" : "text-teal-200")
+                }
               >
-                {accounts.length === 0 ? <option value="">Not connected</option> : null}
-                {accounts.map((account) => (
-                  <option key={account.id} value={account.id}>
-                    {account.kind === "real" ? "Real" : "Demo"} · {account.id}
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.kind.toUpperCase()} · {a.id} · {a.currency}
                   </option>
                 ))}
               </select>
-              {!connected ? (
-                <button
-                  type="button"
-                  onClick={onConnect}
-                  className="rounded border border-accent/50 bg-accent/10 px-3 py-1.5 text-[10px] font-semibold text-accent hover:bg-accent/20"
-                >
-                  Connect Deriv
-                </button>
-              ) : null}
-              {connected && !armed ? (
-                <button
-                  type="button"
-                  onClick={requestArm}
-                  disabled={hardLocked || paused || Boolean(active) || Boolean(executingSymbol)}
-                  className="rounded border border-accent/50 bg-accent px-3 py-1.5 text-[10px] font-semibold text-ink transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {paused ? "ADVISOR PAUSED" : "ARM HARVESTER"}
-                </button>
-              ) : null}
-              {connected && armed ? (
-                <button
-                  type="button"
-                  onClick={disarm}
-                  className="rounded border border-amber-400/50 bg-amber-400/10 px-3 py-1.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-400/20"
-                >
-                  DISARM
-                </button>
-              ) : null}
-              {paused && !hardLocked ? (
-                <button
-                  type="button"
-                  onClick={resetSession}
-                  className="rounded border border-line px-3 py-1.5 text-[10px] font-semibold text-slate-200 hover:bg-panel"
-                >
-                  Reset Session
-                </button>
-              ) : null}
+              <span className="text-xs font-mono">
+                {balance?.toFixed(2)} {currencyCode}
+              </span>
             </div>
-          </div>
-          <div className={"mt-3 flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 text-[10px] " + phaseTone}>
-            <p className="min-w-0 break-words">
-              <span className="font-semibold">ENGINE:</span> {phase}
-            </p>
-            <p className="font-mono">
-              {armed ? "AUTO EV/E[τ]" : "MANUAL"} · gate +{gatePct.toFixed(1)}% ·{" "}
-              {!kellyUnlocked ? "SHIELD $0.35" : sizingMode === "kelly" ? "0.25x KELLY" : "FIXED " + fixedStake.toFixed(2)}
-            </p>
-          </div>
-          {connected && accountKind !== "demo" && !realOk ? (
-            <p className="mt-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-[10px] leading-relaxed text-danger">
-              Real money requires confirmation before the first arm or manual execution. Confirmation resets on account switch.
-            </p>
-          ) : null}
+          ) : (
+            <span className="text-xs rounded-full border border-line px-3 py-1">
+              Preview
+            </span>
+          )}
         </header>
-
+        <div className="grid gap-3 items-start lg:grid-cols-2">
+          <section className="min-w-0 bg-panel border border-line rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold text-base">Trade setup</h2>
+              <span className="text-xs text-muted">
+                {connected
+                  ? rows.filter((r) => r.ready && r.watched).length +
+                    " / " +
+                    watched.size +
+                    " markets ready"
+                  : "Auto off"}
+              </span>
+            </div>
+            <fieldset
+              disabled={freeze}
+              className="space-y-3 min-w-0 disabled:opacity-70"
+            >
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                {[
+                  sizingMode === "fixed" ? "Base stake" : "Stake ceiling",
+                  "Stop loss",
+                  "Take profit",
+                ].map((title, i) => (
+                  <label key={i}>
+                    {title} <span className="text-muted">USD</span>
+                    <input
+                      inputMode="decimal"
+                      autoComplete="off"
+                      className={field}
+                      value={fields[i]}
+                      onChange={(e) => updateField(i, e.target.value)}
+                    />
+                  </label>
+                ))}
+                <label>
+                  Maximum trades
+                  <select
+                    value={maxTrades}
+                    className={field}
+                    onChange={(e) => setMaxTrades(+e.target.value)}
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 50].map(
+                      (n) => (
+                        <option key={n}>{n}</option>
+                      ),
+                    )}
+                  </select>
+                </label>
+              </div>
+              <details>
+                <summary className="cursor-pointer text-teal-200 py-1">
+                  Advanced settings ·{" "}
+                  {horizonMode === "auto"
+                    ? "Auto-Horizon Optimizer"
+                    : horizonMode}{" "}
+                  · +{gatePct}%
+                </summary>
+                <div className="mt-2 text-xs grid grid-cols-2 gap-3">
+                  <label>
+                    Duration
+                    <select
+                      value={horizonMode}
+                      className={field}
+                      onChange={(e) =>
+                        applyHorizonMode(e.target.value as QuantHorizonMode)
+                      }
+                    >
+                      {QUANT_HORIZON_MODES.map((m) => (
+                        <option key={m}>{m}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Minimum return
+                    <select
+                      className={field}
+                      value={minEv}
+                      onChange={(e) => {
+                        setMinEv(+e.target.value);
+                        invalidate();
+                      }}
+                    >
+                      {Array.from({ length: 19 }, (_, i) => i + 2).map((n) => (
+                        <option key={n} value={n}>
+                          {n}%
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Extra stress
+                    <select
+                      value={stress}
+                      className={field}
+                      onChange={(e) => {
+                        invalidate();
+                        setStress(+e.target.value);
+                      }}
+                    >
+                      {[0, 1, 2, 3, 5, 8, 10].map((n) => (
+                        <option key={n} value={n}>
+                          {n} points
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Sizing
+                    <select
+                      value={sizingMode}
+                      className={field}
+                      onChange={(e) => {
+                        setSizingMode(
+                          e.target.value === "fixed" ? "fixed" : "kelly",
+                        );
+                        invalidate();
+                      }}
+                    >
+                      <option value="fixed">Fixed</option>
+                      <option value="kelly">¼ Kelly</option>
+                    </select>
+                  </label>
+                </div>
+                <p className="text-xs text-muted my-2">
+                  {sizingMode === "fixed"
+                    ? "The stake stays fixed after wins and losses."
+                    : "Quarter Kelly starts at $0.35 and can scale after $0.50 in session profit, up to your ceiling."}{" "}
+                  The checked probability must clear the selected return on a
+                  fresh quote.
+                </p>
+                <div className="border-t border-line pt-3">
+                  <label className="flex items-center justify-between gap-2 text-[10px] text-slate-200">
+                    <span>Asymmetric early exit</span>
+                    <input
+                      type="checkbox"
+                      checked={earlyExit}
+                      onChange={(event) => setEarlyExit(event.target.checked)}
+                      className="h-3.5 w-3.5 accent-emerald-400"
+                    />
+                  </label>
+                  <div className="mt-2 flex items-center gap-2">
+                    <label
+                      htmlFor="quant-capture"
+                      className="text-[9px] text-muted"
+                    >
+                      Theta capture
+                    </label>
+                    <input
+                      id="quant-capture"
+                      type="number"
+                      min={QUANT_CAPTURE_FLOOR}
+                      max={QUANT_CAPTURE_CEILING}
+                      step={1}
+                      value={capturePct}
+                      disabled={!earlyExit}
+                      onChange={(event) => {
+                        const next = Number(event.target.value);
+                        if (Number.isFinite(next)) setCapturePct(next);
+                      }}
+                      onBlur={() =>
+                        setCapturePct(
+                          clamp(
+                            capturePct,
+                            QUANT_CAPTURE_FLOOR,
+                            QUANT_CAPTURE_CEILING,
+                          ),
+                        )
+                      }
+                      className="w-20 rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-accent/60 disabled:opacity-40"
+                    />
+                    <span className="text-[9px] text-muted">
+                      % of max net profit
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
+                    The capture rate applies to No Touch and Stays Between.
+                    Touch and Goes Outside trail once profit reaches 35% of
+                    maximum.
+                  </p>
+                </div>
+              </details>
+            </fieldset>
+            <p className="text-xs leading-5 text-slate-300">
+              Auto Trade checks one order at a time. A quote that fails the
+              price check is skipped. Session limits reset if you leave or
+              switch accounts.
+            </p>
+            {connected && real && (
+              <p className="text-xs text-rose-200">
+                Real funds at risk. Review every start or manual order.
+                Switching tabs pauses new orders.
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                disabled={connected && !armed && (gated || !watched.size)}
+                onClick={armed ? disarm : requestArm}
+                className={
+                  "flex-1 rounded-lg px-2 py-3 font-semibold disabled:opacity-40 " +
+                  (armed
+                    ? "bg-rose-700 text-white"
+                    : "bg-teal-300 text-slate-950")
+                }
+              >
+                {!connected
+                  ? "Connect to Deriv"
+                  : armed
+                    ? "Pause Auto Trade"
+                    : real
+                      ? "Review real Auto Trade"
+                      : "Start Auto Trade"}
+              </button>
+              <button
+                disabled={freeze}
+                className="rounded-lg border border-slate-600 px-3 disabled:opacity-40"
+                onClick={() => {
+                  if (
+                    !audit.length ||
+                    window.confirm(
+                      "Clear settled results and restart limits? Export your audit first.",
+                    )
+                  )
+                    resetSession();
+                }}
+              >
+                Reset
+              </button>
+            </div>
+            <p
+              role="status"
+              className={
+                "rounded-lg text-xs leading-5 border px-3 py-2 " + phaseTone
+              }
+            >
+              {hardLocked || paused
+                ? phase
+                : blocked ||
+                  (!connected
+                    ? "Connect to scan without buying. Adjust the price check example below."
+                    : !watched.size
+                      ? "Select a market in the scanner."
+                      : phase)}
+            </p>
+          </section>
+          <div className="min-w-0 space-y-3">
+            <section className="space-y-3 rounded-xl border border-line p-4 bg-panel">
+              <div className="flex justify-between items-center">
+                <h2 className="text-base font-semibold">Session</h2>
+                <span className="text-xs text-teal-200">
+                  {active ? "Position open" : armed ? "Auto on" : "Auto off"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-lg bg-ink p-3">
+                {[
+                  ["Net P&L", money(pnl)],
+                  ["Trades", totalSettled + " / " + maxTrades],
+                  [
+                    "To target",
+                    fieldError ? "—" : money(Math.max(0, takeProfit - pnl)),
+                  ],
+                  [
+                    "Loss room",
+                    fieldError ? "—" : money(Math.max(0, stopLoss + pnl)),
+                  ],
+                ].map(([a, b]) => (
+                  <div key={a}>
+                    <p className="text-xs text-muted">{a}</p>
+                    <p className="text-lg font-semibold tabular-nums">{b}</p>
+                  </div>
+                ))}
+              </div>
+              <p className="text-xs text-slate-300">
+                {wins}W / {losses}L · {passing} of {liveQuotes.length} fresh
+                quotes pass {quoteScanning ? "· updating" : ""}
+              </p>
+            </section>
+            <ReviewQuote
+              sample={sample}
+              connected={connected}
+              min={gatePct}
+              stress={stress}
+            />
+            {sample && (
+              <div className="flex gap-2">
+                <select
+                  aria-label="Inspect quote"
+                  className="bg-panel rounded-lg p-2 text-xs"
+                  value={
+                    liveQuotes.some((q) => q.plan.symbol === pin) ? pin : ""
+                  }
+                  onChange={(e) => {
+                    setPin(e.target.value);
+                    if (e.target.value) setFocusedSymbol(e.target.value);
+                  }}
+                >
+                  <option value="">Best checked</option>
+                  {liveQuotes.map((q) => (
+                    <option key={q.plan.symbol}>{q.plan.symbol}</option>
+                  ))}
+                </select>
+                <button
+                  disabled={gated || sample.evPct < gatePct}
+                  onClick={() => requestExecute(sample.plan.symbol)}
+                  className="flex-1 border border-teal-500 rounded-lg p-2 text-teal-200 disabled:opacity-40"
+                >
+                  {real ? "Review" : "Trade once"} · {sample.plan.symbol}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
         {hardLocked ? (
           <div className="rounded-lg border border-danger/60 bg-danger/10 p-3 text-[11px] leading-relaxed text-danger">
             <p className="font-semibold">EXECUTION HARD-LOCKED</p>
             <p className="mt-0.5">
-              Refresh the page, reconcile the Deriv contract ledger, then start a fresh session. Do not retry a buy blindly.
+              Refresh the page, reconcile the Deriv contract ledger, then start
+              a fresh session. Do not retry a buy blindly.
             </p>
           </div>
         ) : null}
-
-        <QuantStochasticCone target={coneTarget} currency={currencyCode} />
-
-        <QuantRegimeScanner
-          rows={rows}
-          minEv={gatePct}
-          busy={busy}
-          armed={armed}
-          paused={paused}
-          connected={connected}
-          executingSymbol={executingSymbol}
-          selectedSymbol={active ? active.symbol : focusedSymbol}
-          jdTrades={jdRounds}
-          totalTrades={jdRounds + volRounds}
-          onSelectSymbol={setFocusedSymbol}
-          onExecute={requestExecute}
-          onToggle={toggleWatch}
-        />
-
-        <div className="grid min-w-0 gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_350px]">
-          <div className="min-w-0 space-y-3 sm:space-y-4">
+        {active && (
+          <>
+            {" "}
             <section className="min-w-0 rounded-lg border border-line bg-panel/60">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-3">
                 <div className="min-w-0">
@@ -2348,7 +3155,9 @@ export default function QuantDeskPage({
                     Open Position / Asymmetric Exit Engine
                   </h2>
                   <p className="mt-0.5 text-[10px] text-muted">
-                    NOTOUCH/RANGE harvests at +{effectiveCapturePct}% capture; ONETOUCH/UPORDOWN arms a Trailing Peak-Floor Lock at +35%. Final-tick guard blocks sells at ≤1t / ≤2s.
+                    NOTOUCH/RANGE harvests at +{effectiveCapturePct}% capture;
+                    ONETOUCH/UPORDOWN arms a Trailing Peak-Floor Lock at +35%.
+                    Final-tick guard blocks sells at ≤1t / ≤2s.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -2376,27 +3185,35 @@ export default function QuantDeskPage({
                       <p className="font-mono text-sm font-semibold text-slate-100">
                         {active.symbol}{" "}
                         <span className="text-muted">
-                          {active.contract} · {formatQuantDuration(active.duration, active.unit)} · rem{" "}
-                          {active.unit === "t" ? active.remainingTicks + "t" : Math.ceil(active.remainingSeconds) + "s"}
+                          {active.contract} ·{" "}
+                          {formatQuantDuration(active.duration, active.unit)} ·
+                          rem{" "}
+                          {active.unit === "t"
+                            ? active.remainingTicks + "t"
+                            : Math.ceil(active.remainingSeconds) + "s"}
                         </span>
                       </p>
                       <p className="mt-0.5 text-[9px] text-muted">
-                        {active.regimeLabel} · P<sub>real</sub> {(active.pRealized * 100).toFixed(1)}% / P<sub>imp</sub>{" "}
-                        {(active.pImplied * 100).toFixed(1)}% · peak bid +${active.peakBidProfit.toFixed(2)}
+                        {active.regimeLabel} · P<sub>checked</sub>{" "}
+                        {(active.pRealized * 100).toFixed(1)}% / P<sub>imp</sub>{" "}
+                        {(active.pImplied * 100).toFixed(1)}% · peak bid +$
+                        {active.peakBidProfit.toFixed(2)}
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-1.5 text-[8px]">
                       <span
                         className={
                           "rounded border px-2 py-1 font-semibold " +
-                          (active.remainingTicks <= 1 || active.remainingSeconds <= 2
+                          (active.remainingTicks <= 1 ||
+                          active.remainingSeconds <= 2
                             ? "border-amber-400/40 bg-amber-400/10 text-amber-200"
                             : active.isValidToSell
                               ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
                               : "border-line bg-ink text-muted")
                         }
                       >
-                        {active.remainingTicks <= 1 || active.remainingSeconds <= 2
+                        {active.remainingTicks <= 1 ||
+                        active.remainingSeconds <= 2
                           ? "FINAL-TICK GUARD"
                           : active.isValidToSell
                             ? "SELLABLE"
@@ -2415,17 +3232,37 @@ export default function QuantDeskPage({
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-                    <Stat label="Stake / buy" value={active.buyPrice.toFixed(2) + " " + currencyCode} />
-                    <Stat label="Payout" value={active.payout.toFixed(2) + " " + currencyCode} />
-                    <Stat label="Live bid" value={active.bidPrice > 0 ? active.bidPrice.toFixed(3) : "—"} />
+                    <Stat
+                      label="Stake / buy"
+                      value={active.buyPrice.toFixed(2) + " " + currencyCode}
+                    />
+                    <Stat
+                      label="Payout"
+                      value={active.payout.toFixed(2) + " " + currencyCode}
+                    />
+                    <Stat
+                      label="Live bid"
+                      value={
+                        active.bidPrice > 0 ? active.bidPrice.toFixed(3) : "—"
+                      }
+                    />
                     <Stat
                       label="Unrealized"
-                      value={(active.unrealized >= 0 ? "+" : "") + active.unrealized.toFixed(2)}
-                      tone={active.unrealized >= 0 ? "text-accent" : "text-danger"}
+                      value={
+                        (active.unrealized >= 0 ? "+" : "") +
+                        active.unrealized.toFixed(2)
+                      }
+                      tone={
+                        active.unrealized >= 0 ? "text-accent" : "text-danger"
+                      }
                     />
                     <Stat label="Max net" value={activeMaxProfit.toFixed(2)} />
                     <Stat
-                      label={isBreakoutContract ? "Trail arm (+35%)" : "Harvest (+" + effectiveCapturePct + "%)"}
+                      label={
+                        isBreakoutContract
+                          ? "Trail arm (+35%)"
+                          : "Harvest (+" + effectiveCapturePct + "%)"
+                      }
                       value={activeHarvestTarget.toFixed(2)}
                     />
                   </div>
@@ -2434,9 +3271,13 @@ export default function QuantDeskPage({
                       <span>
                         {isBreakoutContract
                           ? "Breakout runner progress (Trailing Peak-Floor Lock)"
-                          : "Theta-harvest bid progress to " + effectiveCapturePct + "% capture"}
+                          : "Theta-harvest bid progress to " +
+                            effectiveCapturePct +
+                            "% capture"}
                       </span>
-                      <span className="font-mono">{activeProgress.toFixed(0)}%</span>
+                      <span className="font-mono">
+                        {activeProgress.toFixed(0)}%
+                      </span>
                     </div>
                     <div className="h-2 overflow-hidden rounded-full bg-ink">
                       <div
@@ -2447,445 +3288,202 @@ export default function QuantDeskPage({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-ink/50 px-2.5 py-2 text-[9px] text-muted">
                     <span>
-                      Opened {new Date(active.openedAt).toLocaleTimeString()} · barrier{" "}
+                      Opened {new Date(active.openedAt).toLocaleTimeString()} ·
+                      barrier{" "}
                       {active.barrier && active.barrier2
                         ? active.barrier + " / " + active.barrier2
-                        : active.barrier ?? "none"}
+                        : (active.barrier ?? "none")}
                     </span>
-                    <span className="font-mono">EV +{active.evPct.toFixed(1)}%</span>
+                    <span className="font-mono">
+                      EV +{active.evPct.toFixed(1)}%
+                    </span>
                   </div>
                 </div>
               ) : (
                 <div className="p-4">
                   <p className="rounded border border-dashed border-line bg-ink/30 px-3 py-5 text-center text-[11px] text-muted">
-                    No open quant position. The solver stays flat while scanning 5t–20t &amp; 15s–60s horizons for +EV setups.
+                    No open quant position. The solver stays flat while scanning
+                    5t–20t &amp; 15s–60s horizons for +EV setups.
                   </p>
                 </div>
               )}
             </section>
-
-            <section className="min-w-0 rounded-lg border border-line bg-panel/60">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-3">
-                <div>
-                  <h2 className="text-sm font-semibold tracking-tight text-slate-100">Trade Audit Log</h2>
-                  <p className="mt-0.5 text-[10px] text-muted">
-                    Settled outcomes only (<span className="font-mono">is_sold = 1</span>). Exact net P&amp;L from settled proceeds minus buy price.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={exportAudit}
-                  className="rounded border border-line px-2.5 py-1.5 text-[9px] font-semibold text-slate-200 hover:bg-ink"
-                >
-                  Export CSV
-                </button>
-              </div>
-              <div className="overflow-x-auto p-2">
-                <table className="w-full min-w-[820px] border-separate border-spacing-y-1 text-left text-[10px]">
-                  <thead className="text-[8px] uppercase tracking-widest text-muted">
-                    <tr>
-                      <th className="px-2 py-1">Timestamp</th>
-                      <th className="px-2 py-1">Symbol</th>
-                      <th className="px-2 py-1">Regime</th>
-                      <th className="px-2 py-1">Contract</th>
-                      <th className="px-2 py-1">
-                        P<sub>realized</sub> / P<sub>implied</sub>
-                      </th>
-                      <th className="px-2 py-1">EV %</th>
-                      <th className="px-2 py-1">Stake</th>
-                      <th className="px-2 py-1">Exit Mode</th>
-                      <th className="px-2 py-1 text-right">Net P&amp;L</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {audit.length === 0 ? (
-                      <tr>
-                        <td colSpan={9} className="rounded border border-dashed border-line px-3 py-6 text-center text-[10px] text-muted">
-                          No settled quant trades yet. Audit rows appear only after sold confirmation.
-                        </td>
-                      </tr>
-                    ) : (
-                      audit.map((row, index) => (
-                        <tr key={row.at + "-" + row.symbol + "-" + index} className="bg-ink/40">
-                          <td className="rounded-l border-y border-l border-line px-2 py-2 font-mono text-[9px] text-muted">
-                            {new Date(row.at).toLocaleString()}
-                          </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-slate-100">{row.symbol}</td>
-                          <td className="border-y border-line px-2 py-2">
-                            <span className="rounded border border-line bg-ink px-1.5 py-0.5 text-[8px] text-slate-200">
-                              {row.regime}
-                            </span>
-                          </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-slate-200">{row.contract}</td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
-                            {row.pRealized.toFixed(3)} / {row.pImplied.toFixed(3)}
-                          </td>
-                          <td className="border-y border-line px-2 py-2">
-                            <span
-                              className={
-                                "rounded border px-1.5 py-0.5 font-mono text-[9px] " +
-                                (row.evPct >= 0
-                                  ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
-                                  : "border-danger/40 bg-danger/10 text-danger")
-                              }
-                            >
-                              {row.evPct.toFixed(1)}%
-                            </span>
-                          </td>
-                          <td className="border-y border-line px-2 py-2 font-mono text-slate-200">{row.stake.toFixed(2)}</td>
-                          <td className="border-y border-line px-2 py-2">
-                            <span
-                              className={
-                                "rounded border px-1.5 py-0.5 text-[8px] " +
-                                (row.exitMode === "EARLY SELL"
-                                  ? "border-accent/40 bg-accent/10 text-accent"
-                                  : "border-line bg-ink text-muted")
-                              }
-                            >
-                              {row.exitMode}
-                            </span>
-                          </td>
-                          <td
-                            className={
-                              "rounded-r border-y border-r border-line px-2 py-2 text-right font-mono font-semibold " +
-                              (row.net >= 0 ? "text-accent" : "text-danger")
-                            }
-                          >
-                            {row.net >= 0 ? "+" : ""}
-                            {row.net.toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <section className="min-w-0 rounded-lg border border-line bg-panel/60">
-              <div className="border-b border-line px-3 py-3">
-                <h2 className="text-sm font-semibold tracking-tight text-slate-100">
-                  Multi-Horizon Volatility-Surface Playbook
-                </h2>
-                <p className="mt-0.5 text-[10px] text-muted">
-                  Matches each microstructure regime to the contract convexity and duration window maximizing EV / E[τ].
-                </p>
-              </div>
-              <div className="grid gap-2 p-3 sm:grid-cols-2">
-                <article className="rounded border border-emerald-400/25 bg-emerald-400/[0.04] p-2.5">
-                  <p className="font-mono text-[8px] tracking-widest text-emerald-300">01 · QUIET THETA HARVEST</p>
-                  <p className="mt-1 text-[10px] font-semibold text-slate-100">Compression ≤ 0.78 · σ_imp &gt; σ_real</p>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Routes into 10t–15t / 15s–30s NOTOUCH or RANGE so +Θ decay lifts resale bids into the 60%–65% early-harvest target well before the final tick.
-                  </p>
-                </article>
-                <article className="rounded border border-amber-400/25 bg-amber-400/[0.04] p-2.5">
-                  <p className="font-mono text-[8px] tracking-widest text-amber-300">02 · POST-JUMP IV CRUSH</p>
-                  <p className="mt-1 text-[10px] font-semibold text-slate-100">JD10–JD100 · |ΔS| ≥ 3.5×ATR15 · ≤ 2t</p>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Exploits inflated post-jump implied vol via widened 8t–15t NOTOUCH / RANGE corridors while immediate re-jump hazard is &lt;1%.
-                  </p>
-                </article>
-                <article className="rounded border border-fuchsia-400/25 bg-fuchsia-400/[0.04] p-2.5">
-                  <p className="font-mono text-[8px] tracking-widest text-fuchsia-300">03 · GAMMA BREAKOUT</p>
-                  <p className="mt-1 text-[10px] font-semibold text-slate-100">3t impulse ≥ 1.55×ATR15 · ER3 ≥ 0.65</p>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Routes into short 5t–8t ONETOUCH or UPORDOWN for peak Γ convexity, holding explosive runners with a +35% Trailing Peak-Floor Lock.
-                  </p>
-                </article>
-                <article className="rounded border border-sky-400/25 bg-sky-400/[0.04] p-2.5">
-                  <p className="font-mono text-[8px] tracking-widest text-sky-300">04 · LOCKED PERSISTENT DRIFT</p>
-                  <p className="mt-1 text-[10px] font-semibold text-slate-100">ER30 ≥ 0.62 · H &gt; 0.55</p>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Follows persistent directional drift on 5t–10t CALL/PUT or directional ONETOUCH with N₀=20 Beta-Binomial shrinkage.
-                  </p>
-                </article>
-              </div>
-            </section>
+          </>
+        )}
+        <QuantReview
+          paper={paper}
+          pending={trials.current.size}
+          gaps={gaps}
+          clear={() => {
+            trials.current.clear();
+            setPaper([]);
+            setGaps(0);
+          }}
+        />
+        <QuantRegimeScanner
+          rows={rows.map((r) => {
+            const q = quotesRef.current.get(r.symbol);
+            return !q ||
+              clock - q.fetchedAt > QUOTE_LIFE ||
+              clock - (received.current.get(r.symbol) ?? 0) > 5000
+              ? {
+                  ...r,
+                  pRealized: null,
+                  pImplied: null,
+                  evPct: null,
+                  evPerSec: null,
+                  quoteAgeMs: null,
+                }
+              : r;
+          })}
+          minEv={gatePct}
+          busy={freeze || !!blocked || cooling}
+          armed={armed}
+          paused={paused}
+          connected={connected}
+          executingSymbol={executingSymbol}
+          selectedSymbol={active ? active.symbol : focusedSymbol}
+          jdTrades={jdRounds}
+          totalTrades={jdRounds + volRounds}
+          onSelectSymbol={(s) => {
+            setPin(s);
+            setFocusedSymbol(s);
+          }}
+          onExecute={requestExecute}
+          onToggle={toggleWatch}
+        />
+        <details className="rounded-xl border border-line bg-panel p-3">
+          <summary className="text-teal-200 cursor-pointer">
+            Stochastic Probability Cone · {active?.symbol ?? focusedSymbol}
+          </summary>
+          <QuantStochasticCone target={coneTarget} currency={currencyCode} />
+        </details>
+        <section className="min-w-0 rounded-lg border border-line bg-panel/60">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-3">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight text-slate-100">
+                Trade Audit Log
+              </h2>
+              <p className="mt-0.5 text-[10px] text-muted">
+                Settled outcomes only (
+                <span className="font-mono">is_sold = 1</span>). Exact net
+                P&amp;L from settled proceeds minus buy price.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={exportAudit}
+              className="rounded border border-line px-2.5 py-1.5 text-[9px] font-semibold text-slate-200 hover:bg-ink"
+            >
+              Export CSV
+            </button>
           </div>
-
-          <aside className="min-w-0 space-y-3 sm:space-y-4">
-            <section className="rounded-lg border border-line bg-panel/60">
-              <div className="border-b border-line px-3 py-3">
-                <h2 className="text-sm font-semibold tracking-tight text-slate-100">Horizon &amp; Risk Governor</h2>
-                <p className="mt-0.5 text-[10px] text-muted">
-                  Auto-Horizon Optimizer, $13.00 Principal Shield, and one-contract lock.
-                </p>
-              </div>
-              <div className="space-y-3 p-3">
-                <div>
-                  <div className="flex items-center justify-between text-[10px] text-slate-200">
-                    <label htmlFor="quant-horizon">Horizon optimizer</label>
-                    <span className="rounded border border-sky-400/30 bg-sky-400/10 px-1.5 py-0.5 font-mono text-[8px] text-sky-200">
-                      {horizonMode === "auto" ? "AUTO EV/E[τ]" : "LOCKED " + horizonMode}
-                    </span>
-                  </div>
-                  <select
-                    id="quant-horizon"
-                    value={horizonMode}
-                    disabled={busy}
-                    onChange={(event) => applyHorizonMode(event.target.value as QuantHorizonMode)}
-                    className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-[11px] text-slate-100 outline-none focus:border-accent/60 disabled:opacity-50"
-                  >
-                    {QUANT_HORIZON_MODES.map((m) => (
-                      <option key={m} value={m}>
-                        {m === "auto" ? "Auto-Horizon Optimizer (5t–20t & 15s–60s)" : "Manual Lock: " + m}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="mt-1 text-[9px] text-muted">
-                    Auto mode selects 10t–15t / 15s–30s for theta harvest and 5t–8t for gamma breakouts.
-                  </p>
-                </div>
-
-                <div className="border-t border-line pt-3">
-                  <div className="flex items-center justify-between text-[10px] text-slate-200">
-                    <label htmlFor="quant-ev">Strict EV gate</label>
-                    <span className="rounded border border-line px-1.5 py-0.5 font-mono text-[9px] text-muted">
-                      +{gatePct.toFixed(1)}%
-                    </span>
-                  </div>
-                  <input
-                    id="quant-ev"
-                    type="number"
-                    min={QUANT_MIN_EV_FLOOR}
-                    max={QUANT_MAX_EV_FLOOR}
-                    step={0.5}
-                    value={minEv}
-                    onChange={(event) => {
-                      const next = Number(event.target.value);
-                      if (Number.isFinite(next)) setMinEv(next);
-                    }}
-                    onBlur={() => setMinEv(clamp(minEv, QUANT_MIN_EV_FLOOR, QUANT_MAX_EV_FLOOR))}
-                    className="mt-1 w-full rounded border border-line bg-ink px-2 py-1.5 font-mono text-[11px] text-slate-100 outline-none focus:border-accent/60"
-                  />
-                </div>
-
-                <div className="border-t border-line pt-3">
-                  <div className="flex items-center justify-between text-[10px] text-slate-200">
-                    <span>Position sizing</span>
-                    <span className={"font-mono text-[8px] " + (kellyUnlocked ? "text-emerald-300" : "text-amber-300")}>
-                      {kellyUnlocked ? "PROFIT SCALING ON" : "SHIELD <=+$0.50"}
-                    </span>
-                  </div>
-                  <div className="mt-1 grid grid-cols-2 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setSizingMode("kelly")}
-                      className={
-                        "rounded border px-2 py-1.5 text-[9px] font-semibold " +
-                        (sizingMode === "kelly"
-                          ? "border-accent/50 bg-accent/10 text-accent"
-                          : "border-line bg-ink text-muted")
-                      }
+          <div className="overflow-x-auto p-2">
+            <table className="w-full min-w-[820px] border-separate border-spacing-y-1 text-left text-[10px]">
+              <thead className="text-[8px] uppercase tracking-widest text-muted">
+                <tr>
+                  <th className="px-2 py-1">Timestamp</th>
+                  <th className="px-2 py-1">Symbol</th>
+                  <th className="px-2 py-1">Regime</th>
+                  <th className="px-2 py-1">Contract</th>
+                  <th className="px-2 py-1">
+                    P<sub>checked</sub> / P<sub>implied</sub>
+                  </th>
+                  <th className="px-2 py-1">EV %</th>
+                  <th className="px-2 py-1">Stake</th>
+                  <th className="px-2 py-1">Exit Mode</th>
+                  <th className="px-2 py-1 text-right">Net P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {audit.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={9}
+                      className="rounded border border-dashed border-line px-3 py-6 text-center text-[10px] text-muted"
                     >
-                      Quarter-Kelly (0.25×)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSizingMode("fixed")}
-                      className={
-                        "rounded border px-2 py-1.5 text-[9px] font-semibold " +
-                        (sizingMode === "fixed"
-                          ? "border-accent/50 bg-accent/10 text-accent"
-                          : "border-line bg-ink text-muted")
-                      }
+                      No settled quant trades yet. Audit rows appear only after
+                      sold confirmation.
+                    </td>
+                  </tr>
+                ) : (
+                  audit.map((row, index) => (
+                    <tr
+                      key={row.at + "-" + row.symbol + "-" + index}
+                      className="bg-ink/40"
                     >
-                      Fixed base
-                    </button>
-                  </div>
-                  {sizingMode === "fixed" ? (
-                    <div className="mt-2 flex items-center gap-2">
-                      <label htmlFor="quant-fixed" className="text-[9px] text-muted">
-                        Base stake
-                      </label>
-                      <input
-                        id="quant-fixed"
-                        type="number"
-                        min={QUANT_MIN_STAKE}
-                        max={QUANT_MAX_STAKE}
-                        step={QUANT_STAKE_STEP}
-                        value={fixedStake}
-                        onChange={(event) => {
-                          const next = Number(event.target.value);
-                          if (Number.isFinite(next)) setFixedStake(next);
-                        }}
-                        onBlur={() => setFixedStake(clamp(fixedStake, QUANT_MIN_STAKE, QUANT_MAX_STAKE))}
-                        className="w-24 rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-accent/60"
-                      />
-                      <span className="font-mono text-[9px] text-muted">{currencyCode}</span>
-                    </div>
-                  ) : null}
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    $13.00 Principal Shield locks stake at <span className="font-mono text-slate-200">$0.35</span> while session P&amp;L &lt; +$0.50.
-                    Quarter-Kelly (capped at $1.50) scales strictly out of realized profit (active cap:{" "}
-                    <span className="font-mono text-slate-200">${stakeCap.toFixed(2)}</span>).
-                  </p>
-                </div>
-
-                <div className="border-t border-line pt-3">
-                  <label className="flex items-center justify-between gap-2 text-[10px] text-slate-200">
-                    <span>Asymmetric early exit</span>
-                    <input
-                      type="checkbox"
-                      checked={earlyExit}
-                      onChange={(event) => setEarlyExit(event.target.checked)}
-                      className="h-3.5 w-3.5 accent-emerald-400"
-                    />
-                  </label>
-                  <div className="mt-2 flex items-center gap-2">
-                    <label htmlFor="quant-capture" className="text-[9px] text-muted">
-                      Theta capture
-                    </label>
-                    <input
-                      id="quant-capture"
-                      type="number"
-                      min={QUANT_CAPTURE_FLOOR}
-                      max={QUANT_CAPTURE_CEILING}
-                      step={1}
-                      value={capturePct}
-                      disabled={!earlyExit}
-                      onChange={(event) => {
-                        const next = Number(event.target.value);
-                        if (Number.isFinite(next)) setCapturePct(next);
-                      }}
-                      onBlur={() => setCapturePct(clamp(capturePct, QUANT_CAPTURE_FLOOR, QUANT_CAPTURE_CEILING))}
-                      className="w-20 rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-accent/60 disabled:opacity-40"
-                    />
-                    <span className="text-[9px] text-muted">% of max net profit</span>
-                  </div>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Default 62% on NOTOUCH/RANGE; ONETOUCH/UPORDOWN trails at +35% peak arm (78% pullback floor).
-                  </p>
-                </div>
-
-                <div className="border-t border-line pt-3">
-                  <div className="flex items-center justify-between text-[10px] text-slate-200">
-                    <span>Auto stop loss</span>
-                    <span className="rounded border border-line px-1.5 py-0.5 text-[8px] text-muted">
-                      {slManual ? "CUSTOM" : "AUTO"}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={QUANT_MIN_STAKE}
-                      step={QUANT_STAKE_STEP}
-                      value={stopLoss}
-                      onChange={(event) => {
-                        const next = Number(event.target.value);
-                        if (Number.isFinite(next)) {
-                          setSlManual(true);
-                          setStopLoss(next);
-                          stopLossRef.current = next;
+                      <td className="rounded-l border-y border-l border-line px-2 py-2 font-mono text-[9px] text-muted">
+                        {new Date(row.at).toLocaleString()}
+                      </td>
+                      <td className="border-y border-line px-2 py-2 font-mono text-slate-100">
+                        {row.symbol}
+                      </td>
+                      <td className="border-y border-line px-2 py-2">
+                        <span className="rounded border border-line bg-ink px-1.5 py-0.5 text-[8px] text-slate-200">
+                          {row.regime}
+                        </span>
+                      </td>
+                      <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
+                        {row.contract}
+                      </td>
+                      <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
+                        {row.pRealized.toFixed(3)} / {row.pImplied.toFixed(3)}
+                      </td>
+                      <td className="border-y border-line px-2 py-2">
+                        <span
+                          className={
+                            "rounded border px-1.5 py-0.5 font-mono text-[9px] " +
+                            (row.evPct >= 0
+                              ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
+                              : "border-danger/40 bg-danger/10 text-danger")
+                          }
+                        >
+                          {row.evPct.toFixed(1)}%
+                        </span>
+                      </td>
+                      <td className="border-y border-line px-2 py-2 font-mono text-slate-200">
+                        {row.stake.toFixed(2)}
+                      </td>
+                      <td className="border-y border-line px-2 py-2">
+                        <span
+                          className={
+                            "rounded border px-1.5 py-0.5 text-[8px] " +
+                            (row.exitMode === "EARLY SELL"
+                              ? "border-accent/40 bg-accent/10 text-accent"
+                              : "border-line bg-ink text-muted")
+                          }
+                        >
+                          {row.exitMode}
+                        </span>
+                      </td>
+                      <td
+                        className={
+                          "rounded-r border-y border-r border-line px-2 py-2 text-right font-mono font-semibold " +
+                          (row.net >= 0 ? "text-accent" : "text-danger")
                         }
-                      }}
-                      onBlur={() => setStopLoss(clamp(stopLoss, QUANT_MIN_STAKE, 100))}
-                      className="w-24 rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-accent/60"
-                    />
-                    <span className="font-mono text-[9px] text-muted">{currencyCode}</span>
-                    <button type="button" onClick={resetStopLoss} className="ml-auto text-[8px] text-accent hover:underline">
-                      Reset to Auto
-                    </button>
-                  </div>
-                  <div className="mt-2 flex items-center justify-between text-[10px] text-slate-200">
-                    <span>Auto take profit</span>
-                    <span className="rounded border border-line px-1.5 py-0.5 text-[8px] text-muted">
-                      {tpManual ? "CUSTOM" : "AUTO"}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0.05}
-                      step={0.05}
-                      value={takeProfit}
-                      onChange={(event) => {
-                        const next = Number(event.target.value);
-                        if (Number.isFinite(next)) {
-                          setTpManual(true);
-                          setTakeProfit(next);
-                          takeProfitRef.current = next;
-                        }
-                      }}
-                      onBlur={() => setTakeProfit(clamp(takeProfit, 0.05, 100))}
-                      className="w-24 rounded border border-line bg-ink px-2 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-accent/60"
-                    />
-                    <span className="font-mono text-[9px] text-muted">{currencyCode}</span>
-                    <button type="button" onClick={resetTakeProfit} className="ml-auto text-[8px] text-accent hover:underline">
-                      Reset to Auto
-                    </button>
-                  </div>
-                  <p className="mt-1 text-[9px] leading-relaxed text-muted">
-                    Auto SL = ${QUANT_AUTO_STOP_LOSS.toFixed(2)}; Auto TP = ${QUANT_AUTO_TAKE_PROFIT.toFixed(2)}.
-                  </p>
-                </div>
-              </div>
-            </section>
-
-            <section className="rounded-lg border border-line bg-panel/60 p-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold tracking-tight text-slate-100">Session Telemetry</h2>
-                <span className="text-[8px] uppercase tracking-widest text-muted">
-                  {paused ? "paused" : armed ? "armed" : "manual"}
-                </span>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <Stat
-                  label="Realized P&L"
-                  value={(pnl >= 0 ? "+" : "") + pnl.toFixed(2) + " " + currencyCode}
-                  tone={pnl >= 0 ? "text-accent" : "text-danger"}
-                />
-                <Stat label="Win rate" value={winRate === null ? "—" : (winRate * 100).toFixed(0) + "%"} />
-                <Stat label="Trades settled" value={totalSettled} />
-                <Stat label="W / L" value={wins + " / " + losses} />
-                <Stat
-                  label="JD* / 1HZ* Rounds"
-                  value={jdRounds + " / " + volRounds}
-                  tone="text-sky-200"
-                />
-                <Stat
-                  label="JD* Share (30-60%)"
-                  value={
-                    jdRounds + volRounds > 0
-                      ? Math.round((jdRounds / (jdRounds + volRounds)) * 100) + "%"
-                      : "Target 45%"
-                  }
-                  tone="text-emerald-200"
-                />
-              </div>
-              <div className="mt-2">
-                <div className="flex items-center justify-between text-[9px] text-muted">
-                  <span>Edge-drift breaker</span>
-                  <span className="font-mono">
-                    {Math.min(totalSettled, QUANT_BREAKER_MIN_TRADES)}/{QUANT_BREAKER_MIN_TRADES}
-                  </span>
-                </div>
-                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-ink">
-                  <div
-                    className="h-full rounded-full bg-amber-400"
-                    style={{ width: Math.min(100, (totalSettled / QUANT_BREAKER_MIN_TRADES) * 100).toFixed(1) + "%" }}
-                  />
-                </div>
-              </div>
-              <div className="mt-3 border-t border-line pt-2 text-[9px] text-muted">
-                <p>Account: {selectedAccount ? selectedAccount.kind.toUpperCase() + " · " + selectedAccount.id : "not connected"}</p>
-                <p className="mt-0.5">
-                  Currency: {currencyCode} · active stake cap ${stakeCap.toFixed(2)} · 1 open contract max
-                </p>
-              </div>
-            </section>
-          </aside>
-        </div>
-
-        <footer className="rounded border border-line bg-ink/30 px-3 py-2 text-[9px] leading-relaxed text-muted">
-          Implied and Bayesian-shrunk realized volatilities are finite-sample models, not guarantees. Synthetic options can expire worthless even when estimated EV is positive. Demo-test all multi-horizon routes before trading real funds.
-        </footer>
+                      >
+                        {row.net >= 0 ? "+" : ""}
+                        {row.net.toFixed(2)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <p className="text-xs text-muted">
+          Estimates are for expiry. An early sale changes your return. No
+          positive edge has been established.
+        </p>
       </div>
-
       <Modal
         open={confirmIntent !== null}
-        title={confirmIntent?.kind === "arm" ? "Confirm real-money arming" : "Confirm real-money execution"}
+        title={
+          confirmIntent?.kind === "arm"
+            ? "Confirm real-money arming"
+            : "Confirm real-money execution"
+        }
         onClose={() => {
           setConfirmIntent(null);
           setConfirmChecked(false);
@@ -2894,22 +3492,27 @@ export default function QuantDeskPage({
         {confirmIntent ? (
           <div className="mt-3 space-y-3 text-[11px] leading-relaxed text-slate-300">
             <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
-              This action can spend real funds on account <span className="font-mono">{accountId}</span>.
+              This action can spend real funds on account{" "}
+              <span className="font-mono">{accountId}</span>.
             </p>
-            {confirmIntent.kind === "execute" && confirmPlan ? (
-              <div className="rounded border border-line bg-ink/50 p-2.5 font-mono text-[10px] text-slate-200">
-                <p>
-                  {confirmPlan.symbol} · {confirmPlan.contract} · {formatQuantDuration(confirmPlan.duration, confirmPlan.unit)} · barrier{" "}
-                  {confirmPlan.barrier && confirmPlan.barrier2
-                    ? confirmPlan.barrier + " / " + confirmPlan.barrier2
-                    : confirmPlan.barrier ?? "none"}
-                </p>
-                <p className="mt-1">
-                  P<sub>realized</sub> {confirmPlan.pRealized.toFixed(3)} · EV {confirmQuote?.evPct.toFixed(1) ?? "—"}% · stake{" "}
-                  {confirmQuote?.stake.toFixed(2) ?? "—"} {currencyCode}
-                </p>
-              </div>
-            ) : null}
+            <p>
+              {confirmIntent.kind === "arm"
+                ? "Up to " +
+                  (maxTrades - totalSettled) +
+                  " additional orders with Auto Trade."
+                : "One manual order."}{" "}
+              {sizingMode === "fixed" ? "Stake" : "Stake ceiling"}{" "}
+              {money(fixedStake)}. Session stop loss {money(stopLoss)} · take
+              profit {money(takeProfit)}. Current net {money(pnl)}.
+            </p>
+            {confirmIntent.kind === "execute" && (
+              <p className="break-words font-mono">
+                {confirmIntent.key} · Reviewed price{" "}
+                {money(confirmIntent.ask ?? 0)} for{" "}
+                {money(confirmIntent.payout ?? 0)} total payout. A smaller stake
+                must keep or improve the payout ratio.
+              </p>
+            )}
             <label className="flex items-start gap-2 rounded border border-line bg-ink/40 px-3 py-2">
               <input
                 type="checkbox"
@@ -2918,7 +3521,10 @@ export default function QuantDeskPage({
                 className="mt-0.5 h-3.5 w-3.5 accent-red-400"
               />
               <span>
-                I understand this is <span className="font-semibold text-danger">real money</span>, that model edge is an estimate, and that contracts can expire worthless.
+                I understand this is{" "}
+                <span className="font-semibold text-danger">real money</span>,
+                that model edge is an estimate, and that contracts can expire
+                worthless.
               </span>
             </label>
             <div className="flex justify-end gap-2">

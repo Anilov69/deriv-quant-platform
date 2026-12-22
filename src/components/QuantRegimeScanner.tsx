@@ -129,14 +129,14 @@ export default function QuantRegimeScanner({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold tracking-tight text-slate-100">
-              Multi-Horizon Volatility &amp; Jump-Diffusion Matrix
+              Market scanner
             </h2>
             <span className="rounded-full border border-line px-2 py-0.5 text-[8px] uppercase tracking-widest text-muted">
               {rows.filter((row) => row.watched).length}/{rows.length} watched
             </span>
           </div>
           <p className="mt-1 max-w-2xl text-[10px] leading-relaxed text-muted">
-            Scans 5t–20t &amp; 15s–60s horizons across 1HZ10V–1HZ100V &amp; JD10–JD100 (Bipower diffusive σ vs implied σ, Merton jump hazard λT, and fair 30%–60% JD* capital routing).
+            Select a row to inspect a market. The scanner compares contracts lasting 5–20 ticks or 15–60 seconds across Volatility and Jump indices.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -164,10 +164,9 @@ export default function QuantRegimeScanner({
           >
             {qualified.length > 0
               ? qualified.length +
-                " +EV SETUP" +
-                (qualified.length === 1 ? "" : "S") +
+                (qualified.length === 1 ? " PRICE PASSES" : " PRICES PASS") +
                 (jdQualified > 0 ? " (" + jdQualified + " JD*)" : "")
-              : "SCANNING SURFACE FOR +EV"}
+              : "NO QUALIFYING PRICE YET"}
           </span>
           <span
             className={
@@ -179,7 +178,7 @@ export default function QuantRegimeScanner({
                   : "border-line bg-ink/60 text-muted")
             }
           >
-            {paused ? "BREAKER PAUSED" : armed ? "HARVESTER ARMED" : "MANUAL / DISARMED"}
+            {paused ? "BREAKER PAUSED" : armed ? "AUTO ON" : "AUTO OFF"}
           </span>
         </div>
       </div>
@@ -205,7 +204,7 @@ export default function QuantRegimeScanner({
               <th className="px-2 py-1">Jump Hazard / H</th>
               <th className="px-2 py-1">Regime</th>
               <th className="px-2 py-1">Optimal Horizon &amp; Strategy</th>
-              <th className="px-2 py-1">P<sub>real</sub> / P<sub>imp</sub> (σ<sub>imp</sub>)</th>
+              <th className="px-2 py-1">P<sub>checked</sub> / P<sub>imp</sub> (σ<sub>imp</sub>)</th>
               <th className="px-2 py-1">EV &amp; EV/E[τ]</th>
               <th className="px-2 py-1 text-right">Action</th>
             </tr>

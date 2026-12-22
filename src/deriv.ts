@@ -42,6 +42,7 @@ export interface QuoteRequest {
   symbol: string;
   contract: string;
   barrier?: string;
+  barrier2?: string;
   /** Omit duration for multiplier proposals; tick contracts specify it explicitly. */
   duration?: number;
   /** Defaults to ticks when duration is supplied. */
@@ -494,6 +495,7 @@ export class DerivSession {
       payload.duration_unit = input.durationUnit ?? "t";
     }
     if (input.barrier !== undefined) payload.barrier = input.barrier;
+    if (input.barrier2 !== undefined) payload.barrier2 = input.barrier2;
     if (input.multiplier !== undefined) payload.multiplier = input.multiplier;
     if (input.limitOrder !== undefined) {
       const limitOrder: Record<string, number> = {};

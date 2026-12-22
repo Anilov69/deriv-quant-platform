@@ -450,6 +450,7 @@ export default function App(): ReactElement {
 
   const switchAccount = useCallback((next: string) => {
     if (paroliBusy.current) return;
+    if (routeRef.current === "quant" && quantNavigationGuardRef.current?.()) return;
     if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
@@ -460,7 +461,7 @@ export default function App(): ReactElement {
     }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
-    if (routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli") setBalance(null);
+    if (routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli" || routeRef.current === "quant") setBalance(null);
     setAccountId(next);
     void session
       .switchTo(next)
@@ -662,6 +663,7 @@ export default function App(): ReactElement {
 
   const disconnect = useCallback((): void => {
     if (paroliBusy.current) return;
+    if (routeRef.current === "quant" && quantNavigationGuardRef.current?.()) return;
     if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
@@ -773,7 +775,7 @@ export default function App(): ReactElement {
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? (route === "target" || route === "paroli" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
+            {status === "live" ? (route === "target" || route === "paroli" || route === "quant" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -934,7 +936,7 @@ export default function App(): ReactElement {
           accountKind={accountKind}
           balance={balance}
           currency={currency}
-          onConnect={() => setAuthOpen(true)}
+          onConnect={() => { setAuthOpen(true); window.scrollTo({ top: 0 }); }}
           onAccountChange={switchAccount}
           onNotice={notify}
           bindContractListener={bindQuantContractListener}

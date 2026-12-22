@@ -235,7 +235,7 @@ const QUANT_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'TAKE PROFIT HIT',
     action: 'Stop Trading for 5 Minutes',
     message:
-      'The Quant Desk reached its Take Profit target. Every stored win came from a finite-sample probability estimate, not from a guaranteed market edge; the next proposal is independent and the house margin has not changed. Step away for 5 minutes and restart at the base stake.',
+      'Your session reached its take profit. Auto Trade has stopped. The next quote may have different odds and a different payout.',
     bullets: [
       'Do not lower the EV gate or enlarge the Kelly fraction to force another setup.',
       'Review the quant audit log and export the CSV while the 5-minute timer cools down.',
@@ -250,10 +250,10 @@ const QUANT_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'STOP LOSS — PARTIAL WINS',
     action: 'Pause Trading for 10 Minutes',
     message:
-      'The Quant Desk hit its Stop Loss after at least one stored win. When the rolling win rate falls more than 15 percentage points below the average implied breakeven, the edge estimate has drifted; continuing to scan with the same assumptions would be curve-fitting to stale features. Pause for 10 minutes and let the regimes refresh.',
+      'Your net loss reached the session stop loss. Earlier wins are included in that total. Auto Trade has stopped.',
     bullets: [
       'Do not lower the EV gate or raise the stake to recover the drawdown.',
-      'Confirm the wallet still holds at least 3× the $2.10 auto stop before resuming, and prefer Demo for the first new scan.',
+      'Export the settled trades and review the largest losses before starting another session.',
     ],
     shell: 'border-amber-400/60',
     badgeTone: 'bg-amber-400 text-ink',
@@ -265,10 +265,10 @@ const QUANT_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'STOP LOSS — ZERO WINS',
     action: 'Step Away for 15 Minutes (or Switch to Demo)',
     message:
-      'No settled Quant Desk trade has produced a positive net result. The classifier can be perfectly consistent and still lose: Deriv prices in a margin, and a high realized probability does not make a binary contract certain. The edge-drift breaker has paused new execution; take 15 minutes before arming again.',
+      'Your net loss reached the session stop loss without a profitable trade. Auto Trade has stopped. A quote can pass the price check and still lose the entire stake.',
     bullets: [
       'Never restart at a higher stake or a lower EV threshold after a 0-win stop-out.',
-      'After the cooldown, verify contracts_for and live proposals on Demo before returning to Real.',
+      'You can review simulated outcomes in the forward test with Auto Trade off.',
     ],
     shell: 'border-danger/60',
     badgeTone: 'bg-danger text-ink',
