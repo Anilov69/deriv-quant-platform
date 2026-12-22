@@ -261,11 +261,48 @@ export function recordPrice(
   else stats.below++;
 }
 
+export type EntryRule = "strict" | "demoModel";
+export type OrderOrigin = "manual" | "auto" | "demoTest";
+
+// Unknown, changed and real accounts never opt into a demo rule.
+export function entryRule(kind: string, demoModel: boolean): EntryRule {
+  return kind === "demo" && demoModel ? "demoModel" : "strict";
+}
+
+export function eligiblePrice(
+  quote: { rule: EntryRule; evPct: number; evidence: Evidence },
+  min: number,
+  kind: string,
+  selected: EntryRule,
+  origin: OrderOrigin,
+  armed: boolean,
+  approved: boolean,
+) {
+  if (kind !== "demo" && kind !== "real") return false;
+  if (
+    quote.rule !== selected ||
+    selected !== entryRule(kind, selected === "demoModel")
+  )
+    return false;
+  if (
+    !Number.isFinite(quote.evPct) ||
+    !Number.isFinite(min) ||
+    min < 2 ||
+    quote.evidence.n < MIN_WINDOWS
+  )
+    return false;
+  if (origin === "demoTest") return kind === "demo" && !armed && approved;
+  if (origin === "auto" ? !armed : armed) return false;
+  if (kind === "real" && origin === "manual" && !approved) return false;
+  return quote.evPct >= min;
+}
+
 export function assess(
   plan: QuantTradePlan,
   quote: Quote,
   e: Evidence,
   stress: number,
+  rule: EntryRule = "strict",
 ) {
   const { ask, payout } = quote;
   if (
@@ -285,11 +322,13 @@ export function assess(
   const enough = e.n >= MIN_WINDOWS;
   const modelP = Math.max(0, plan.pRealized - stress / 100);
   const strictP = Math.max(0, Math.min(plan.pRealized, e.low) - stress / 100);
-  const p = enough ? strictP : 0;
+  const p = enough ? (rule === "demoModel" ? modelP : strictP) : 0;
   const ev = ((p * payout) / ask - 1) * 100;
   return {
     p,
     ev,
+    strictP: enough ? strictP : 0,
+    strictEv: enough ? ((strictP * payout) / ask - 1) * 100 : -100,
     modelEv: ((modelP * payout) / ask - 1) * 100,
     raw: ((plan.pRealized * payout) / ask - 1) * 100,
     breakEven: ask / payout,

@@ -13,6 +13,8 @@ import type { QuantTradePlan } from "@/utils/quantEngineMath";
 import type { Quote } from "@/deriv";
 
 type Inspection = {
+  rule: "strict" | "demoModel";
+  strictEv: number;
   plan: QuantTradePlan;
   quote: Quote;
   evidence: Evidence;
@@ -70,7 +72,9 @@ export function ReviewQuote({
             : !enough
               ? "Thin history"
               : pass
-                ? "Meets price rule"
+                ? q.rule === "demoModel"
+                  ? "Demo model passes"
+                  : "Meets price rule"
                 : "Skip"}
         </span>
       </div>
@@ -111,7 +115,13 @@ export function ReviewQuote({
               ["Model", raw, "bg-sky-400"],
               ["Break-even", need, "bg-amber-300"],
               ...(enough || !q
-                ? [[q ? "Checked" : "After stress", adjusted, "bg-teal-300"]]
+                ? [
+                    [
+                      q && q.rule === "strict" ? "Checked" : "After stress",
+                      adjusted,
+                      "bg-teal-300",
+                    ],
+                  ]
                 : []),
             ] as [string, number, string][]
           ).map(([name, n, color]) => (
@@ -131,6 +141,33 @@ export function ReviewQuote({
               {q.evidence.wins} wins in {q.evidence.n} older windows · lower
               estimate {pc(q.evidence.low)}
             </p>
+          )}
+          {q && enough && (
+            <div className="grid grid-cols-2 gap-3 bg-ink p-3 rounded-lg text-xs">
+              {(
+                [
+                  ["Strict", q.strictEv],
+                  ["Demo model", q.modelEv],
+                ] as const
+              ).map(([name, value]) => (
+                <div key={name} className="space-y-1">
+                  <p className="text-slate-400">
+                    {name} EV{" "}
+                    {(q.rule === "strict") === (name === "Strict")
+                      ? "· selected"
+                      : ""}
+                  </p>
+                  <p
+                    className={
+                      "font-mono " +
+                      (value >= min ? "text-teal-200" : "text-amber-200")
+                    }
+                  >
+                    {pct(value)} · {value >= min ? "Pass" : "Skip"}
+                  </p>
+                </div>
+              ))}
+            </div>
           )}
           {q && enough && !pass && (
             <div className="rounded-lg bg-ink p-3 text-xs leading-5">
@@ -171,8 +208,9 @@ export function ReviewQuote({
           The model watches up to 150 recent ticks. We exclude those ticks and
           replay the same barriers and duration on earlier, non-overlapping
           windows from up to 5,000 ticks. We use the lower of the model and a
-          95% Wilson lower bound, then subtract {stress} percentage points. The
-          offline example shows the stress deduction alone.
+          95% Wilson lower bound for strict entries. Demo model uses the model
+          alone. Both subtract {stress} percentage points and need 40 complete
+          windows. The offline example shows the stress deduction alone.
         </p>
         <p className="mt-2">
           This checks the payoff across market conditions. It cannot validate
@@ -250,8 +288,8 @@ export default function QuantReview({
         <span className="text-xs text-teal-200">Simulation only</span>
       </div>
       <p className={label + " leading-5"}>
-        The test follows selected quotes, including ones below the minimum EV.
-        It runs with Auto Trade off and never submits orders.
+        The test scores selected quotes under the strict rule, even when Demo
+        model is selected. It runs with Auto Trade off and never submits orders.
       </p>
       <div className="flex items-center gap-2 text-xs text-slate-300">
         <span>{pending} tracking</span>·<span>{paper.length} finished</span>·

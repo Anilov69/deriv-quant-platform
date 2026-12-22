@@ -1,5 +1,9 @@
 import {
   assess,
+  entryRule,
+  eligiblePrice,
+  type EntryRule,
+  type OrderOrigin,
   betterQuote,
   quoteBatch,
   scanStats,
@@ -107,6 +111,7 @@ interface Props {
 type ExitMode = "pending" | "early";
 
 interface QuantPosition {
+  entry: EntryRule | "demoTest";
   id: number;
   symbol: string;
   regime: QuantRegimeId;
@@ -151,6 +156,9 @@ interface QuantPosition {
 }
 
 interface QuantQuoteSnapshot {
+  rule: EntryRule;
+  strictP: number;
+  strictEv: number;
   evidence: Evidence;
   raw: number;
   modelEv: number;
@@ -167,6 +175,7 @@ interface QuantQuoteSnapshot {
 }
 
 interface QuantAuditRow {
+  entry: EntryRule | "demoTest";
   at: string;
   symbol: string;
   regime: string;
@@ -385,9 +394,10 @@ function checkedQuote(
   quote: Quote,
   ticks: Tick[],
   stress: number,
+  rule: EntryRule,
 ): QuantQuoteSnapshot {
   const e = evidence(plan, ticks),
-    v = assess(plan, quote, e, stress);
+    v = assess(plan, quote, e, stress, rule);
   const m = quantQuoteMetrics(quote, v.p, plan);
   return {
     plan,
@@ -396,6 +406,9 @@ function checkedQuote(
     evidence: e,
     raw: v.raw,
     modelEv: v.modelEv,
+    rule,
+    strictP: v.strictP,
+    strictEv: v.strictEv,
     pRealized: v.p,
     pImplied: v.breakEven,
     evPct: v.ev,
@@ -590,7 +603,9 @@ function QuantSession({
   const [paper, setPaper] = useState<Result[]>([]);
   const [gaps, setGaps] = useState(0);
 
-  const config = useRef({ maxTrades, stress, error: "" });
+  const [demoModel, setDemoModel] = useState(false);
+  const rule = entryRule(accountKind, connected && demoModel);
+  const config = useRef({ maxTrades, stress, rule, error: "" });
   const version = useRef(0);
   const stats = useRef(scanStats());
   const nextCandidate = useRef(new Map<string, number>());
@@ -709,7 +724,7 @@ function QuantSession({
           : connected && (accountKind === "unknown" || currency !== "USD")
             ? "Use a connected USD account."
             : "";
-  config.current = { maxTrades, stress, error: fieldError };
+  config.current = { maxTrades, stress, rule, error: fieldError };
   function invalidate() {
     stats.current = scanStats();
     nextCandidate.current.clear();
@@ -1306,6 +1321,7 @@ function QuantSession({
                 quote,
                 archive.current.get(symbol) ?? [],
                 config.current.stress,
+                config.current.rule,
               );
               priced.push(snap);
               recordPrice(
@@ -1364,9 +1380,9 @@ function QuantSession({
               trials.current.set(symbol, {
                 plan: bestSnap.plan,
                 quote: bestSnap.quote,
-                ev: bestSnap.evPct,
+                ev: bestSnap.strictEv,
                 raw: bestSnap.raw,
-                p: bestSnap.pRealized,
+                p: bestSnap.strictP,
                 step: bestSnap.evidence.step,
                 last: last.epoch,
                 signalTime: Date.now(),
@@ -1395,16 +1411,14 @@ function QuantSession({
   requestQuoteRef.current = requestQuote;
 
   const executePlan = useCallback(
-    async (
-      symbol: string,
-      origin: "manual" | "auto",
-      approval?: ConfirmIntent,
-    ) => {
+    async (symbol: string, origin: OrderOrigin, approval?: ConfirmIntent) => {
       const kind = accountKindRef.current,
         turn = activity.current;
       if (
         config.current.error ||
         kind === "unknown" ||
+        (origin === "demoTest" &&
+          (kind !== "demo" || !approval || armedRef.current)) ||
         (kind === "real" && origin === "manual" && !approval)
       )
         return;
@@ -1440,7 +1454,15 @@ function QuantSession({
         !seen ||
         seen.key !== initialPlan.key ||
         Date.now() - seen.fetchedAt > QUOTE_LIFE ||
-        seen.evPct < minEvRef.current ||
+        !eligiblePrice(
+          seen,
+          minEvRef.current,
+          kind,
+          config.current.rule,
+          origin,
+          armedRef.current,
+          !!approval,
+        ) ||
         (approval && approval.key !== initialPlan.key)
       ) {
         setPhase("The reviewed setup expired. Wait for a new quote.");
@@ -1462,19 +1484,21 @@ function QuantSession({
       try {
         let planNow = initialPlan;
         const desired =
-          sizingModeRef.current === "fixed"
-            ? fixedStakeRef.current
-            : Math.min(
-                fixedStakeRef.current,
-                sizeQuantStake({
-                  mode: "kelly",
-                  balance: balanceRef.current ?? 0,
-                  quote: seen.quote,
-                  pRealized: seen.pRealized,
-                  fixedStake: fixedStakeRef.current,
-                  sessionPnl: pnlRef.current,
-                }),
-              );
+          origin === "demoTest"
+            ? seen.stake
+            : sizingModeRef.current === "fixed"
+              ? fixedStakeRef.current
+              : Math.min(
+                  fixedStakeRef.current,
+                  sizeQuantStake({
+                    mode: "kelly",
+                    balance: balanceRef.current ?? 0,
+                    quote: seen.quote,
+                    pRealized: seen.pRealized,
+                    fixedStake: fixedStakeRef.current,
+                    sessionPnl: pnlRef.current,
+                  }),
+                );
         if (desired < (initialPlan.minStake ?? QUANT_MIN_STAKE)) {
           setPhase("Stake is below this contract's minimum.");
           return;
@@ -1514,10 +1538,25 @@ function QuantSession({
           quote,
           archive.current.get(symbol) ?? [],
           config.current.stress,
+          config.current.rule,
         );
         quotesRef.current.set(symbol, metrics);
         publishRows();
-        if (metrics.evPct < minEvRef.current) {
+        if (
+          !eligiblePrice(
+            metrics,
+            minEvRef.current,
+            accountKindRef.current,
+            config.current.rule,
+            origin,
+            armedRef.current,
+            !!approval,
+          )
+        ) {
+          if (turn !== activity.current || kind !== accountKindRef.current) {
+            setPhase("Order cancelled. No order sent.");
+            return;
+          }
           stats.current.refused++;
           setPhase(
             "EV gate rejected " +
@@ -1569,6 +1608,12 @@ function QuantSession({
           return;
         }
         if (
+          (origin === "demoTest" &&
+            (kind !== "demo" ||
+              armedRef.current ||
+              !approval ||
+              document.hidden)) ||
+          (metrics.rule === "demoModel" && kind !== "demo") ||
           kind !== accountKindRef.current ||
           turn !== activity.current ||
           !session.live ||
@@ -1637,7 +1682,13 @@ function QuantSession({
           id: contractId,
           symbol,
           regime: planNow.regime,
-          regimeLabel: planNow.regimeLabel,
+          entry: origin === "demoTest" ? "demoTest" : metrics.rule,
+          regimeLabel:
+            (origin === "demoTest"
+              ? "DEMO TEST · "
+              : metrics.rule === "demoModel"
+                ? "DEMO MODEL · "
+                : "") + planNow.regimeLabel,
           contract: planNow.contract,
           direction: planNow.direction,
           duration: planNow.duration,
@@ -1887,6 +1938,7 @@ function QuantSession({
       const row: QuantAuditRow = {
         at: new Date().toISOString(),
         symbol: position.symbol,
+        entry: position.entry,
         regime: position.regimeLabel || String(position.regime),
         contract: position.contract,
         pRealized: position.pRealized,
@@ -1959,7 +2011,14 @@ function QuantSession({
         return;
       }
       const breaker = edgeDriftBreaker(
-        [...auditRef.current].reverse().filter((r) => r.exitMode === "EXPIRY"),
+        [...auditRef.current]
+          .reverse()
+          .filter(
+            (r) =>
+              r.exitMode === "EXPIRY" &&
+              r.entry === position.entry &&
+              r.entry !== "demoTest",
+          ),
       );
       if (breaker.triggered) {
         armedRef.current = false;
@@ -2161,7 +2220,9 @@ function QuantSession({
     setArmed(true);
     armedRef.current = true;
     setPhase(
-      "Auto Trade on. Waiting for a checked return of +" +
+      (config.current.rule === "demoModel"
+        ? "Demo model on. Waiting for estimated EV of +"
+        : "Auto Trade on. Waiting for a checked return of +") +
         minEvRef.current.toFixed(1) +
         "%.",
     );
@@ -2665,6 +2726,7 @@ function QuantSession({
 
   useEffect(() => {
     if (previousConnectedRef.current && !connected) {
+      setDemoModel(false);
       if (activeRef.current) {
         lockEngine(
           "Broker connection lost while a contract is open. Execution locked; refresh and reconcile before trading.",
@@ -2865,6 +2927,7 @@ function QuantSession({
   const liveQuotes = [...quotesRef.current.values()]
     .filter(
       (q) =>
+        q.rule === rule &&
         watched.has(q.plan.symbol) &&
         clock - q.fetchedAt <= QUOTE_LIFE &&
         clock - (received.current.get(q.plan.symbol) ?? 0) <= 5000 &&
@@ -2879,6 +2942,58 @@ function QuantSession({
   const gated =
     !!blocked || paused || cooling || busy || armed || !!confirmIntent;
   const real = accountKind === "real";
+  const demo = connected && accountKind === "demo" && !!accountId;
+  function testOne(q: QuantQuoteSnapshot) {
+    if (
+      !demo ||
+      gated ||
+      q.evidence.n < MIN_WINDOWS ||
+      sizingMode !== "fixed" ||
+      q.stake !== fixedStake ||
+      armedRef.current
+    )
+      return;
+    const { plan, quote } = q;
+    const terms = [
+      plan.symbol,
+      plan.contract,
+      plan.duration + plan.unit,
+      plan.barrier,
+      plan.barrier2,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (
+      !window.confirm(
+        "Send ONE test order on demo account " +
+          accountId +
+          "?\n\n" +
+          terms +
+          "\nStake " +
+          money(quote.ask) +
+          " · gross payout " +
+          money(quote.payout) +
+          "\nEstimated EV " +
+          q.evPct.toFixed(1) +
+          "%. This test ignores the minimum EV. It can lose the full virtual stake and counts toward session limits. Auto Trade stays off.",
+      )
+    )
+      return;
+    if (
+      quotesRef.current.get(plan.symbol) !== q ||
+      Date.now() - q.fetchedAt > QUOTE_LIFE
+    ) {
+      setPhase("Test quote expired. Review the new price.");
+      return;
+    }
+    void executePlan(plan.symbol, "demoTest", {
+      kind: "execute",
+      symbol: plan.symbol,
+      key: q.key,
+      ask: quote.ask,
+      payout: quote.payout,
+    });
+  }
   return (
     <div className="min-h-full max-w-full overflow-x-hidden p-3 text-sm text-slate-200 sm:p-5">
       <div className="mx-auto max-w-6xl min-w-0 space-y-3">
@@ -2968,6 +3083,49 @@ function QuantSession({
                   </select>
                 </label>
               </div>
+              {demo && (
+                <div className="space-y-2">
+                  <div
+                    role="group"
+                    aria-label="Demo entry rule"
+                    className="grid grid-cols-2 gap-1 bg-ink p-1 rounded-lg"
+                  >
+                    {(["strict", "demoModel"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={rule === mode}
+                        onClick={() => {
+                          if (rule === mode || freeze) return;
+                          activity.current++;
+                          invalidate();
+                          setDemoModel(mode === "demoModel");
+                          setPhase(
+                            mode === "demoModel"
+                              ? "Demo model selected. Auto Trade is off."
+                              : "Strict checks selected. Auto Trade is off.",
+                          );
+                        }}
+                        className={
+                          "text-xs font-semibold rounded-md p-2 " +
+                          (rule === mode
+                            ? "bg-teal-300 text-slate-950"
+                            : "text-slate-300")
+                        }
+                      >
+                        {mode === "strict" ? "Strict" : "Demo model"}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-xs leading-5 text-slate-300">
+                    {rule === "strict"
+                      ? "Strict uses the lower of the model and the historical estimate. Demo model tests the signal on virtual funds."
+                      : "Virtual funds only. Older results are shown for comparison. Entry uses the model minus " +
+                        stress +
+                        " percentage points and still requires 40 older windows."}
+                  </p>
+                </div>
+              )}
               <div className="flex gap-3 items-center">
                 <label className="block w-32 shrink-0 text-xs">
                   Minimum EV
@@ -2989,8 +3147,8 @@ function QuantSession({
                 </label>
 
                 <p className="text-xs leading-5 text-slate-300">
-                  Requires +{gatePct}% estimated return after all checks. Pause
-                  Auto Trade to edit.
+                  Requires +{gatePct}% estimated return under the selected rule.
+                  Pause Auto Trade to edit.
                 </p>
               </div>
               <details>
@@ -3110,9 +3268,8 @@ function QuantSession({
               </details>
             </fieldset>
             <p className="text-xs leading-5 text-slate-300">
-              Auto Trade checks one order at a time. A quote that fails the
-              price check is skipped. Session limits reset if you leave or
-              switch accounts.
+              Auto Trade skips quotes below the minimum. Leaving this page or
+              switching accounts resets the session.
             </p>
             {connected && real && (
               <p className="text-xs text-rose-200">
@@ -3137,7 +3294,9 @@ function QuantSession({
                     ? "Pause Auto Trade"
                     : real
                       ? "Review real Auto Trade"
-                      : "Start Auto Trade"}
+                      : rule === "demoModel"
+                        ? "Start Demo Auto Trade"
+                        : "Start Auto Trade"}
               </button>
               <button
                 disabled={freeze}
@@ -3235,6 +3394,32 @@ function QuantSession({
               min={gatePct}
               stress={stress}
             />
+            {demo &&
+              sample &&
+              sample.evPct < gatePct &&
+              sample.evidence.n >= MIN_WINDOWS &&
+              !armed && (
+                <div className="p-3 rounded-xl border border-line bg-panel text-xs leading-5 text-slate-300">
+                  <p>
+                    Check order execution with virtual funds. This one-off test
+                    ignores minimum EV and counts toward your session limits.
+                  </p>
+                  <button
+                    type="button"
+                    className="mt-2 rounded-lg border border-slate-500 w-full p-2 text-slate-100 disabled:opacity-40"
+                    disabled={
+                      gated ||
+                      sizingMode !== "fixed" ||
+                      sample.stake !== fixedStake
+                    }
+                    onClick={() => testOne(sample)}
+                  >
+                    {sizingMode !== "fixed"
+                      ? "Select fixed stake for a test"
+                      : "Test one demo order · " + money(sample.stake)}
+                  </button>
+                </div>
+              )}
             {sample && (
               <div className="flex gap-2">
                 <select
@@ -3495,7 +3680,10 @@ function QuantSession({
               <p className="mt-0.5 text-[10px] text-muted">
                 Settled outcomes only (
                 <span className="font-mono">is_sold = 1</span>). Exact net
-                P&amp;L from settled proceeds minus buy price.
+                P&amp;L from settled proceeds minus buy price.{" "}
+                {demo
+                  ? "DEMO TEST marks a connection test. DEMO MODEL marks a model entry. Both count toward session totals."
+                  : ""}
               </p>
             </div>
             <button

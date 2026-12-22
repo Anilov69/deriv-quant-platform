@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   amount,
+  entryRule,
+  eligiblePrice,
   requiredProbability,
   betterQuote,
   quoteBatch,
@@ -234,5 +236,109 @@ describe("Quant Desk scan decisions", () => {
       passed: 1,
       best: 3,
     });
+  });
+});
+
+describe("Quant Desk demo controls", () => {
+  const history = { wins: 200, n: 400, step: 1, low: lowerBound(200, 400) };
+  const weak = { ...plan, pRealized: 0.59 };
+  const price = { id: "example", ask: 0.35, payout: 0.67 };
+  const strict = assess(weak, price, history, 2);
+  const model = assess(weak, price, history, 2, "demoModel");
+  const q = { rule: "demoModel" as const, evidence: history, evPct: model.ev };
+  it("uses a separate virtual entry rule while retaining the strict benchmark", () => {
+    expect(model.p).toBeCloseTo(0.57);
+    expect(model.ev).toBeGreaterThan(6);
+    expect(strict.ev).toBeLessThan(0);
+    expect(model.strictEv).toBe(strict.ev);
+    expect(model.strictP).toBe(strict.p);
+    expect(entryRule("demo", false)).toBe("strict");
+    expect(entryRule("demo", true)).toBe("demoModel");
+    expect(eligiblePrice(q, 6, "demo", "demoModel", "auto", true, false)).toBe(
+      true,
+    );
+    expect(eligiblePrice(q, 6, "demo", "demoModel", "auto", false, false)).toBe(
+      false,
+    );
+    expect(eligiblePrice(q, 6, "demo", "strict", "auto", true, false)).toBe(
+      false,
+    );
+    expect(
+      eligiblePrice(
+        { ...q, evPct: -1 },
+        2,
+        "demo",
+        "demoModel",
+        "auto",
+        true,
+        false,
+      ),
+    ).toBe(false);
+  });
+  it.each(["real", "unknown", ""])(
+    "rejects demo rules and tests on %s accounts",
+    (kind) => {
+      expect(entryRule(kind, true)).toBe("strict");
+      expect(eligiblePrice(q, 2, kind, "demoModel", "auto", true, true)).toBe(
+        false,
+      );
+      expect(
+        eligiblePrice(
+          { ...q, rule: "strict" },
+          2,
+          kind,
+          "strict",
+          "demoTest",
+          false,
+          true,
+        ),
+      ).toBe(false);
+    },
+  );
+  it("requires confirmation and Auto off for a below-threshold execution test", () => {
+    const bad = { ...q, evPct: -20.8, rule: "strict" as const };
+    expect(eligiblePrice(bad, 2, "demo", "strict", "manual", false, true)).toBe(
+      false,
+    );
+    expect(
+      eligiblePrice(bad, 2, "demo", "strict", "demoTest", false, false),
+    ).toBe(false);
+    expect(
+      eligiblePrice(bad, 2, "demo", "strict", "demoTest", true, true),
+    ).toBe(false);
+    expect(
+      eligiblePrice(bad, 2, "demo", "strict", "demoTest", false, true),
+    ).toBe(true);
+    expect(
+      eligiblePrice(
+        { ...bad, evidence: { ...history, n: 39 } },
+        2,
+        "demo",
+        "strict",
+        "demoTest",
+        false,
+        true,
+      ),
+    ).toBe(false);
+  });
+  it("still needs a current passing price for each real order", () => {
+    const live = { ...q, rule: "strict" as const };
+    expect(
+      eligiblePrice(live, 6, "real", "strict", "manual", false, false),
+    ).toBe(false);
+    expect(
+      eligiblePrice(live, 6, "real", "strict", "manual", false, true),
+    ).toBe(true);
+    expect(
+      eligiblePrice(
+        { ...live, evPct: -16 },
+        2,
+        "real",
+        "strict",
+        "auto",
+        true,
+        true,
+      ),
+    ).toBe(false);
   });
 });
