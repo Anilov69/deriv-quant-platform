@@ -139,10 +139,10 @@ const PAROLI_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'TAKE PROFIT HIT',
     action: 'Stop Trading for 5 Minutes',
     message:
-      'Your Paroli burst ladder reached Take Profit. The last roll was paid by house money, but each new burst still starts at the base stake and each 1-tick digit contract is independent. Step away for 5 minutes, then restart at the base stake instead of trying to compound the win.',
+      'Your session reached take profit. The scanner is off. A new session would put fresh money at risk.',
     bullets: [
-      'Keep the next burst at the same base stake and reinvestment percentage.',
-      'Review the grouped burst history or export the CSV while the 5-minute timer cools down.',
+      'Check how much of each first win you kept after the later steps.',
+      'Export the burst log before resetting. A winning session does not prove a long-term advantage.',
     ],
     shell: 'border-accent/60',
     badgeTone: 'bg-accent text-ink',
@@ -154,10 +154,10 @@ const PAROLI_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'STOP LOSS — PARTIAL WINS',
     action: 'Pause Trading for 10 Minutes',
     message:
-      'Your Paroli Stop Loss cut off a cold stretch after at least one winning first step. A later losing step at 100% reinvestment only gives back the base stake; the earlier win was already banked. Long droughts are normal on a random feed, so pause for 10 minutes instead of chasing the next trigger.',
+      'The session reached its loss limit despite one or more first-step wins. The scanner is off.',
     bullets: [
-      'Do not raise the base stake, add a fourth step, or lower the drought threshold to win it back faster.',
-      'Confirm the remaining wallet still holds at least 3× the one-burst Stop Loss before resuming.',
+      'Review the net result of each burst, including any winnings risked again.',
+      'Avoid increasing the stake or loosening the limits to recover a loss.',
     ],
     shell: 'border-amber-400/60',
     badgeTone: 'bg-amber-400 text-ink',
@@ -169,10 +169,10 @@ const PAROLI_CONFIG: Record<SessionAdvisorMode, AdvisorConfig> = {
     badge: 'STOP LOSS — ZERO WINS',
     action: 'Step Away for 15 Minutes (or Switch to Demo)',
     message:
-      'Every settled burst missed its first step, so the Paroli ladder never reached house-money. A 3-of-10 digit tail misses seven times out of ten; several first-step misses in a row are ordinary variance, not a broken radar. Take a 15-minute break before placing another trade.',
+      'No first trade won in this session. A long run of misses does not make the next win more likely if digits are independent.',
     bullets: [
-      'Never restart at a higher base stake, a deeper step count, or a lower threshold after a zero-win stop-out.',
-      'After the cooldown, verify the 1HZ feeds are still streaming and run a few Demo bursts before returning to Real.',
+      'Keep Auto Trade off. You can test the entry rule without placing orders.',
+      'Export your history before resetting. A reset also clears the session limits.',
     ],
     shell: 'border-danger/60',
     badgeTone: 'bg-danger text-ink',

@@ -15,6 +15,7 @@ export type Step2Regime = "momentum" | "chop";
 export type VaultStage = "cushion_build" | "house_velocity" | "locked";
 
 export type ParoliOutcome =
+  | "BANKED"
   | "PAROLI_JACKPOT"
   | "STEP3_MEGA_JACKPOT"
   | "CUSHION_DOUBLE_JACKPOT"
@@ -472,6 +473,7 @@ export function buildParoliPlan(
 }
 
 export const OUTCOME_LABEL: Record<ParoliOutcome, string> = {
+  BANKED: "Profit banked",
   PAROLI_JACKPOT: "PAROLI JACKPOT",
   STEP3_MEGA_JACKPOT: "3-STEP MEGA JACKPOT",
   CUSHION_DOUBLE_JACKPOT: "CUSHION DOUBLE JACKPOT",

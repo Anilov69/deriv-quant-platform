@@ -202,6 +202,7 @@ export default function App(): ReactElement {
   const multiplier14ContractRef = useRef<((payload: unknown) => void) | null>(null);
   const certificateBusy = useRef(false);
   const targetBusy = useRef(false);
+  const paroliBusy = useRef(false);
   const multiplier14NavigationGuardRef = useRef<(() => string | null) | null>(null);
   const squeezeNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
@@ -272,6 +273,11 @@ export default function App(): ReactElement {
           setNotice({ tone: "bad", text: blocked });
           return;
         }
+      }
+      if (next !== "paroli" && paroliBusy.current) {
+        window.history.replaceState(null, "", "#/paroli-sniper");
+        setNotice({tone:"bad",text:"Pause Paroli and wait for settlement before leaving."});
+        return;
       }
       if (next !== "target" && targetBusy.current) {
         window.history.replaceState(null, "", "#/target-run");
@@ -443,6 +449,7 @@ export default function App(): ReactElement {
   }, []);
 
   const switchAccount = useCallback((next: string) => {
+    if (paroliBusy.current) return;
     if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
@@ -453,7 +460,7 @@ export default function App(): ReactElement {
     }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
-    if (routeRef.current === "certificate" || routeRef.current === "target") setBalance(null);
+    if (routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli") setBalance(null);
     setAccountId(next);
     void session
       .switchTo(next)
@@ -654,6 +661,7 @@ export default function App(): ReactElement {
   }, [currency, symbol]);
 
   const disconnect = useCallback((): void => {
+    if (paroliBusy.current) return;
     if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
@@ -765,7 +773,7 @@ export default function App(): ReactElement {
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? (route === "target" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
+            {status === "live" ? (route === "target" || route === "paroli" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -887,7 +895,7 @@ export default function App(): ReactElement {
           bindContractListener={bindTouchContractListener}
         />
       ) : route === "paroli" ? (
-        <ParoliSniperPage
+        <ParoliSniperPage key={accountId} lock={paroliBusy}
           sessionRef={sessionRef}
           connected={live}
           symbols={symbols}
