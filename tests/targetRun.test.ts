@@ -8,10 +8,61 @@ import {
   edge,
   audit,
   quoteInput,
+  readLimits,
 } from "@/utils/targetMath";
-import { execute, type RoundIO, sample, summarize } from "@/utils/targetRun";
+import {
+  execute,
+  type RoundIO,
+  sample,
+  summarize,
+  sessionStop,
+} from "@/utils/targetRun";
 const table = example(35),
   r = research(initial, table);
+it("accepts independent amounts and validates cent precision and exposure", () => {
+  expect(readLimits(".41", "1.17", "0,12", 9, 10)).toEqual({
+    unit: 41,
+    risk: 117,
+    goal: 12,
+    turns: 9,
+    budget: 10,
+  });
+  for (const v of ["", "0.34", "-1", "0.351", "Infinity", "1e2"])
+    expect(typeof readLimits(v, "1", "1", 8, 10)).toBe("string");
+  expect(readLimits("0.55", "0.50", "1", 8, 10)).toMatch(/Stop loss/);
+  expect(readLimits("1", "10", "51", 8, 10)).toMatch(/together/);
+});
+it("identifies a TP overshoot from the five-trade demo sequence", () => {
+  const c = { ...initial, goal: 140, risk: 140 };
+  let x = 0;
+  [-35, -35, 126, 75, 12].forEach((v, i) => {
+    x += v;
+    if (i < 4) expect(sessionStop(c, x, i + 1)).toBe("");
+  });
+  expect(sessionStop(c, x, 5)).toContain("Take profit reached · +$1.43");
+  expect(sessionStop(c, -115, 5)).toContain("$0.25 left");
+  expect(sessionStop(c, 10, 8)).toContain("Trade limit");
+});
+it("distinguishes the cost filter from an unreachable target", () => {
+  const tight = research({ ...initial, budget: 0 }, table);
+  expect(tight.noTrade(0, 8)).toContain("Cost filter");
+  expect(research({ ...initial, goal: 4000 }, table).noTrade(0, 1)).toContain(
+    "out of reach",
+  );
+});
+it("uses the existing P&L and ticket count after single-step or pause", async () => {
+  const { io, desk } = make();
+  const rows: Parameters<typeof io.append>[0][] = [];
+  io.append = (row) => {
+    rows.push(row);
+  };
+  const step = () => execute(initial, "R_10", r.policy, io, rows.slice(), true);
+  expect(await step()).toContain("One trade settled");
+  expect(rows).toHaveLength(1);
+  expect(await step()).toContain("Stop loss reached");
+  expect(await step()).toContain("Stop loss reached");
+  expect(desk.buy).toHaveBeenCalledTimes(2);
+});
 it("rebuilds the target from pricing drag, overshoot and unused risk", () => {
   for (const budget of [0, 2, 5, 10, 15]) {
     const { root: s, baseline } = research({ ...initial, budget }, table);
@@ -103,7 +154,7 @@ it("settles one ticket before the next and caps the sprint", async () => {
     desk.buy.mock.invocationCallOrder[1],
   );
 });
-it("blocks real accounts, changed payouts and cancellation during refresh", async () => {
+it("blocks unapproved real accounts, changed payouts and cancellation during refresh", async () => {
   const { io, run, desk } = make();
   const guard = io.guard;
   io.guard = () => ({ ...guard(), kind: "real" });
@@ -117,6 +168,49 @@ it("blocks real accounts, changed payouts and cancellation during refresh", asyn
   });
   await expect(run()).rejects.toThrow();
   expect(desk.buy).not.toHaveBeenCalled();
+});
+it("requires matching account, mode and stake for real trades, including after a refresh", async () => {
+  const { io, run, desk } = make();
+  let kind = "real";
+  io.guard = () => ({ kind, id: "test", balance: 10, usd: true });
+  const approval = { accountId: "test", maxStake: 35, single: false };
+  for (const changed of [
+    { accountId: "other" },
+    { single: true },
+    { maxStake: 100 },
+  ]) {
+    io.realApproval = { ...approval, ...changed };
+    await expect(run()).rejects.toThrow(/confirmation/);
+  }
+  io.realApproval = approval;
+  desk.quote.mockImplementationOnce(async () => {
+    kind = "demo";
+    return { id: "new", ask: 0.35, payout: 1.66 };
+  });
+  await expect(run()).rejects.toThrow();
+  expect(desk.buy).not.toHaveBeenCalled();
+});
+it("marks confirmed real rows and stops a real run at the session limit", async () => {
+  const { io, run, desk } = make();
+  io.guard = () => ({ kind: "real", id: "test", balance: 10, usd: true });
+  io.realApproval = { accountId: "test", maxStake: 35, single: false };
+  expect(await run()).toContain("Stop loss reached");
+  expect(desk.buy).toHaveBeenCalledTimes(2);
+  expect(io.append).toHaveBeenCalledWith(
+    expect.objectContaining({ source: "Real", net: -35 }),
+  );
+});
+it("stops a confirmed single real trade at settlement and never retries an uncertain buy", async () => {
+  const { io, desk } = make();
+  io.guard = () => ({ kind: "real", id: "test", balance: 10, usd: true });
+  io.realApproval = { accountId: "test", maxStake: 35, single: true };
+  const step = () => execute(initial, "R_10", r.policy, io, [], true);
+  expect(await step()).toContain("One trade settled");
+  expect(desk.buy).toHaveBeenCalledTimes(1);
+  desk.buy.mockRejectedValueOnce(Error("Timeout"));
+  await expect(step()).rejects.toThrow(/Timeout/);
+  expect(desk.buy).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(io.pending).mock.calls.at(-1)?.[0]).toContain("unconfirmed");
 });
 it("retains the lock and never retries uncertain submissions", async () => {
   const { io, desk, run } = make();

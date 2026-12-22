@@ -149,6 +149,22 @@ async function connect(): Promise<{ session: DerivSession; socket: MockSocket }>
 }
 
 describe("authentication", () => {
+  it("discards a late real connection after switching back to demo", async () => {
+    const { session } = await connect();
+    const original = globalThis.fetch;
+    let finish!: (r: Response) => void;
+    const late = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/CR900001/") ? late : original(input, init));
+    const first = session.switchTo("CR900001");
+    await session.switchTo("VRTC900001");
+    finish(new Response(JSON.stringify({ data: { url: "wss://example.invalid/real" } })));
+    await expect(first).rejects.toThrow(/Account changed/);
+    expect(session.accountId).toBe("VRTC900001");
+    expect(MockSocket.instances).toHaveLength(2);
+    expect(MockSocket.instances[1].url).toBe(OTP_URL);
+  });
+
   it("exchanges the token for a single-use socket without an authorize frame", async () => {
     const { socket } = await connect();
     expect(socket.url).toBe(OTP_URL);

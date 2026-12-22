@@ -205,6 +205,7 @@ export class DerivSession {
   private token = "";
   private appId = "";
   private closing = false;
+  private connectionVersion = 0;
   private proposalChain: Promise<unknown> = Promise.resolve();
   private lastProposalAt = 0;
   private proposalPausedUntil = 0;
@@ -228,7 +229,7 @@ export class DerivSession {
       .map((row) => ({
         id: String(row?.account_id ?? ""),
         currency: String(row?.currency ?? "USD"),
-        kind: String(row?.account_type ?? "").toLowerCase().includes("demo") ? ("demo" as const) : ("real" as const),
+        kind: String(row?.account_type ?? "").trim().toLowerCase() === "demo" ? ("demo" as const) : ("real" as const),
         label: String(row?.name ?? row?.account_type ?? "Account"),
       }))
       .filter((account) => account.id.length > 0);
@@ -244,9 +245,13 @@ export class DerivSession {
   }
 
   private async openFor(accountId: string): Promise<void> {
+    const version = ++this.connectionVersion;
     this.accountId = accountId;
     const path = "/trading/v1/options/accounts/" + encodeURIComponent(accountId) + "/otp";
     const body = await rest(path, this.token, this.appId, "POST");
+    // A slower reply for the previous selection must never replace the active socket.
+    if (version !== this.connectionVersion)
+      throw new DerivError("AccountChanged", "Account changed during connection.");
     const url = String(body?.data?.url ?? "");
     if (!/^wss:\/\//i.test(url)) throw new DerivError("NoOtp", "Deriv did not return a socket URL for this account.");
     await this.openSocket(url);
@@ -610,6 +615,7 @@ export class DerivSession {
   }
 
   private closeSocket(): void {
+    this.connectionVersion++;
     if (this.ping !== undefined) {
       clearInterval(this.ping);
       this.ping = undefined;

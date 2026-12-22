@@ -765,7 +765,7 @@ export default function App(): ReactElement {
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? "LIVE" : status.toUpperCase()}
+            {status === "live" ? (route === "target" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -1025,6 +1025,7 @@ export default function App(): ReactElement {
         />
       ) : route === "target" ? (
         <TargetRunPage key={accountId} session={live ? sessionRef.current : null}
+          onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}
           account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
           balance={balance} currency={currency} switchAccount={switchAccount} busy={targetBusy} />
       ) : route === "certificate" ? (

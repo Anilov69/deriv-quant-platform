@@ -106,9 +106,10 @@ export async function scan(
   unit: number,
   progress: (i: number) => void,
   active: () => boolean,
+  boost = true,
 ) {
   const rows: Ticket[] = [];
-  for (const cost of [unit, unit * 2])
+  for (const cost of boost ? [unit, unit * 2] : [unit])
     for (const code of codes) {
       if (!active()) throw Error("Scan stopped");
       progress(rows.length + 1);
@@ -181,22 +182,62 @@ export interface Guard {
 }
 export interface RoundIO {
   desk: Desk;
+  // Scoped to a single confirmed invocation, never stored across runs.
+  realApproval?: { accountId: string; maxStake: number; single: boolean };
   guard: () => Guard;
   active: () => boolean;
   report: (text: string) => void;
   append: (r: Row) => void;
   pending: (value: string | null) => void;
   sleep: (ms: number) => Promise<void>;
+  noTrade?: (net: number, left: number) => string;
+}
+export function sessionStop(c: Config, x: number, n: number) {
+  const dollars = (v: number) => "$" + (v / 100).toFixed(2);
+  if (x >= c.goal)
+    return (
+      "Take profit reached · +" +
+      dollars(x) +
+      " (target " +
+      dollars(c.goal) +
+      ")."
+    );
+  if (x <= -c.risk)
+    return "Stop loss reached · −" + dollars(-x) + ". Loss budget used.";
+  if (x + c.risk < c.unit)
+    return (
+      "Stop loss protected · " +
+      dollars(x + c.risk) +
+      " left, below your " +
+      dollars(c.unit) +
+      " stake."
+    );
+  if (n >= c.turns)
+    return "Trade limit reached · " + n + " of " + c.turns + " settled.";
+  return "";
 }
 export async function execute(
   c: Config,
   symbol: string,
   plan: (x: number, n: number) => NodeResult,
   io: RoundIO,
+  previous: readonly Row[] = [],
+  single = false,
 ) {
   const { desk, guard, report, append, pending, sleep } = io;
   const account = guard().id;
-  let x = 0;
+  const approval = io.realApproval;
+  const kind = approval ? "real" : "demo";
+  if (
+    approval &&
+    (approval.accountId !== account ||
+      approval.single !== single ||
+      ![c.unit, 2 * c.unit].includes(approval.maxStake))
+  )
+    throw Error("Real order confirmation does not match this session.");
+  let x = previous.reduce((v, r) => v + r.net, 0);
+  const reason = sessionStop(c, x, previous.length);
+  if (reason) return reason;
   function check(required: number) {
     const a = guard();
     if (!io.active()) throw Error("Stopped before the next order.");
@@ -205,22 +246,30 @@ export async function execute(
       account !== a.id ||
       !desk.live ||
       desk.accountId !== account ||
-      a.kind !== "demo" ||
+      a.kind !== kind ||
       !a.usd ||
       a.balance === null ||
       !Number.isFinite(a.balance) ||
       a.balance * 100 + 1e-7 < required
     )
       throw Error(
-        "Requires a connected USD demo account with sufficient balance.",
+        "Check your selected " + kind + " USD account, connection and balance.",
       );
   }
-  check(c.risk);
-  for (let i = 0; i < c.turns; i++) {
+  check(c.risk + x);
+  for (let i = previous.length; i < c.turns; i++) {
     if (!io.active()) return "Stopped after settlement";
     const a = plan(x, c.turns - i).pick;
-    if (!a) return x >= c.goal ? "Target reached" : "Stopped by the plan";
-    if (x - a.cost < -c.risk || (a.cost > c.unit && x < a.cost))
+    if (!a)
+      return (
+        io.noTrade?.(x, c.turns - i) ??
+        "No eligible trade for the remaining target and cost limit."
+      );
+    if (
+      (approval && a.cost > approval.maxStake) ||
+      x - a.cost < -c.risk ||
+      (a.cost > c.unit && x < a.cost)
+    )
       throw Error("Exposure limit reached");
     check(a.cost);
     report("Checking " + a.code + " · ticket " + (i + 1));
@@ -240,7 +289,7 @@ export async function execute(
       " · USD " +
       (a.cost / 100).toFixed(2);
     pending(label + " · purchase unconfirmed");
-    report("Submitting one demo ticket");
+    report("Submitting one " + kind + " order");
     const id = await desk.buy(q.id, q.ask);
     if (!Number.isSafeInteger(id) || id <= 0)
       throw Error("Unconfirmed contract ID");
@@ -254,7 +303,7 @@ export async function execute(
       if (profit !== null) break;
     }
     if (profit === null)
-      throw Error("No final report. Verify the demo statement.");
+      throw Error("No final report. Verify your Deriv statement.");
     const net = cents(profit);
     append({
       time,
@@ -263,16 +312,19 @@ export async function execute(
       gross: a.gross,
       net,
       id: String(id),
-      source: "Demo",
+      source: approval ? "Real" : "Demo",
       symbol,
       latency,
     });
     pending(null);
     x += net;
     if (net !== -a.cost && net !== a.gross - a.cost)
-      return "Settlement differs from model. Sprint ended.";
-    if (x >= c.goal) return "Target reached";
-    if (x + c.risk < c.unit) return "Loss budget closed";
+      return "Settlement differs from model. Session ended.";
+    const end = sessionStop(c, x, i + 1);
+    if (end) return end;
+    if (!io.active()) return "Paused after settlement. Session totals saved.";
+    if (single)
+      return "One trade settled. Continue manually or start Auto Trade.";
   }
   return "Ticket limit reached";
 }

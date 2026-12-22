@@ -13,6 +13,33 @@ export const initial: Config = {
   turns: 8,
   budget: 10,
 };
+export function readLimits(
+  stake: string,
+  sl: string,
+  tp: string,
+  turns: number,
+  budget: number,
+): Config | string {
+  const values = [stake, sl, tp].map((v) => v.trim().replace(",", "."));
+  if (values.some((v) => !/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(v)))
+    return "Enter all three USD amounts with up to two decimal places.";
+  const [unit, risk, goal] = values.map((v) => Math.round(Number(v) * 100));
+  if (unit < 35) return "Base stake must be at least $0.35.";
+  if (risk < unit) return "Stop loss must cover at least one base stake.";
+  if (goal < 1) return "Take profit must be at least $0.01.";
+  if (risk + goal > 6000)
+    return "Stop loss and take profit together must be $60 or less for this planner.";
+  if (
+    !Number.isInteger(turns) ||
+    turns < 1 ||
+    turns > 20 ||
+    !Number.isInteger(budget) ||
+    budget < 0 ||
+    budget > 100
+  )
+    return "Check the advanced limits.";
+  return { unit, risk, goal, turns, budget };
+}
 export interface Ticket {
   code: string;
   cost: number;
@@ -119,11 +146,10 @@ export function planner(c: Config, book: Ticket[], penalty = 0) {
   if (
     ![c.unit, c.goal, c.risk, c.turns, c.budget].every(Number.isSafeInteger) ||
     c.unit < 35 ||
-    c.unit > 500 ||
     c.risk < c.unit ||
-    c.goal < c.unit ||
+    c.goal < 1 ||
     c.turns < 1 ||
-    c.turns > 12 ||
+    c.turns > 20 ||
     c.goal + c.risk > 6000 ||
     c.budget < 0 ||
     c.budget > 100
@@ -181,7 +207,8 @@ export function planner(c: Config, book: Ticket[], penalty = 0) {
 }
 // Select a feasible policy on an explicit penalty grid. No interpolation between policies.
 export function research(c: Config, book: Ticket[]) {
-  const loose = planner(c, book)(0, c.turns);
+  const unrestricted = planner(c, book);
+  const loose = unrestricted(0, c.turns);
   const fixed = book
     .filter((t) => t.cost === c.unit && edge(t) <= 1e-10)
     .map((t) => ({ t, result: planner(c, [t])(0, c.turns) }))
@@ -195,7 +222,7 @@ export function research(c: Config, book: Ticket[]) {
     root = policy(0, c.turns),
     weight = 0;
   for (const k of [0, 0.1, 0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 20]) {
-    const f = planner(c, book, k),
+    const f = k === 0 ? unrestricted : planner(c, book, k),
       s = f(0, c.turns);
     if (allowed(s)) {
       policy = f;
@@ -210,7 +237,14 @@ export function research(c: Config, book: Ticket[]) {
     root = baseline.result;
     weight = -1;
   }
-  return { root, policy, weight, loose, baseline, fixed: fixed[0] };
+  function noTrade(net: number, left: number) {
+    if (!unrestricted(net, left).pick)
+      return "Take profit is out of reach with the remaining trades and eligible quotes.";
+    if (weight === -1)
+      return "The fixed contract cannot reach take profit in the remaining trades.";
+    return "Cost filter stopped trading. The remaining paths cost too much under the selected average loss limit.";
+  }
+  return { root, policy, weight, loose, baseline, fixed: fixed[0], noTrade };
 }
 export interface Row {
   time: string;
