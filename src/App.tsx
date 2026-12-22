@@ -20,6 +20,7 @@ import ApexSymphonyPage from "@/pages/ApexSymphonyPage";
 import SingularityBossPage from "@/pages/SingularityBossPage";
 import CombinatorialMeshPage from "@/pages/CombinatorialMeshPage";
 import CertificatePage from "@/pages/CertificatePage";
+import TargetRunPage from "@/pages/TargetRunPage";
 import Page14MultiplierRiskPage from "@/pages/Page14MultiplierRiskPage";
 import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
 import {
@@ -46,7 +47,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "certificate" | "multiplier14" | "op7x9k";
+type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -65,6 +66,7 @@ function readRoute(): Route {
   if (path === "omega-singularity") return "boss";
   if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "certificate") return "certificate";
+  if (path === "target-run") return "target";
   if (path === "page-14-multiplier-risk") return "multiplier14";
   if (path === "op-mt5-7x9k") return "op7x9k";
   return "home";
@@ -199,6 +201,7 @@ export default function App(): ReactElement {
   const combinatorialContractRef = useRef<((payload: unknown) => void) | null>(null);
   const multiplier14ContractRef = useRef<((payload: unknown) => void) | null>(null);
   const certificateBusy = useRef(false);
+  const targetBusy = useRef(false);
   const multiplier14NavigationGuardRef = useRef<(() => string | null) | null>(null);
   const squeezeNavigationGuardRef = useRef<(() => string | null) | null>(null);
   const quantNavigationGuardRef = useRef<(() => string | null) | null>(null);
@@ -269,6 +272,11 @@ export default function App(): ReactElement {
           setNotice({ tone: "bad", text: blocked });
           return;
         }
+      }
+      if (next !== "target" && targetBusy.current) {
+        window.history.replaceState(null, "", "#/target-run");
+        setNotice({ tone: "bad", text: "Stop Target Run and wait for settlement first." });
+        return;
       }
       if (next !== "certificate" && certificateBusy.current) {
         window.history.replaceState(null, "", "#/certificate");
@@ -435,7 +443,7 @@ export default function App(): ReactElement {
   }, []);
 
   const switchAccount = useCallback((next: string) => {
-    if (certificateBusy.current) return;
+    if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
       if (blocked) {
@@ -445,7 +453,7 @@ export default function App(): ReactElement {
     }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
-    if (routeRef.current === "certificate") setBalance(null);
+    if (routeRef.current === "certificate" || routeRef.current === "target") setBalance(null);
     setAccountId(next);
     void session
       .switchTo(next)
@@ -646,7 +654,7 @@ export default function App(): ReactElement {
   }, [currency, symbol]);
 
   const disconnect = useCallback((): void => {
-    if (certificateBusy.current) return;
+    if (targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
       if (blocked) {
@@ -753,6 +761,7 @@ export default function App(): ReactElement {
             Multiplier Risk
           </a>
           <a href="#/certificate" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "certificate" ? "bg-panel text-accent" : "text-emerald-200")}>Certificate</a>
+          <a href="#/target-run" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "target" ? "bg-panel text-accent" : "text-teal-200")}>Target Run</a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
@@ -1014,6 +1023,10 @@ export default function App(): ReactElement {
           bindContractListener={bindCombinatorialContractListener}
           bindNavigationGuard={bindCombinatorialNavigationGuard}
         />
+      ) : route === "target" ? (
+        <TargetRunPage key={accountId} session={live ? sessionRef.current : null}
+          account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
+          balance={balance} currency={currency} switchAccount={switchAccount} busy={targetBusy} />
       ) : route === "certificate" ? (
         <CertificatePage key={accountId} session={live ? sessionRef.current : null}
           account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
