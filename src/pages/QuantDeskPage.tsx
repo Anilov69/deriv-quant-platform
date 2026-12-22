@@ -1,5 +1,9 @@
 import {
   assess,
+  betterQuote,
+  quoteBatch,
+  scanStats,
+  recordPrice,
   pc,
   money,
   amount,
@@ -13,7 +17,10 @@ import {
   type Result,
   type Trial,
 } from "@/utils/quantCheck";
-import QuantReview, { ReviewQuote } from "@/components/QuantReview";
+import QuantReview, {
+  ReviewQuote,
+  ScanSummary,
+} from "@/components/QuantReview";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import type {
@@ -146,6 +153,7 @@ interface QuantPosition {
 interface QuantQuoteSnapshot {
   evidence: Evidence;
   raw: number;
+  modelEv: number;
   key: string;
   plan: QuantTradePlan;
   quote: Quote;
@@ -387,6 +395,7 @@ function checkedQuote(
     key: plan.key,
     evidence: e,
     raw: v.raw,
+    modelEv: v.modelEv,
     pRealized: v.p,
     pImplied: v.breakEven,
     evPct: v.ev,
@@ -583,6 +592,9 @@ function QuantSession({
 
   const config = useRef({ maxTrades, stress, error: "" });
   const version = useRef(0);
+  const stats = useRef(scanStats());
+  const nextCandidate = useRef(new Map<string, number>());
+  const retryAfter = useRef(new Map<string, number>());
   const activity = useRef(0);
   const [clock, setClock] = useState(() => Date.now());
   useEffect(() => {
@@ -699,6 +711,9 @@ function QuantSession({
             : "";
   config.current = { maxTrades, stress, error: fieldError };
   function invalidate() {
+    stats.current = scanStats();
+    nextCandidate.current.clear();
+    quoteErrorsRef.current.clear();
     version.current++;
     quotesRef.current.clear();
     lastQuoteAttemptRef.current.clear();
@@ -846,7 +861,7 @@ function QuantSession({
               symbol,
               features,
               signal,
-              capabilities,
+              capabilities: { ...capabilities, ACCU: undefined },
               history,
               horizonMode: horizonModeRef.current,
               maxAllowedStake,
@@ -856,7 +871,10 @@ function QuantSession({
         (c) => !(c.hlBarrier && spotOnlyCallPutRef.current.has(symbol)),
       );
       const fallback =
-        candidates.length === 0 && signal && capabilities
+        candidates.length === 0 &&
+        signal &&
+        capabilities &&
+        horizonModeRef.current === "auto"
           ? buildQuantTradePlan({
               symbol,
               features,
@@ -910,6 +928,7 @@ function QuantSession({
       const session = sessionRef.current;
       if (!session) return;
       const generation = streamGenerationRef.current;
+      retryAfter.current.set(symbol, Date.now() + 30000);
       capabilityLoadingRef.current.add(symbol);
       try {
         let offers: ContractOffer[] = [];
@@ -938,6 +957,10 @@ function QuantSession({
         )
           return;
         const capabilities = extractQuantCapabilities(offers);
+        if (!Object.keys(capabilities).some((k) => k !== "ACCU"))
+          throw Error(
+            "No supported fixed-payout contracts. Retrying in 30 seconds.",
+          );
         capabilitiesRef.current.set(symbol, capabilities);
         contractErrorsRef.current.delete(symbol);
         recomputeSymbol(symbol);
@@ -999,6 +1022,7 @@ function QuantSession({
       const token = ++streamTokenRef.current;
       const generation = streamGenerationRef.current;
       pendingSubsRef.current.set(symbol, token);
+      retryAfter.current.set(symbol, Date.now() + 30000);
       seedBuffersRef.current.set(symbol, { token, ticks: [] });
       historyErrorsRef.current.delete(symbol);
       contractErrorsRef.current.delete(symbol);
@@ -1223,6 +1247,12 @@ function QuantSession({
       if (!session) return;
 
       const generation = version.current;
+      const progress = stats.current;
+      const { batch, next } = quoteBatch(
+        list,
+        nextCandidate.current.get(symbol) ?? 0,
+      );
+      nextCandidate.current.set(symbol, next);
       const sourceAccount = accountIdRef.current;
       quoteBusyRef.current = true;
       setQuoteScanning(true);
@@ -1232,9 +1262,16 @@ function QuantSession({
 
       void (async () => {
         try {
-          let bestSnap: QuantQuoteSnapshot | null = null;
+          const priced: QuantQuoteSnapshot[] = [];
           let lastErr = "";
-          for (const candidate of list.slice(0, 2)) {
+          for (const candidate of batch) {
+            if (
+              version.current !== generation ||
+              sourceAccount !== session.accountId ||
+              execRef.current ||
+              activeRef.current
+            )
+              break;
             if (
               !aliveRef.current ||
               !connectedRef.current ||
@@ -1243,6 +1280,7 @@ function QuantSession({
               break;
             const stake = fixedStakeRef.current;
             try {
+              progress.attempts++;
               const requestedAt = Date.now();
               const quote = await requestPlanProposal(
                 session,
@@ -1259,25 +1297,30 @@ function QuantSession({
                 Date.now() - requestedAt > 3000 ||
                 generation !== version.current ||
                 sourceAccount !== session.accountId
-              )
+              ) {
+                progress.changed++;
                 continue;
+              }
               const snap = checkedQuote(
                 current,
                 quote,
                 archive.current.get(symbol) ?? [],
                 config.current.stress,
               );
-              if (
-                !bestSnap ||
-                (snap.evPct >= minEvRef.current &&
-                  bestSnap.evPct < minEvRef.current) ||
-                (snap.evPct >= minEvRef.current ===
-                  bestSnap.evPct >= minEvRef.current &&
-                  snap.evPerSec > bestSnap.evPerSec)
-              )
-                bestSnap = snap;
+              priced.push(snap);
+              recordPrice(
+                progress,
+                snap.evidence.n,
+                snap.evPct,
+                snap.modelEv,
+                minEvRef.current,
+              );
+              // Recheck a passing quote before a slower second request can make it stale.
+              if (armedRef.current && snap.evPct >= minEvRef.current) break;
             } catch (err) {
               lastErr = describeError(err);
+              progress.errors++;
+              progress.lastError = symbol + " · " + lastErr;
             }
           }
           if (
@@ -1294,20 +1337,27 @@ function QuantSession({
             execRef.current
           )
             return;
-          if (
-            bestSnap &&
-            Date.now() - bestSnap.fetchedAt < 3000 &&
-            candidatePlansRef.current
-              .get(symbol)
-              ?.some((p) => p.key === bestSnap?.key)
-          ) {
+          // The leading plan can disappear while another quote is in flight.
+          // Pick the best remaining live contract, never recycle a stale barrier.
+          const currentKeys = new Set(
+            candidatePlansRef.current.get(symbol)?.map((p) => p.key),
+          );
+          const bestSnap = priced
+            .filter(
+              (q) => Date.now() - q.fetchedAt < 3000 && currentKeys.has(q.key),
+            )
+            .reduce<QuantQuoteSnapshot | undefined>(
+              (best, q) =>
+                !best || betterQuote(q, best, minEvRef.current) ? q : best,
+              undefined,
+            );
+          if (bestSnap) {
             const ticks = archive.current.get(symbol);
             const last = ticks?.at(-1);
             if (
               last &&
               Date.now() - (received.current.get(symbol) ?? 0) < 5000 &&
               bestSnap.evidence.n >= MIN_WINDOWS &&
-              bestSnap.raw >= minEvRef.current &&
               !trials.current.has(symbol) &&
               activeStreamsRef.current.has(symbol)
             ) {
@@ -1328,6 +1378,8 @@ function QuantSession({
             quoteErrorsRef.current.delete(symbol);
             publishRows();
             maybeAutoRef.current();
+          } else if (priced.length) {
+            progress.changed++;
           } else if (lastErr) {
             quoteErrorsRef.current.set(symbol, "proposal: " + lastErr);
             publishRows();
@@ -1442,6 +1494,8 @@ function QuantSession({
           Date.now() - start > 3000 ||
           !watchedRef.current.has(symbol)
         ) {
+          stats.current.refused++;
+          quotesRef.current.delete(symbol);
           setPhase("Setup changed or quote was slow. No order sent.");
           return;
         }
@@ -1464,6 +1518,7 @@ function QuantSession({
         quotesRef.current.set(symbol, metrics);
         publishRows();
         if (metrics.evPct < minEvRef.current) {
+          stats.current.refused++;
           setPhase(
             "EV gate rejected " +
               symbol +
@@ -2264,6 +2319,7 @@ function QuantSession({
         );
         return;
       }
+      stats.current = scanStats();
       const next = new Set(watchedRef.current);
       if (next.has(symbol)) next.delete(symbol);
       else next.add(symbol);
@@ -2281,7 +2337,7 @@ function QuantSession({
 
   const applyHorizonMode = useCallback(
     (nextMode: QuantHorizonMode) => {
-      version.current++;
+      invalidate();
       horizonModeRef.current = nextMode;
       setHorizonMode(nextMode);
       quotesRef.current.clear();
@@ -2391,6 +2447,9 @@ function QuantSession({
         void session.forget(watchId).catch(() => undefined);
     }
     streamsRef.current.clear();
+    retryAfter.current.clear();
+    nextCandidate.current.clear();
+    stats.current = scanStats();
     activeStreamsRef.current.clear();
     pendingSubsRef.current.clear();
     seedBuffersRef.current.clear();
@@ -2530,6 +2589,40 @@ function QuantSession({
     }
   }, [connected, watched, scheduleStaggeredUniverse, stopSymbol]);
 
+  // Retry transient missing streams or contract lists one at a time, never buy requests.
+  useEffect(() => {
+    if (!connected) return;
+    const timer = setInterval(() => {
+      if (
+        !aliveRef.current ||
+        !connectedRef.current ||
+        activeRef.current ||
+        execRef.current ||
+        hardLockedRef.current
+      )
+        return;
+      for (const sym of watchedRef.current) {
+        const retry = retryAfter.current.get(sym);
+        if (
+          !retry ||
+          Date.now() < retry ||
+          pendingSubsRef.current.has(sym) ||
+          capabilityLoadingRef.current.has(sym)
+        )
+          continue;
+        if (!activeStreamsRef.current.has(sym)) {
+          void startSymbol(sym);
+          break;
+        }
+        if (!capabilitiesRef.current.has(sym)) {
+          void loadCapabilities(sym);
+          break;
+        }
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [connected, startSymbol, loadCapabilities]);
+
   // Interleaved 750ms Round-Robin Proposal Scanner: guarantees 1HZ* and JD* get equal, unstarved quote slots.
   useEffect(() => {
     if (!connected) return;
@@ -2547,6 +2640,8 @@ function QuantSession({
         return;
       }
       const now = Date.now();
+      if (armedRef.current) maybeAutoRef.current();
+      if (execRef.current) return;
       const total = QUANT_INTERLEAVED_SYMBOLS.length;
       // Pass 1: prioritize watched symbols with an active plan and no fresh quote (> 7.5s old)
       for (let step = 0; step < total; step += 1) {
@@ -2564,7 +2659,6 @@ function QuantSession({
           return;
         }
       }
-      if (armedRef.current) maybeAutoRef.current();
     }, 750);
     return () => window.clearInterval(timer);
   }, [connected]);
@@ -2874,6 +2968,31 @@ function QuantSession({
                   </select>
                 </label>
               </div>
+              <div className="flex gap-3 items-center">
+                <label className="block w-32 shrink-0 text-xs">
+                  Minimum EV
+                  <select
+                    className={field}
+                    value={minEv}
+                    onChange={(e) => {
+                      minEvRef.current = +e.target.value;
+                      setMinEv(+e.target.value);
+                      invalidate();
+                    }}
+                  >
+                    {Array.from({ length: 19 }, (_, i) => i + 2).map((n) => (
+                      <option key={n} value={n}>
+                        {n}%
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <p className="text-xs leading-5 text-slate-300">
+                  Requires +{gatePct}% estimated return after all checks. Pause
+                  Auto Trade to edit.
+                </p>
+              </div>
               <details>
                 <summary className="cursor-pointer text-teal-200 py-1">
                   Advanced settings ·{" "}
@@ -2894,23 +3013,6 @@ function QuantSession({
                     >
                       {QUANT_HORIZON_MODES.map((m) => (
                         <option key={m}>{m}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    Minimum return
-                    <select
-                      className={field}
-                      value={minEv}
-                      onChange={(e) => {
-                        setMinEv(+e.target.value);
-                        invalidate();
-                      }}
-                    >
-                      {Array.from({ length: 19 }, (_, i) => i + 2).map((n) => (
-                        <option key={n} value={n}>
-                          {n}%
-                        </option>
                       ))}
                     </select>
                   </label>
@@ -3068,6 +3170,32 @@ function QuantSession({
                       ? "Select a market in the scanner."
                       : phase)}
             </p>
+            {connected && (
+              <ScanSummary
+                stats={stats.current}
+                feeds={
+                  [...watched].filter(
+                    (sym) => clock - (received.current.get(sym) ?? 0) <= 5000,
+                  ).length
+                }
+                watched={watched.size}
+                signals={
+                  rows.filter((r) => r.watched && r.regime !== null).length
+                }
+                plans={plansRef.current.size}
+                fresh={liveQuotes.length}
+                passing={passing}
+                gate={gatePct}
+                armed={armed}
+                busy={busy || paused || cooling || !!blocked || !!confirmIntent}
+                feedError={
+                  rows
+                    .filter((r) => r.watched)
+                    .map((r) => r.contractError || r.historyError)
+                    .find(Boolean) ?? ""
+                }
+              />
+            )}
           </section>
           <div className="min-w-0 space-y-3">
             <section className="space-y-3 rounded-xl border border-line p-4 bg-panel">

@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
   money,
+  requiredProbability,
+  type ScanStats,
   pc,
   score,
   MIN_WINDOWS,
@@ -17,6 +19,7 @@ type Inspection = {
   pRealized: number;
   pImplied: number;
   raw: number;
+  modelEv: number;
   evPct: number;
 };
 type Props = {
@@ -45,8 +48,9 @@ export function ReviewQuote({
   const quote = q?.quote ?? { ask: 0.35, payout: 0.65 };
   const raw = q?.plan.pRealized ?? estimate / 100;
   const need = quote.ask / quote.payout;
+  const needed = requiredProbability(quote, min);
   const adjusted = q ? q.pRealized : Math.max(0, raw - stress / 100);
-  const ev = 100 * (adjusted / need - 1);
+  const ev = q?.evPct ?? 100 * (adjusted / need - 1);
   return (
     <section className={box}>
       <div className="flex items-center justify-between gap-2">
@@ -127,6 +131,22 @@ export function ReviewQuote({
               {q.evidence.wins} wins in {q.evidence.n} older windows · lower
               estimate {pc(q.evidence.low)}
             </p>
+          )}
+          {q && enough && !pass && (
+            <div className="rounded-lg bg-ink p-3 text-xs leading-5">
+              <p className="text-amber-200">
+                {pc(adjusted)} checked · {pc(needed)} needed for +{min}% EV
+              </p>
+              {q.raw < min
+                ? "Even the original model falls short at this price."
+                : q.modelEv < min
+                  ? "The stress deduction takes this quote below the minimum."
+                  : "The older tick windows do not support the model estimate at this price."}
+              <p className="text-slate-400">
+                Before checks {pct(q.raw)} EV · estimated net per order{" "}
+                {money(adjusted * quote.payout - quote.ask)} after checks.
+              </p>
+            </div>
           )}
           {!q || enough ? (
             <p className="text-sm">
@@ -230,9 +250,8 @@ export default function QuantReview({
         <span className="text-xs text-teal-200">Simulation only</span>
       </div>
       <p className={label + " leading-5"}>
-        With a feed connected, the test follows quotes that meet the original
-        model threshold. Compare the ones the price check passed and skipped.
-        Auto Trade can stay off.
+        The test follows selected quotes, including ones below the minimum EV.
+        It runs with Auto Trade off and never submits orders.
       </p>
       <div className="flex items-center gap-2 text-xs text-slate-300">
         <span>{pending} tracking</span>·<span>{paper.length} finished</span>·
@@ -291,12 +310,13 @@ export default function QuantReview({
           What counts as a result?
         </summary>
         <p>
-          Only selected quotes with enough history are tracked. The test records
-          one signal per market at a time, enters on the next observed tick and
-          holds to simulated expiry. Timed trades use the first tick at or after
-          the duration. Feed gaps discard a trial. The check uses fixed quote
-          terms and ignores execution delays and early sales. Markets can
-          overlap. These are hypothetical trades, separate from session P&amp;L.
+          The test samples the selected quote on each available market with
+          enough history. The test records one signal per market at a time,
+          enters on the next observed tick and holds to simulated expiry. Timed
+          trades use the first tick at or after the duration. Feed gaps discard
+          a trial. The check uses fixed quote terms and ignores execution delays
+          and early sales. Markets can overlap. These are hypothetical trades,
+          separate from session P&amp;L.
         </p>
         <p className="mt-2">
           Only the latest 500 results are kept on this page. Export before
@@ -328,5 +348,94 @@ export default function QuantReview({
         </button>
       </div>
     </section>
+  );
+}
+
+export function ScanSummary({
+  stats: s,
+  feeds,
+  watched,
+  signals,
+  plans,
+  fresh,
+  passing,
+  gate,
+  armed,
+  busy,
+  feedError,
+}: {
+  stats: ScanStats;
+  feeds: number;
+  watched: number;
+  signals: number;
+  plans: number;
+  fresh: number;
+  passing: number;
+  gate: number;
+  armed: boolean;
+  busy: boolean;
+  feedError: string;
+}) {
+  const checked = s.below + s.capped + s.passed;
+  const headline = !feeds
+    ? "Waiting for live ticks"
+    : !plans
+      ? !signals
+        ? "Waiting for a market signal"
+        : "No matching contract for this duration and stake"
+      : !fresh
+        ? s.errors > 0 && !checked && !s.thin
+          ? "No usable price yet"
+          : "Waiting for a current quote"
+        : passing
+          ? armed
+            ? "Checking qualifying prices"
+            : "Quote available · Auto Trade off"
+          : !checked && s.thin
+            ? "Waiting for more history"
+            : "No current quote clears +" + gate + "% EV";
+  return (
+    <div className="space-y-2 text-xs tabular-nums">
+      <div className="flex justify-between gap-2">
+        <span className="text-slate-300">
+          {feeds}/{watched} feeds live
+        </span>
+        <span>
+          {checked} checked · {s.passed} passed
+        </span>
+      </div>
+      {!busy && !!watched && <p className="text-teal-200">{headline}</p>}
+      <details>
+        <summary className="cursor-pointer text-slate-300">
+          Scan details {s.best === null ? "" : "· Best EV " + pct(s.best)}
+        </summary>
+        <dl className="mt-2 space-y-1.5 bg-ink p-3 rounded-lg">
+          {[
+            ["Quotes requested", s.attempts],
+            ["Below minimum after stress", s.below],
+            ["Blocked by history check", s.capped],
+            ["Too little history", s.thin],
+            ["Quote errors", s.errors],
+            ["Expired or changed setups", s.changed],
+            ["Failed fresh order check", s.refused],
+          ].map(([name, n]) => (
+            <div className="flex justify-between gap-2" key={name}>
+              <dt>{name}</dt>
+              <dd>{n}</dd>
+            </div>
+          ))}
+        </dl>
+        {(feedError || s.lastError) && (
+          <p className="mt-2 break-words text-amber-200">
+            Latest issue · {feedError || s.lastError}
+          </p>
+        )}
+        <p className="mt-2 text-slate-400 leading-5">
+          Counts include scans while Auto Trade is off. Repeated quotes can
+          count more than once. A passing price needs a fresh check before
+          purchase. Changing scan settings restarts these counts.
+        </p>
+      </details>
+    </div>
   );
 }

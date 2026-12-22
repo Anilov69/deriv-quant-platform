@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   amount,
+  requiredProbability,
+  betterQuote,
+  quoteBatch,
+  recordPrice,
+  scanStats,
   lossCheck,
   checkTerms,
   pays,
@@ -146,6 +151,88 @@ describe("Quote replay", () => {
       win: false,
       end: 7,
       net: -0.35,
+    });
+  });
+});
+
+describe("Quant Desk scan decisions", () => {
+  it("replays the 1HZ75V One Touch skip at both 6% and 2% minimum EV", () => {
+    const q = { id: "test", ask: 0.35, payout: 0.84 };
+    const offer = {
+      ...plan,
+      contract: "ONETOUCH",
+      duration: 8,
+      barrier: "-0.72",
+      pRealized: 0.35,
+    } as QuantTradePlan;
+    const history = { wins: 87, n: 209, step: 1, low: lowerBound(87, 209) };
+    const value = assess(offer, q, history, 2);
+    expect(value.p).toBeCloseTo(0.33);
+    expect(value.raw).toBeCloseTo(-16);
+    expect(value.ev).toBeCloseTo(-20.8);
+    expect(requiredProbability(q, 2)).toBeCloseTo(0.425);
+    expect(requiredProbability(q, 6)).toBeCloseTo(0.441667);
+    for (const gate of [2, 6]) {
+      const stats = scanStats();
+      recordPrice(stats, 209, value.ev, value.modelEv, gate);
+      expect(stats).toMatchObject({ below: 1, capped: 0, passed: 0 });
+    }
+  });
+  it("rotates through the third candidate without increasing the two-quote budget", () => {
+    let cursor = 0;
+    const selected: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { batch, next } = quoteBatch(
+        ["touch5", "touch8", "outside5"],
+        cursor,
+      );
+      expect(batch.length).toBe(2);
+      selected.push(...batch);
+      cursor = next;
+    }
+    expect(selected).toEqual([
+      "touch5",
+      "touch8",
+      "outside5",
+      "touch5",
+      "touch8",
+      "outside5",
+    ]);
+    expect(quoteBatch(["spot"], 2).batch).toEqual(["spot"]);
+    expect(quoteBatch([], 0).batch).toEqual([]);
+  });
+  it("shows the closest rejected price rather than dividing a loss by duration", () => {
+    const e = evidence(plan, tape);
+    const near = { evPct: -3, evPerSec: -0.6, evidence: e };
+    const far = { evPct: -19, evPerSec: -0.4, evidence: e };
+    expect(betterQuote(near, far, 2)).toBe(true);
+    expect(betterQuote({ ...far, evPct: 3, evPerSec: 0.1 }, near, 2)).toBe(
+      true,
+    );
+    expect(betterQuote({ ...near, evidence: { ...e, n: 39 } }, far, 2)).toBe(
+      false,
+    );
+  });
+  it("distinguishes model, replay, thin history, and success as the gate changes", () => {
+    const a = scanStats();
+    recordPrice(a, 100, 3, 5, 6);
+    recordPrice(a, 100, 3, 8, 6);
+    recordPrice(a, 39, -100, 8, 6);
+    expect(a).toMatchObject({
+      below: 1,
+      capped: 1,
+      thin: 1,
+      passed: 0,
+      best: 3,
+    });
+    const b = scanStats();
+    recordPrice(b, 100, 3, 5, 2);
+    expect(b).toMatchObject({
+      below: 0,
+      capped: 0,
+      thin: 0,
+      passed: 1,
+      best: 3,
     });
   });
 });

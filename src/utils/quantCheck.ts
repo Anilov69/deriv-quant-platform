@@ -204,6 +204,63 @@ export function evidence(t: Terms, ticks: readonly Tick[]) {
   return { n, wins, step, low: lowerBound(wins, n) };
 }
 export type Evidence = ReturnType<typeof evidence>;
+export function quoteBatch<T>(items: readonly T[], cursor: number) {
+  const count = Math.min(2, items.length);
+  const batch = Array.from(
+    { length: count },
+    (_, i) => items[(cursor + i) % items.length],
+  );
+  return { batch, next: items.length ? (cursor + count) % items.length : 0 };
+}
+
+export function requiredProbability(
+  quote: Pick<Quote, "ask" | "payout">,
+  minEv: number,
+) {
+  return (quote.ask / quote.payout) * (1 + minEv / 100);
+}
+export function betterQuote<
+  T extends { evPct: number; evPerSec: number; evidence: Evidence },
+>(a: T, b: T, min: number) {
+  const enoughA = a.evidence.n >= MIN_WINDOWS,
+    enoughB = b.evidence.n >= MIN_WINDOWS;
+  if (enoughA !== enoughB) return enoughA;
+  if (a.evPct >= min && b.evPct >= min) return a.evPerSec > b.evPerSec;
+  return a.evPct > b.evPct;
+}
+
+export function scanStats() {
+  return {
+    attempts: 0,
+    changed: 0,
+    errors: 0,
+    thin: 0,
+    below: 0,
+    capped: 0,
+    passed: 0,
+    refused: 0,
+    best: null as number | null,
+    lastError: "",
+  };
+}
+export type ScanStats = ReturnType<typeof scanStats>;
+export function recordPrice(
+  stats: ScanStats,
+  windows: number,
+  ev: number,
+  modelEv: number,
+  min: number,
+) {
+  if (windows < MIN_WINDOWS) {
+    stats.thin++;
+    return;
+  }
+  stats.best = stats.best === null ? ev : Math.max(stats.best, ev);
+  if (ev >= min) stats.passed++;
+  else if (modelEv >= min) stats.capped++;
+  else stats.below++;
+}
+
 export function assess(
   plan: QuantTradePlan,
   quote: Quote,
@@ -225,14 +282,15 @@ export function assess(
     stress < 0
   )
     throw Error("Unusable price or unsupported payoff.");
-  const p =
-    e.n >= MIN_WINDOWS
-      ? Math.max(0, Math.min(plan.pRealized, e.low) - stress / 100)
-      : 0;
+  const enough = e.n >= MIN_WINDOWS;
+  const modelP = Math.max(0, plan.pRealized - stress / 100);
+  const strictP = Math.max(0, Math.min(plan.pRealized, e.low) - stress / 100);
+  const p = enough ? strictP : 0;
   const ev = ((p * payout) / ask - 1) * 100;
   return {
     p,
     ev,
+    modelEv: ((modelP * payout) / ask - 1) * 100,
     raw: ((plan.pRealized * payout) / ask - 1) * 100,
     breakEven: ask / payout,
   };
