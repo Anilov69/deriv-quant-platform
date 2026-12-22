@@ -580,6 +580,11 @@ export class DerivSession {
     return contractId;
   }
 
+  async contractSnapshot(contractId: number): Promise<unknown> {
+    const message = await this.send({ proposal_open_contract: 1, contract_id: contractId });
+    return message?.proposal_open_contract;
+  }
+
   async watch(contractId: number): Promise<string> {
     const message = await this.send({ proposal_open_contract: 1, contract_id: contractId, subscribe: 1 });
     return String(message?.subscription?.id ?? "");
