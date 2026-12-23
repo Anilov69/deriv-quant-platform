@@ -1,4 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from "react";
+import GenesisBrain from "@/components/GenesisBrain";
 import type { Account, DerivSession, SymbolInfo } from "@/deriv";
 import {
   capture,
@@ -281,12 +282,13 @@ function AutomaticResult({
   book,
   idea,
   partial,
+  report,
 }: {
   book: Prices;
   idea: Idea;
   partial: boolean;
+  report: ReturnType<typeof search>;
 }) {
-  const report = useMemo(() => search(book.offers, idea.goal), [book, idea]);
   const b = report[idea.rank];
   const goal = idea.goal;
   const instructions =
@@ -576,6 +578,7 @@ export default function GenesisPage(props: Props) {
   }
   const current = ready ? (snap ?? preview) : null;
   const book = current?.symbol === symbol ? current : sample;
+  const report = useMemo(() => search(book.offers, idea.goal), [book, idea]);
   if (advanced)
     return (
       <>
@@ -603,6 +606,12 @@ export default function GenesisPage(props: Props) {
           Research only · No trades
         </span>
       </header>
+      <GenesisBrain
+        book={book}
+        idea={idea}
+        result={report[idea.rank]}
+        loading={loading}
+      />
       <div className="grid items-start gap-4 lg:grid-cols-[1.2fr_1fr]">
         <div ref={resultRef} className="space-y-3 min-w-0 scroll-mt-3">
           <div className="rounded-xl bg-violet-400/5 border border-violet-400/20 p-3 space-y-2">
@@ -668,7 +677,12 @@ export default function GenesisPage(props: Props) {
               </p>
             </div>
           ) : (
-            <AutomaticResult book={book} idea={idea} partial={loading} />
+            <AutomaticResult
+              book={book}
+              idea={idea}
+              partial={loading}
+              report={report}
+            />
           )}
         </div>
         <div className="space-y-4 min-w-0">
