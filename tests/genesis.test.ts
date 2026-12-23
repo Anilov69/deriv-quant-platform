@@ -1,6 +1,9 @@
 import { expect, it, describe, vi } from "vitest";
 import {
   capture,
+  parseIdea,
+  preset,
+  explainResults,
   codes,
   digits,
   example,
@@ -195,5 +198,70 @@ describe("Genesis payoff design", () => {
       ),
     ).rejects.toThrow("cancelled");
     expect(quote).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Genesis automatic mode", () => {
+  const all = example(35, true).offers;
+  it("selects automatically without requiring any inputs", () => {
+    const picks = [0, 1, 2, 3].map((n) => {
+      const idea = preset(n);
+      return search(all, idea.goal)[idea.rank]!;
+    });
+    expect(picks.map((b) => b.hits)).toEqual([4, 9, 1, 3]);
+    expect(picks[0].minWin).toBeGreaterThanOrEqual(picks[0].loss);
+    expect(picks[3].net.slice(0, 3)).toEqual([227, 227, 227]);
+    expect(picks.every((b) => b.sum < 0 && b.cost <= 105)).toBe(true);
+    expect(explainResults(picks[0])).toEqual([
+      { net: 48, ds: [0, 1, 2, 3] },
+      { net: -35, ds: [4, 5, 6, 7, 8, 9] },
+    ]);
+  });
+  it.each([
+    "Win 40% of the time, risk $1",
+    "win 4 out of 10 and spend $1",
+    "Risk $1.00, win 4/10",
+  ])("reads %s", (input) => {
+    expect(parseIdea(input)).toMatchObject({
+      goal: { unit: 35, hits: 4, loss: 100, maxSpend: 100 },
+    });
+  });
+  it("translates a minimum win separately from a win rate", () => {
+    expect(parseIdea("I want to risk $1 and make $0.50")).toMatchObject({
+      goal: { loss: 100, profit: 50 },
+    });
+    expect(parseIdea("win 50% and profit $0.70")).toMatchObject({
+      goal: { hits: 5, profit: 70 },
+    });
+  });
+  it.each([
+    "",
+    "45%",
+    "risk $0.34",
+    "risk $1.41",
+    "win 110%",
+    "win 40% only odd digits",
+    "risk $1 or $2",
+    "risk $1 and spend $2",
+    "earn $0.001",
+    "risk $1 and trade automatically",
+  ])("does not silently ignore goals in %s", (input) => {
+    expect(typeof parseIdea(input)).toBe("string");
+  });
+  it("previews independent price batches without fetching more than 120 proposals", async () => {
+    const steps: Offer[][] = [];
+    let calls = 0;
+    const book = await capture(
+      "R_100",
+      35,
+      true,
+      async (r) => ({ id: String(++calls), ask: r.stake, payout: r.stake * 2 }),
+      () => true,
+      () => {},
+      (p) => steps.push(p.offers),
+    );
+    expect(steps.map((s) => s.length)).toEqual([40, 80]);
+    expect(book.offers).toHaveLength(120);
+    expect(calls).toBe(120);
   });
 });

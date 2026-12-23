@@ -1301,7 +1301,7 @@ export default function App(): ReactElement {
 
       <footer className="border-t border-line px-5 py-3 text-[11px] text-muted">
         {route === "genesis"
-          ? "Genesis starts with sample prices. Quote snapshots are for research only. No orders are submitted here."
+          ? "Genesis uses sample prices offline and reads prices automatically on a connected USD account. No orders are submitted here."
           : "Prices and payouts come from Deriv's New Options API over a single-use OTP socket. Synthetic indices are a house-priced game: a positive EV row is a model disagreement, not a guarantee."}
       </footer>
     </div>

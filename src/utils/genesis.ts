@@ -47,6 +47,8 @@ export interface Goal {
   hits: number;
   ratio: number;
   pins: number;
+  maxSpend?: number;
+  exactHits?: boolean;
 }
 export interface Basket {
   legs: Offer[];
@@ -133,6 +135,7 @@ export async function capture(
   price: (r: QuoteRequest) => Promise<Quote>,
   current: () => boolean,
   progress: (done: number, total: number) => void,
+  preview?: (data: Prices) => void,
 ): Promise<Prices> {
   checkUnit(unit);
   if (!symbol) throw Error("Select a digit market.");
@@ -174,6 +177,21 @@ export async function capture(
       }
       guard();
       progress(++done, list.length * codes.length);
+      if (
+        preview &&
+        done % codes.length === 0 &&
+        n < list.length &&
+        offers.length
+      )
+        preview({
+          offers: [...offers],
+          missing: [...missing],
+          unit,
+          multi,
+          symbol,
+          start,
+          end: Date.now(),
+        });
     }
   if (!offers.length)
     throw Error("No valid USD digit quotes returned for this market.");
@@ -211,6 +229,8 @@ export function search(offers: Offer[], goal: Goal) {
   checkUnit(unit);
   if (
     ![pins, hits, profit, loss, ratio].every(Number.isSafeInteger) ||
+    (goal.maxSpend !== undefined &&
+      (!Number.isSafeInteger(goal.maxSpend) || goal.maxSpend < 0)) ||
     pins < 0 ||
     pins > 1023 ||
     hits < 1 ||
@@ -243,6 +263,7 @@ export function search(offers: Offer[], goal: Goal) {
     profitable = 0,
     covered = 0;
   let best: Basket | null = null,
+    largestWin: Basket | null = null,
     highestMean: Basket | null = null,
     broadest: Basket | null = null;
   const frontier: Array<Basket | null> = Array(11).fill(null);
@@ -280,6 +301,7 @@ export function search(offers: Offer[], goal: Goal) {
         minWin = Math.min(net, minWin);
       } else down = Math.max(down, -net);
     }
+    if (goal.maxSpend !== undefined && cost > goal.maxSpend) return;
     if (!k || (mask & pins) !== pins) return;
     pinned++;
     if (down > loss) return;
@@ -295,10 +317,18 @@ export function search(offers: Offer[], goal: Goal) {
     let result: Basket | undefined;
     const save = () => (result ??= evaluate([...path]));
     if (better) frontier[k] = save();
-    if (k < hits) return;
+    if (k < hits || (goal.exactHits && k !== hits)) return;
     covered++;
     if (minWin * 100 < ratio * down) return;
     matched++;
+    if (
+      !largestWin ||
+      minWin > largestWin.minWin ||
+      (minWin === largestWin.minWin &&
+        (k > largestWin.hits ||
+          (k === largestWin.hits && sum > largestWin.sum)))
+    )
+      largestWin = save();
     if (
       !best ||
       cost < best.cost ||
@@ -332,7 +362,113 @@ export function search(offers: Offer[], goal: Goal) {
     covered,
     frontier,
     best: best as Basket | null,
+    largestWin: largestWin as Basket | null,
     highestMean: highestMean as Basket | null,
     broadest: broadest as Basket | null,
   };
+}
+
+// Simple mode only changes research filters. No prop here authorizes a purchase.
+export const ideas = [
+  "Balance wins and losses",
+  "Win more often",
+  "Bigger wins",
+  "My three Matches",
+] as const;
+export type Idea = {
+  label: string;
+  goal: Goal;
+  rank: "broadest" | "largestWin" | "highestMean";
+};
+export function preset(i: number): Idea {
+  const goal: Goal = {
+    unit: 35,
+    maxSpend: 105,
+    loss: 105,
+    profit: 1,
+    hits: 1,
+    pins: 0,
+    ratio: 0,
+  };
+  if (i === 0) goal.ratio = 100;
+  if (i === 3) {
+    goal.pins = 7;
+    goal.hits = 3;
+    goal.exactHits = true;
+  }
+  return {
+    label: ideas[i],
+    goal,
+    rank: i === 2 || i === 3 ? "largestWin" : "broadest",
+  };
+}
+
+// Deliberately small grammar. Reject unmatched instructions rather than silently
+// running a search that ignores part of a person's request.
+export function parseIdea(text: string): Idea | string {
+  const error =
+    "Try “win 4 out of 10, risk $1” or choose a suggestion. I understand win rate, risk and minimum profit.";
+  let rest = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/, "")
+    .replace(/(\d),(\d)/g, "$1.$2");
+  const i = ideas.findIndex((name) => name.toLowerCase() === rest);
+  if (i >= 0) return preset(i);
+  if (!rest || rest.length > 140) return error;
+  const goal = { ...preset(1).goal };
+  let hit = false,
+    risk = false,
+    profit = false;
+  rest = rest.replace(
+    /\b(\d+)\s*(%|percent\b|out of 10\b|\/10\b)/g,
+    (_, n: string, u: string) => {
+      if (hit) return " invalid ";
+      hit = true;
+      goal.hits = Number(n) / (u === "%" || u === "percent" ? 10 : 1);
+      return " ";
+    },
+  );
+  rest = rest.replace(
+    /\b(risk|lose|loss|spend|profit|make|win|earn)\b\s*(?:up to |of |at least |no more than )?\$?\s*(\d+(?:\.\d+)?|\.\d+)(?![\d.])/g,
+    (_, k: string, v: string) => {
+      const amount = hundredths(v);
+      if (["risk", "lose", "loss", "spend"].includes(k)) {
+        if (risk) return " invalid ";
+        risk = true;
+        goal.maxSpend = goal.loss = amount;
+      } else {
+        if (profit) return " invalid ";
+        profit = true;
+        goal.profit = amount;
+      }
+      return " ";
+    },
+  );
+  rest = rest
+    .replace(
+      /\b(i|want|a|to|win|chance|of|the|time|times|and|with|at|least|up|maximum|minimum|max|min|please|my|is|rate|per|round|on|each|winning|trade|get|usd)\b/g,
+      "",
+    )
+    .replace(/[\s,]/g, "");
+  if (rest || (!hit && !risk && !profit)) return error;
+  if (goal.hits < 1 || goal.hits > 10 || !Number.isInteger(goal.hits))
+    return "Use a win rate from 10% to 100% in steps of 10%. Each digit adds 10%.";
+  if (goal.loss < 35 || goal.loss > 140)
+    return "Use a risk limit from $0.35 to $1.40 in simple mode.";
+  if (goal.profit < 1)
+    return "Give a positive minimum profit with up to two decimals.";
+  return { label: text.trim(), goal, rank: hit ? "highestMean" : "broadest" };
+}
+
+export function explainResults(b: Basket) {
+  const grouped = new Map<number, number[]>();
+  b.net.forEach((n, d) => {
+    const arr = grouped.get(n) ?? [];
+    arr.push(d);
+    grouped.set(n, arr);
+  });
+  return [...grouped]
+    .sort(([a], [b]) => b - a)
+    .map(([net, ds]) => ({ net, ds }));
 }

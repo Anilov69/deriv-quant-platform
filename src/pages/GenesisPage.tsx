@@ -2,6 +2,11 @@ import { useState, useMemo, useRef, useEffect } from "react";
 import type { Account, DerivSession, SymbolInfo } from "@/deriv";
 import {
   capture,
+  explainResults,
+  ideas,
+  parseIdea,
+  preset,
+  type Idea,
   codes,
   digits,
   example,
@@ -272,15 +277,497 @@ type Props = {
   symbols: SymbolInfo[];
   onConnect: () => void;
 };
-export default function GenesisPage({
+function AutomaticResult({
+  book,
+  idea,
+  partial,
+}: {
+  book: Prices;
+  idea: Idea;
+  partial: boolean;
+}) {
+  const report = useMemo(() => search(book.offers, idea.goal), [book, idea]);
+  const b = report[idea.rank];
+  const goal = idea.goal;
+  const instructions =
+    idea.label === ideas[0]
+      ? "Find the most winning digits where the smallest win covers the biggest loss."
+      : idea.label === ideas[1]
+        ? "Cover as many winning digits as possible, even if each win is small."
+        : idea.label === ideas[2]
+          ? "Find the largest minimum win, even if it wins rarely."
+          : idea.label === ideas[3]
+            ? "Find the biggest minimum win on exactly 0, 1 and 2."
+            : "Win on at least " +
+              goal.hits +
+              " of 10 digits, with at least " +
+              money(goal.profit) +
+              " profit on each win.";
+  const groups = b ? explainResults(b) : [];
+  const losing = b?.net.filter((n) => n < 0).length ?? 0;
+  const flat = b ? 10 - b.hits - losing : 0;
+  return (
+    <section className={panel} aria-label="Automatic result">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-medium text-violet-200">
+          {book.symbol
+            ? partial
+              ? "Early result"
+              : "Deriv snapshot"
+            : "Example prices"}
+        </span>
+        <span className="text-slate-400">
+          {count(report.count)} combinations checked
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        <p className="text-xs text-slate-400 break-words">{idea.label}</p>
+        <h2 className="text-xl font-bold leading-tight">
+          {!b
+            ? "No match for this goal"
+            : b.sum < 0
+              ? "Losses outweigh wins on average"
+              : b.sum === 0
+                ? "Break-even on paper"
+                : "Positive average on paper"}
+        </h2>
+        {b ? (
+          <p className="text-sm leading-6 text-slate-300">
+            {b.sum !== 0 ? (
+              <>
+                At these prices, the model {b.sum < 0 ? "loses" : "gains"}{" "}
+                <b className={color(b.sum)}>{money(Math.abs(b.sum))}</b> on
+                average per ten rounds.
+              </>
+            ) : (
+              "The ten possible results add up to zero."
+            )}{" "}
+            {b.sum > 0
+              ? "This needs independent testing. Prices may have changed."
+              : ""}
+          </p>
+        ) : (
+          <p className="text-sm leading-6 text-slate-300">
+            None of the combinations checked met all your conditions.{" "}
+            {partial
+              ? "More prices are coming in."
+              : "You can try another idea below."}
+          </p>
+        )}
+      </div>
+      {b && (
+        <>
+          <div className="space-y-3 rounded-xl border border-line bg-ink p-3 sm:p-4">
+            <p className="text-sm font-semibold">
+              {summary(b)}{" "}
+              <span className="font-normal text-slate-400">
+                · {money(b.cost)} total
+              </span>
+            </p>
+            <div
+              className="grid grid-cols-10 gap-1"
+              aria-label="Profit or loss for each final digit"
+            >
+              {b.net.map((n, d) => (
+                <div
+                  key={d}
+                  title={"Digit " + d + " · " + money(n, true)}
+                  className={
+                    "rounded-md text-center py-2 text-xs font-mono font-bold " +
+                    (n > 0
+                      ? "bg-teal-300/15 text-teal-200"
+                      : n < 0
+                        ? "bg-rose-400/15 text-rose-200"
+                        : "bg-slate-800 text-slate-300")
+                  }
+                >
+                  {d}
+                </div>
+              ))}
+            </div>
+            <p className="text-xs">
+              <span className="text-teal-200">
+                {b.hits} winning {b.hits === 1 ? "digit" : "digits"}
+              </span>{" "}
+              ·{" "}
+              <span className="text-rose-200">
+                {losing} losing {losing === 1 ? "digit" : "digits"}
+              </span>
+              {flat > 0 ? " · " + flat + " flat" : ""}
+            </p>
+            {groups.map(({ net, ds }) => (
+              <div
+                key={net}
+                className="flex gap-3 justify-between items-center text-xs"
+              >
+                <span className="text-slate-300">
+                  If it ends in {ds.join(", ")}
+                </span>
+                <b className={"font-mono shrink-0 " + color(net)}>
+                  {net > 0 ? "Win " : net < 0 ? "Lose " : ""}
+                  {money(Math.abs(net))}
+                </b>
+              </div>
+            ))}
+          </div>
+          {losing > 0 && b.loss > b.minWin && (
+            <p className="text-xs text-amber-200">
+              One full loss costs as much as {(b.loss / b.minWin).toFixed(1)} of
+              the smallest wins.
+            </p>
+          )}
+        </>
+      )}
+      <p className={note}>
+        {instructions} Total cost capped at {money(goal.loss)}. This assumes
+        equally likely digits and one shared final tick.
+      </p>
+      <details className="text-xs leading-5 text-slate-300">
+        <summary className="cursor-pointer text-violet-200">
+          How did Genesis decide?
+        </summary>
+        <div className="mt-3 space-y-2">
+          <p>
+            Genesis checks up to four distinct contracts with stakes of $0.35,
+            $0.70 or $1.05. {count(report.matched)} combinations fit this goal.{" "}
+            {idea.rank === "highestMean"
+              ? "It selects the highest average net result."
+              : idea.rank === "broadest"
+                ? "It favors the most winning digits, using the average dollar result to break ties."
+                : "It compares the smallest win of each combination and selects the largest."}
+          </p>
+          {b && (
+            <>
+              <p>
+                For each digit we add all payouts, then subtract the total cost.
+                The ten net results add up to {money(b.sum, true)}. That’s an
+                average of {money(b.sum / 10, true, 3)} per round. The actual
+                next ten outcomes can be different.
+              </p>
+              {b.legs.map((leg) => (
+                <p key={leg.code}>
+                  {nameOf(leg.code)} · costs {money(leg.cost)} · returns{" "}
+                  {money(leg.gross)} on a hit
+                </p>
+              ))}
+            </>
+          )}
+          <p>
+            {!report.matched
+              ? "No match in this search."
+              : report.highestMean && report.highestMean.sum <= 0
+                ? "None of the combinations meeting your goal had a positive average."
+                : "Some matching combinations had a positive average on paper."}{" "}
+            This calculation cannot establish a trading advantage.
+          </p>
+        </div>
+      </details>
+    </section>
+  );
+}
+
+export default function GenesisPage(props: Props) {
+  const { account, session, symbols, currency, onConnect } = props;
+  const markets = symbols.filter((m) => m.family !== "step");
+  const symbol =
+    (markets.find((m) => m.symbol === "R_100") ?? markets[0])?.symbol ?? "";
+  const ready =
+    !!session &&
+    session.live &&
+    !!account &&
+    account.id === session.accountId &&
+    currency === "USD" &&
+    account.currency === "USD" &&
+    !!symbol;
+  const [advanced, setAdvanced] = useState(false);
+  const [idea, setIdea] = useState<Idea>(() => preset(0));
+  const [draft, setDraft] = useState("");
+  const [problem, setProblem] = useState("");
+  const [attempt, restart] = useState(0);
+  const [stopped, stop] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [failure, setFailure] = useState("");
+  const [snap, setSnap] = useState<Prices | null>(null);
+  const [preview, setPreview] = useState<Prices | null>(null);
+  const sample = useMemo(() => example(35, true), []);
+  const runId = useRef(0);
+  const resultRef = useRef<HTMLDivElement>(null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    setSnap(null);
+    setPreview(null);
+    stop(false);
+    setProgress(0);
+    setFailure("");
+  }, [session, account?.id, symbol, currency]);
+  useEffect(() => {
+    if (!ready || !session || !account || advanced || stopped || snap) return;
+    const id = ++runId.current;
+    const valid = () =>
+      id === runId.current && session.live && session.accountId === account.id;
+
+    setProgress(0);
+    setLoading(true);
+    setFailure("");
+    setPreview(null);
+    // A deferred start avoids duplicate requests on development remounts.
+    const timer = setTimeout(() => {
+      if (!valid()) return;
+      void capture(
+        symbol,
+        35,
+        true,
+        (r) => session.quote(r),
+        valid,
+        (i) => {
+          if (valid()) setProgress(i);
+        },
+        (data) => {
+          if (valid()) setPreview(data);
+        },
+      )
+        .then((data) => {
+          if (valid()) setSnap(data);
+        })
+        .catch(() => {
+          if (valid()) {
+            setFailure(
+              "Couldn’t finish reading prices. Showing example prices instead.",
+            );
+            setPreview(null);
+          }
+        })
+        .finally(() => {
+          if (id === runId.current) {
+            setLoading(false);
+          }
+        });
+    }, 0);
+    return () => {
+      runId.current++;
+      clearTimeout(timer);
+      setLoading(false);
+      setPreview(null);
+    };
+  }, [ready, session, account?.id, symbol, advanced, stopped, attempt, snap]);
+  function cancel() {
+    runId.current++;
+    setLoading(false);
+    stop(true);
+    setPreview(null);
+    setFailure("");
+  }
+  function refresh() {
+    setSnap(null);
+    stop(false);
+    restart((x) => x + 1);
+  }
+  function choose(next: Idea) {
+    setProblem("");
+    setDraft("");
+    setIdea(next);
+    requestAnimationFrame(() => {
+      if (
+        resultRef.current &&
+        resultRef.current.getBoundingClientRect().top < 0
+      )
+        resultRef.current.scrollIntoView({ block: "start" });
+    });
+  }
+  const current = ready ? (snap ?? preview) : null;
+  const book = current?.symbol === symbol ? current : sample;
+  if (advanced)
+    return (
+      <>
+        <div className="mx-auto max-w-6xl px-3 pt-4 sm:px-6">
+          <button className={button} onClick={() => setAdvanced(false)}>
+            ← Back to automatic search
+          </button>
+        </div>
+        <Designer
+          {...props}
+          initial={snap?.symbol === symbol && ready ? snap : null}
+        />
+      </>
+    );
+  return (
+    <main className="mx-auto max-w-5xl p-3 sm:p-6 space-y-4">
+      <header className="flex justify-between items-center gap-2">
+        <div>
+          <p className="text-[10px] text-violet-300 uppercase tracking-[.2em] font-bold">
+            17 / Automatic search
+          </p>
+          <h1 className="text-2xl font-bold">Genesis</h1>
+        </div>
+        <span className="text-xs text-slate-300 border border-line rounded-full px-3 py-1.5">
+          Research only · No trades
+        </span>
+      </header>
+      <div className="grid items-start gap-4 lg:grid-cols-[1.2fr_1fr]">
+        <div ref={resultRef} className="space-y-3 min-w-0 scroll-mt-3">
+          <div className="rounded-xl bg-violet-400/5 border border-violet-400/20 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 text-sm">
+                <p className="font-medium text-violet-100">
+                  {loading
+                    ? "Checking " + symbol + " · " + progress + "/120"
+                    : book.symbol
+                      ? symbol + " · " + new Date(book.end).toLocaleTimeString()
+                      : "Using example prices"}
+                </p>
+                <p className={note}>
+                  {loading
+                    ? book.symbol
+                      ? "Early results below. Still comparing prices."
+                      : "I’ll show the first results after 40 prices."
+                    : failure ||
+                      (book.symbol
+                        ? "Prices can change during a scan."
+                        : stopped
+                          ? "Scan stopped."
+                          : session
+                            ? "A USD digit market is needed for Deriv prices."
+                            : "Connect to check Deriv prices automatically.")}
+                </p>
+              </div>
+              {loading ? (
+                <button className={button + " shrink-0"} onClick={cancel}>
+                  Stop scan
+                </button>
+              ) : ready ? (
+                <button className={button + " shrink-0"} onClick={refresh}>
+                  Scan again
+                </button>
+              ) : !session ? (
+                <button className={button + " shrink-0"} onClick={onConnect}>
+                  Connect
+                </button>
+              ) : null}
+            </div>
+            {loading && (
+              <progress
+                className="w-full h-1.5 accent-violet-300"
+                aria-label="Price scan"
+                value={progress}
+                max={120}
+              />
+            )}
+            {book.missing.length > 0 && (
+              <p className="text-xs text-amber-200">
+                {book.missing.length} prices unavailable. Only returned prices
+                were compared.
+              </p>
+            )}
+          </div>
+          {loading && !book.symbol ? (
+            <div className={panel}>
+              <p className="text-sm">Finding combinations for “{idea.label}”</p>
+              <p className={note}>
+                No settings needed. Genesis is checking prices and will compare
+                what you’d win or lose on each digit.
+              </p>
+            </div>
+          ) : (
+            <AutomaticResult book={book} idea={idea} partial={loading} />
+          )}
+        </div>
+        <div className="space-y-4 min-w-0">
+          <section className={panel}>
+            <h2 className="font-semibold text-base">Try another idea</h2>
+            <div className="grid grid-cols-2 gap-2">
+              {ideas.map((label, i) => (
+                <button
+                  type="button"
+                  className={
+                    button +
+                    " min-h-11 " +
+                    (label === idea.label
+                      ? "bg-violet-300/10 border-violet-300 text-violet-200"
+                      : "")
+                  }
+                  key={label}
+                  aria-pressed={label === idea.label}
+                  onClick={() => choose(preset(i))}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <form
+              className="space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const next = parseIdea(draft);
+                if (typeof next === "string") setProblem(next);
+                else choose(next);
+              }}
+            >
+              <label className="block text-sm">
+                Or write a short goal
+                <input
+                  type="text"
+                  maxLength={140}
+                  className={field + " text-base"}
+                  value={draft}
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    setProblem("");
+                  }}
+                  placeholder="Win 40% of the time, risk $1"
+                />
+              </label>
+              <p className={note}>
+                I can read win rate, maximum risk and minimum profit. Try “risk
+                $1, make $0.50”.
+              </p>
+              {problem && (
+                <p role="alert" className="text-xs text-amber-200">
+                  {problem} The previous result is unchanged.
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={!draft.trim()}
+                className={primary + " w-full"}
+              >
+                Check my idea
+              </button>
+            </form>
+          </section>
+          <details className="rounded-xl border border-line p-3">
+            <summary className="text-sm text-violet-200 cursor-pointer">
+              Compare with the original three Matches
+            </summary>
+            <div className="mt-3">
+              {loading && !book.symbol ? (
+                <p className={note}>Waiting for prices…</p>
+              ) : (
+                <Origin book={book} />
+              )}
+            </div>
+          </details>
+          <button
+            className={button + " w-full text-slate-300"}
+            onClick={() => setAdvanced(true)}
+          >
+            Advanced designer
+          </button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function Designer({
+  initial,
   session,
   account,
   symbols,
   currency,
   onConnect,
-}: Props) {
+}: Props & { initial: Prices | null }) {
   const markets = symbols.filter((s) => s.family !== "step");
-  const [market, setMarket] = useState("");
+  const [market, setMarket] = useState(initial?.symbol ?? "");
   const symbol =
     markets.find((m) => m.symbol === market)?.symbol ??
     markets[0]?.symbol ??
@@ -288,7 +775,7 @@ export default function GenesisPage({
   const [base, setBase] = useState("0.35");
   const [multi, setMulti] = useState(true);
   const [limits, setLimits] = useState(presets[0]);
-  const [snap, setSnap] = useState<Prices | null>(null);
+  const [snap, setSnap] = useState<Prices | null>(initial);
   const [running, setRunning] = useState(false);
   const [status, setStatus] = useState("");
   const [tab, setTab] = useState(0);
@@ -313,13 +800,13 @@ export default function GenesisPage({
     account.currency === "USD" &&
     !!symbol;
   useEffect(() => {
-    setSnap(null);
+    setSnap(initial?.symbol === symbol ? initial : null);
     setRunning(false);
     setStatus("");
     return () => {
       token.current++;
     };
-  }, [session, account?.id, symbol, currency]);
+  }, [session, account?.id, symbol, currency, initial]);
   const sample = useMemo(
     () => (validUnit ? example(unit, multi) : null),
     [validUnit, unit, multi],
