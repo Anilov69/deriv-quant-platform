@@ -20,6 +20,7 @@ import ApexSymphonyPage from "@/pages/ApexSymphonyPage";
 import SingularityBossPage from "@/pages/SingularityBossPage";
 import CombinatorialMeshPage from "@/pages/CombinatorialMeshPage";
 import CertificatePage from "@/pages/CertificatePage";
+import GenesisPage from "@/pages/GenesisPage";
 import TargetRunPage from "@/pages/TargetRunPage";
 import Page14MultiplierRiskPage from "@/pages/Page14MultiplierRiskPage";
 import StealthOperatorPage from "@/pages/Mt5StealthTerminalPage";
@@ -47,7 +48,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
+type Route = "genesis" | "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -66,6 +67,7 @@ function readRoute(): Route {
   if (path === "omega-singularity") return "boss";
   if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "certificate") return "certificate";
+  if (path === "genesis") return "genesis";
   if (path === "target-run") return "target";
   if (path === "page-14-multiplier-risk") return "multiplier14";
   if (path === "op-mt5-7x9k") return "op7x9k";
@@ -772,10 +774,11 @@ export default function App(): ReactElement {
           </a>
           <a href="#/certificate" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "certificate" ? "bg-panel text-accent" : "text-emerald-200")}>Certificate</a>
           <a href="#/target-run" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "target" ? "bg-panel text-accent" : "text-teal-200")}>Target Run</a>
+          <a href="#/genesis" className={"col-span-4 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "genesis" ? "bg-violet-400/15 text-violet-200" : "text-violet-300")}>17 · Genesis</a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? (route === "target" || route === "paroli" || route === "quant" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
+            {status === "live" ? (route === "target" || route === "paroli" || route === "quant" || route === "genesis" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -1033,6 +1036,10 @@ export default function App(): ReactElement {
           bindContractListener={bindCombinatorialContractListener}
           bindNavigationGuard={bindCombinatorialNavigationGuard}
         />
+      ) : route === "genesis" ? (
+        <GenesisPage key={accountId} session={live ? sessionRef.current : null}
+          account={accounts.find(a => a.id === accountId)} symbols={symbols} currency={currency}
+          onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}} />
       ) : route === "target" ? (
         <TargetRunPage key={accountId} session={live ? sessionRef.current : null}
           onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}
@@ -1293,8 +1300,9 @@ export default function App(): ReactElement {
       )}
 
       <footer className="border-t border-line px-5 py-3 text-[11px] text-muted">
-        Prices and payouts come from Deriv's New Options API over a single-use OTP socket. Synthetic indices
-        are a house-priced game: a positive EV row is a model disagreement, not a guarantee.
+        {route === "genesis"
+          ? "Genesis starts with sample prices. Quote snapshots are for research only. No orders are submitted here."
+          : "Prices and payouts come from Deriv's New Options API over a single-use OTP socket. Synthetic indices are a house-priced game: a positive EV row is a model disagreement, not a guarantee."}
       </footer>
     </div>
   );
