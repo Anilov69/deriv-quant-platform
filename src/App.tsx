@@ -21,6 +21,7 @@ import SingularityBossPage from "@/pages/SingularityBossPage";
 import CombinatorialMeshPage from "@/pages/CombinatorialMeshPage";
 import CertificatePage from "@/pages/CertificatePage";
 import GenesisPage from "@/pages/GenesisPage";
+import TouchRecoverPage from "@/pages/TouchRecoverPage";
 import ThreePlusPage from "@/pages/ThreePlusPage";
 import TargetRunPage from "@/pages/TargetRunPage";
 import Page14MultiplierRiskPage from "@/pages/Page14MultiplierRiskPage";
@@ -49,7 +50,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "three" | "genesis" | "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
+type Route = "recover" | "three" | "genesis" | "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -68,6 +69,7 @@ function readRoute(): Route {
   if (path === "omega-singularity") return "boss";
   if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "certificate") return "certificate";
+  if (path === "touch-recover") return "recover";
   if (path === "three-plus-one") return "three";
   if (path === "genesis") return "genesis";
   if (path === "target-run") return "target";
@@ -205,6 +207,7 @@ export default function App(): ReactElement {
   const combinatorialContractRef = useRef<((payload: unknown) => void) | null>(null);
   const multiplier14ContractRef = useRef<((payload: unknown) => void) | null>(null);
   const certificateBusy = useRef(false);
+  const recoverBusy = useRef(false);
   const threeBusy = useRef(false);
   const targetBusy = useRef(false);
   const paroliBusy = useRef(false);
@@ -284,6 +287,11 @@ export default function App(): ReactElement {
         setNotice({tone:"bad",text:"Pause Paroli and wait for settlement before leaving."});
         return;
       }
+      if (next !== "recover" && recoverBusy.current) {
+        window.history.replaceState(null, "", "#/touch-recover");
+        setNotice({ tone: "bad", text: "Stop Touch & Recover and wait for pending orders first." });
+        return;
+      }
       if (next !== "three" && threeBusy.current) {
         window.history.replaceState(null, "", "#/three-plus-one");
         setNotice({ tone: "bad", text: "Stop 3 + 1 and wait for both contracts to settle first." });
@@ -354,7 +362,7 @@ export default function App(): ReactElement {
   }, []);
 
   const authenticate = useCallback(async (rawToken: string, rawAppId: string, persist: boolean): Promise<void> => {
-    if (threeBusy.current) return;
+    if (recoverBusy.current || threeBusy.current) return;
     const session = sessionRef.current;
     if (!session) return;
     setAuthError(null);
@@ -462,7 +470,7 @@ export default function App(): ReactElement {
   const switchAccount = useCallback((next: string) => {
     if (paroliBusy.current) return;
     if (routeRef.current === "quant" && quantNavigationGuardRef.current?.()) return;
-    if (threeBusy.current || targetBusy.current || certificateBusy.current) return;
+    if (recoverBusy.current || threeBusy.current || targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
       if (blocked) {
@@ -472,7 +480,7 @@ export default function App(): ReactElement {
     }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
-    if (routeRef.current === "three" || routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli" || routeRef.current === "quant") setBalance(null);
+    if (routeRef.current === "recover" || routeRef.current === "three" || routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli" || routeRef.current === "quant") setBalance(null);
     setAccountId(next);
     void session
       .switchTo(next)
@@ -675,7 +683,7 @@ export default function App(): ReactElement {
   const disconnect = useCallback((): void => {
     if (paroliBusy.current) return;
     if (routeRef.current === "quant" && quantNavigationGuardRef.current?.()) return;
-    if (threeBusy.current || targetBusy.current || certificateBusy.current) return;
+    if (recoverBusy.current || threeBusy.current || targetBusy.current || certificateBusy.current) return;
     if (routeRef.current === "multiplier14") {
       const blocked = multiplier14NavigationGuardRef.current?.() ?? null;
       if (blocked) {
@@ -785,10 +793,11 @@ export default function App(): ReactElement {
           <a href="#/target-run" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "target" ? "bg-panel text-accent" : "text-teal-200")}>Target Run</a>
           <a href="#/genesis" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "genesis" ? "bg-violet-400/15 text-violet-200" : "text-violet-300")}>17 · Genesis</a>
           <a href="#/three-plus-one" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "three" ? "bg-teal-400/15 text-teal-200" : "text-teal-300")}>18 · 3 + 1</a>
+          <a href="#/touch-recover" className={"col-span-4 rounded px-2 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "recover" ? "bg-sky-400/15 text-sky-100" : "text-sky-300")}>19 · Touch &amp; Recover</a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? (route === "three" || route === "target" || route === "paroli" || route === "quant" || route === "genesis" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
+            {status === "live" ? (route === "recover" || route === "three" || route === "target" || route === "paroli" || route === "quant" || route === "genesis" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -1050,6 +1059,11 @@ export default function App(): ReactElement {
         <GenesisPage key={accountId} session={live ? sessionRef.current : null}
           account={accounts.find(a => a.id === accountId)} symbols={symbols} currency={currency}
           onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}} />
+      ) : route === "recover" ? (
+        <TouchRecoverPage key={accountId} session={live ? sessionRef.current : null}
+          onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}
+          account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
+          balance={balance} currency={currency} switchAccount={switchAccount} busy={recoverBusy} />
       ) : route === "three" ? (
         <ThreePlusPage key={accountId} session={live ? sessionRef.current : null}
           onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}

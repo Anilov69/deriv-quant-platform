@@ -36,6 +36,9 @@ export interface Quote {
   id: string;
   ask: number;
   payout: number;
+  /** Optional server tick used to price a time-sensitive bundle. */
+  spotTime?: number;
+  spot?: number;
 }
 
 export interface QuoteRequest {
@@ -539,7 +542,7 @@ export class DerivSession {
    * must price on one tick, so these proposals are sent back to back (still
    * inside Deriv's 360/min budget) and the caller buys them in one Promise.all.
    */
-  async quoteBundle(requests: QuoteRequest[]): Promise<Quote[]> {
+  async quoteBundle(requests: QuoteRequest[], includeSpot = false): Promise<Quote[]> {
     if (requests.length === 0) return [];
     const wait = Math.max(this.proposalPausedUntil - Date.now(), 0);
     if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
@@ -557,7 +560,14 @@ export class DerivSession {
         }
       }),
     );
-    return messages.map((message) => this.toQuote(message));
+    return messages.map((message) => {
+      const quote = this.toQuote(message);
+      if (includeSpot) {
+        quote.spotTime = num(message.proposal.spot_time);
+        quote.spot = num(message.proposal.spot);
+      }
+      return quote;
+    });
   }
 
   private sendProposal(payload: Record<string, unknown>): Promise<any> {
