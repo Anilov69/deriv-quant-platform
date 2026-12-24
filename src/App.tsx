@@ -70,7 +70,7 @@ function readRoute(): Route {
   if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "certificate") return "certificate";
   if (path === "touch-recover") return "recover";
-  if (path === "three-plus-one") return "three";
+  if (path === "over-8-under-3" || path === "three-plus-one") return "three";
   if (path === "genesis") return "genesis";
   if (path === "target-run") return "target";
   if (path === "page-14-multiplier-risk") return "multiplier14";
@@ -293,8 +293,8 @@ export default function App(): ReactElement {
         return;
       }
       if (next !== "three" && threeBusy.current) {
-        window.history.replaceState(null, "", "#/three-plus-one");
-        setNotice({ tone: "bad", text: "Stop 3 + 1 and wait for both contracts to settle first." });
+        window.history.replaceState(null, "", "#/over-8-under-3");
+        setNotice({ tone: "bad", text: "Stop Over 8 + Under 3 and wait for both contracts to settle first." });
         return;
       }
       if (next !== "target" && targetBusy.current) {
@@ -792,7 +792,7 @@ export default function App(): ReactElement {
           <a href="#/certificate" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "certificate" ? "bg-panel text-accent" : "text-emerald-200")}>Certificate</a>
           <a href="#/target-run" className={"rounded px-1 py-1 text-center text-[9px] sm:text-xs " + (route === "target" ? "bg-panel text-accent" : "text-teal-200")}>Target Run</a>
           <a href="#/genesis" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "genesis" ? "bg-violet-400/15 text-violet-200" : "text-violet-300")}>17 · Genesis</a>
-          <a href="#/three-plus-one" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "three" ? "bg-teal-400/15 text-teal-200" : "text-teal-300")}>18 · 3 + 1</a>
+          <a href="#/over-8-under-3" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "three" ? "bg-teal-400/15 text-teal-200" : "text-teal-300")}>18 · Over 8 + Under 3</a>
           <a href="#/touch-recover" className={"col-span-4 rounded px-2 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "recover" ? "bg-sky-400/15 text-sky-100" : "text-sky-300")}>19 · Touch &amp; Recover</a>
         </nav>
         <div className="flex items-center gap-3 text-xs">

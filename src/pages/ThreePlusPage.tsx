@@ -46,7 +46,7 @@ export default function ThreePlusPage(props: Props) {
   const [mode, setMode] = useState(0);
   const [stop, setStop] = useState("3.12"),
     [take, setTake] = useState("2.00"),
-    [limit, setLimit] = useState("5");
+    [limit, setLimit] = useState(real ? "1" : "5");
   const [action, setAction] = useState("");
   const [message, say] = useState("");
   const [history, setHistory] = useState<Row[]>([]);
@@ -228,13 +228,15 @@ export default function ThreePlusPage(props: Props) {
       <header className="flex justify-between items-center gap-2">
         <div>
           <div className="text-xs tracking-widest text-teal-300 font-semibold">
-            18 / ONE TICK
+            18 / 3 + 1 · ONE TICK
           </div>
-          <h2 className="text-2xl font-semibold">Three plus one</h2>
+          <h2 className="text-xl sm:text-2xl font-semibold">
+            Over 8 + Under 3
+          </h2>
         </div>
         <strong
           className={
-            "text-sm rounded-full border px-3 py-1 " +
+            "shrink-0 text-sm rounded-full border px-3 py-1 " +
             (real
               ? "text-rose-300 border-rose-500"
               : "text-teal-200 border-teal-700")
@@ -318,6 +320,37 @@ export default function ThreePlusPage(props: Props) {
                 <span className="block">{cash(model(i).cost)}</span>
               </button>
             ))}
+          </div>
+          <div className="rounded-xl border border-line p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <strong>Net per pair</strong>
+              <span className="text-slate-400">
+                {priced ? "Last quote · " + priced.time : "Example prices"}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 text-center text-xs">
+              {(
+                [
+                  ["Under 3", "0 1 2", 0],
+                  ["Neither", "3–8", 3],
+                  ["Over 8", "9", 9],
+                ] as const
+              ).map(([label, digits, digit]) => (
+                <div key={label} className="rounded-lg bg-ink py-2">
+                  <span className="text-slate-400">{label}</span>
+                  <strong className="block text-base">{digits}</strong>
+                  <span className={tone(b.net[digit])}>
+                    {b.net[digit] > 0 ? "+" : ""}
+                    {cash(b.net[digit])}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className={note}>
+              Under 3 {cash(b.legs[0].cost)} + Over 8 {cash(b.legs[1].cost)}. On
+              a shared tick, digits 3 through 8 lose both stakes. Separate
+              orders can settle on different ticks.
+            </p>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <label className={note}>
