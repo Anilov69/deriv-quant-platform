@@ -1,3 +1,4 @@
+import { compare, percent, grade, eligible } from "@/utils/twinScan";
 import { useEffect, useRef, useState } from "react";
 import type { Account, DerivSession, SymbolInfo } from "@/deriv";
 import { hundredths, type Basket } from "@/utils/genesis";
@@ -56,6 +57,15 @@ export default function ThreePlusPage(props: Props) {
   const [stop, setStop] = useState(twin ? "2.10" : "3.12"),
     [take, setTake] = useState(twin ? "1.00" : "2.00"),
     [limit, setLimit] = useState(real ? "1" : "5");
+  const [martingale, setMartingale] = useState(false);
+  const [autoScan, setAutoScan] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scan, setScan] = useState<Awaited<ReturnType<typeof compare>> | null>(
+    null,
+  );
+  useEffect(() => {
+    setScan(null);
+  }, [mode, stake, session]);
   const [action, setAction] = useState("");
   const [message, say] = useState("");
   const [history, setHistory] = useState<Row[]>([]);
@@ -87,15 +97,18 @@ export default function ThreePlusPage(props: Props) {
   const sl = hundredths(stop),
     tp = hundredths(take),
     rounds = Number(limit);
-  const invalid = badStake
-    ? "Enter $0.35 to $100 per side. Preview uses $0.35."
-    : sl < b.cost
-      ? "Stop loss must cover at least " + cash(b.cost) + "."
-      : tp < 1
-        ? "Set a positive profit target."
-        : !Number.isInteger(rounds) || rounds < 1 || rounds > 20
-          ? "Use 1 to 20 rounds."
-          : "";
+  const invalid =
+    martingale && stake > 5000
+      ? "Maximum base stake is $50 per side with Martingale."
+      : badStake
+        ? "Enter $0.35 to $100 per side. Preview uses $0.35."
+        : sl < b.cost
+          ? "Stop loss must cover at least " + cash(b.cost) + "."
+          : tp < 1
+            ? "Set a positive profit target."
+            : !Number.isInteger(rounds) || rounds < 1 || rounds > 20
+              ? "Use 1 to 20 rounds."
+              : "";
   const net = current.reduce((s, r) => s + (r.net ?? 0), 0);
   function halt() {
     if (!active.current) return;
@@ -141,7 +154,7 @@ export default function ThreePlusPage(props: Props) {
       await task();
     });
   }
-  async function begin(which: "quote" | "once" | "auto" | "resolve") {
+  async function begin(which: "scan" | "quote" | "once" | "auto" | "resolve") {
     if (!session || !account || !ready || busy.current || document.hidden)
       return;
     busy.current = active.current = true;
@@ -149,11 +162,43 @@ export default function ThreePlusPage(props: Props) {
     say("Checking account…");
     const valid = () =>
       active.current && !document.hidden && latest.current.session === session;
+    let selected = symbol;
+    let demoFloor: number[] | undefined;
+    async function scanMarkets() {
+      setScanning(true);
+      setScan(null);
+      const results = await compare(
+        session!,
+        markets.map((m) => m.symbol),
+        symbol,
+        mode,
+        stake,
+        valid,
+        say,
+        wait,
+      );
+      if (!valid()) throw Error("Scan cancelled.");
+      setScan(results);
+      setScanning(false);
+      const best = results.best;
+      if (!best) throw Error("No eligible pairs. No orders placed.");
+      if (!real) {
+        selected = best.symbol;
+        select(selected);
+        setQuote({ ...best, mode, session: session! });
+        demoFloor = best.basket.legs.map((l) => l.gross);
+      }
+      say(
+        real
+          ? "Compared prices only. Your real market is unchanged."
+          : "Selected " + best.symbol + " for demo. No orders placed.",
+      );
+    }
     const show = (basket: Basket) =>
       setQuote({
         basket,
         time: new Date().toLocaleTimeString(),
-        symbol,
+        symbol: selected,
         mode,
         session,
       });
@@ -163,6 +208,10 @@ export default function ThreePlusPage(props: Props) {
       setPending(value ?? "");
     };
     try {
+      if (which === "scan") {
+        await scanMarkets();
+        return;
+      }
       if (which === "quote") {
         setQuote(null);
         const result = await price(session, symbol, mode, stake);
@@ -190,10 +239,13 @@ export default function ThreePlusPage(props: Props) {
           throw Error("Resolve the previous round first.");
         }
         if (invalid) throw Error(invalid);
+        if (which === "auto" && twin && !real && autoScan) await scanMarkets();
         let started = false;
         const result = await run(
           {
-            symbol,
+            symbol: selected,
+            martingale: which === "auto" && martingale,
+            demoFloor,
             mode,
             stake,
             sl,
@@ -231,6 +283,7 @@ export default function ThreePlusPage(props: Props) {
       );
     } finally {
       busy.current = active.current = false;
+      setScanning(false);
       setAction("");
       setPending(read(key));
     }
@@ -382,6 +435,82 @@ export default function ThreePlusPage(props: Props) {
               ))}
             </div>
           )}
+          {twin && (
+            <section className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-sm text-sky-200">Market scanner</strong>
+                <button
+                  disabled={locked || !ready || badStake}
+                  className={button + " py-2 text-sky-100"}
+                  onClick={() => begin("scan")}
+                >
+                  Scan prices
+                </button>
+              </div>
+              <p className={note}>
+                Compares up to six markets at your base stake.{" "}
+                {real
+                  ? "Quotes only. Pick your real market manually."
+                  : "Selects the best eligible demo quote without buying."}{" "}
+                Prices can change.
+              </p>
+              {!real && (
+                <label className="flex gap-2 items-center text-sm">
+                  <input
+                    type="checkbox"
+                    className="size-5 accent-sky-400"
+                    checked={autoScan}
+                    disabled={locked}
+                    onChange={(e) => setAutoScan(e.target.checked)}
+                  />
+                  Scan once before demo Auto Trade
+                </label>
+              )}
+              {scanning && (
+                <button className={button + " w-full"} onClick={halt}>
+                  {message} · Stop
+                </button>
+              )}
+              {scan && (
+                <>
+                  <p className={note}>
+                    Snapshot · estimated net return with equal digits. Even the
+                    top quote can lose money.
+                  </p>
+                  {scan.rows.map(({ symbol: id, time, basket: x }, i) => (
+                    <div
+                      key={id}
+                      className="border-t border-sky-800/40 pt-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <strong>
+                          {i + 1}. {id}
+                          {symbol === id ? " · selected" : ""}
+                        </strong>
+                        <strong className={tone(x.sum)}>
+                          {percent(x).toFixed(2)}%
+                        </strong>
+                      </div>
+                      <div className="mt-1 flex justify-between gap-1 text-slate-400">
+                        <span>
+                          {time} ·{" "}
+                          {eligible(x, mode)
+                            ? "Min win " + cash(x.minWin)
+                            : "Blocked"}
+                        </span>
+                        <span>{grade(x)}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {!!scan.missing.length && (
+                    <p className={note}>
+                      Unavailable · {scan.missing.join(", ")}
+                    </p>
+                  )}
+                </>
+              )}
+            </section>
+          )}
           <div className="rounded-xl border border-line p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
               <strong>Net per pair</strong>
@@ -436,8 +565,8 @@ export default function ThreePlusPage(props: Props) {
               </p>
               <p className={note}>
                 Auto checks prices every round and stops if the estimated loss
-                exceeds 10% of stake under equal odds. No stake increases or
-                digit predictions.
+                exceeds 10% of stake under equal odds. Doubled rounds are priced
+                separately.
               </p>
               <button
                 className={button + " w-full"}
@@ -480,6 +609,50 @@ export default function ThreePlusPage(props: Props) {
               />
             </label>
           </div>
+          {twin && (
+            <div
+              className={
+                "rounded-xl p-3 space-y-2 border " +
+                (martingale ? "border-rose-500 bg-rose-950/30" : "border-line")
+              }
+            >
+              <label className="flex items-center justify-between text-sm font-semibold">
+                Martingale · Auto Trade only
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="size-5 accent-rose-500"
+                  checked={martingale}
+                  disabled={locked}
+                  onChange={(e) => setMartingale(e.target.checked)}
+                />
+              </label>
+              {martingale ? (
+                <div className="text-sm text-rose-200 space-y-1">
+                  <p>
+                    After a loss, double once. Reset on a win. Stop after two
+                    losses. The next run starts at base.
+                  </p>
+                  {!badStake && (
+                    <p>
+                      Base {cash(b.cost)} → doubled pair {cash(2 * b.cost)}. Two
+                      losses cost {cash(3 * b.cost)}.
+                    </p>
+                  )}
+                  <p>
+                    A doubled win can still leave a loss. Doubling increases
+                    risk and cannot fix negative odds.
+                  </p>
+                  {rounds < 2 && <p>One round selected. No doubling.</p>}
+                  {sl < 3 * b.cost && (
+                    <p>Your stop loss may prevent the doubled round.</p>
+                  )}
+                </div>
+              ) : (
+                <p className={note}>Off · fixed stake every round.</p>
+              )}
+            </div>
+          )}
           <p className={note}>
             Each start resets the run limits. Two orders per round. Auto stops
             before another full loss could exceed your limit. Keep this tab
@@ -487,7 +660,7 @@ export default function ThreePlusPage(props: Props) {
           </p>
           <div className="rounded-xl bg-ink p-3 text-sm space-y-1">
             <div className="flex justify-between">
-              <span>Risk per round</span>
+              <span>{martingale ? "Base risk" : "Risk per round"}</span>
               <strong>{cash(b.cost)}</strong>
             </div>
             <div className="flex justify-between">
@@ -537,7 +710,7 @@ export default function ThreePlusPage(props: Props) {
               className={button + " w-full bg-rose-950 text-rose-200"}
               onClick={halt}
             >
-              Stop after pending orders
+              {scanning ? "Cancel scan" : "Stop after pending orders"}
             </button>
           ) : (
             <div className="grid grid-cols-2 gap-2">
@@ -640,7 +813,8 @@ export default function ThreePlusPage(props: Props) {
                 >
                   <div className="flex justify-between">
                     <strong>
-                      {r.symbol} · {new Date(r.time).toLocaleTimeString()}
+                      {r.symbol} {twin && r.cost ? cash(r.cost) : ""} ·{" "}
+                      {new Date(r.time).toLocaleTimeString()}
                     </strong>
                     <strong className={tone(r.net ?? 0)}>
                       {r.net === null ? "Incomplete" : cash(r.net)}

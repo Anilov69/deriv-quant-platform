@@ -57,6 +57,8 @@ export async function price(d: Desk, symbol: string, mode: number, stake = 35) {
   return { basket, q };
 }
 export type Config = {
+  martingale?: boolean;
+  demoFloor?: number[];
   stake?: number;
   mode: number;
   symbol: string;
@@ -68,6 +70,7 @@ export type Config = {
 };
 export type Leg = { id?: number; net?: number; epoch?: number; spot?: number };
 export type Row = {
+  cost?: number;
   time: string;
   symbol: string;
   mode: number;
@@ -113,8 +116,11 @@ export async function run(c: Config, io: IO) {
   const { amounts, labels } = pair(mode, c.stake);
   const cost = amounts[0] + amounts[1];
   const twin = mode >= 2;
+  const double = twin && rounds > 1 && c.martingale === true;
+  if (double && amounts[0] > 5000)
+    throw Error("Use at most $50 per side for Martingale.");
   const tooLow = (b: ReturnType<typeof model>) =>
-    twin && (b.hits !== 2 * mode || b.sum < -cost);
+    twin && (b.hits !== 2 * mode || b.sum < -b.cost);
   const guardMessage =
     "Skipped. Both sides must cover the pair and the equal-digit expected loss must be at most 10%.";
   if (sl < cost) throw Error("Stop loss must cover one round.");
@@ -129,14 +135,14 @@ export async function run(c: Config, io: IO) {
       a.currency === "USD"
     );
   }
-  function check() {
+  function check(required = cost) {
     const { balance } = io.guard();
     if (!io.active()) throw Error("Stopped before buying.");
     if (
       !connected() ||
       balance === null ||
       !Number.isFinite(balance) ||
-      balance * 100 + 1e-6 < cost
+      balance * 100 + 1e-6 < required
     )
       throw Error(
         "Check the selected USD account, connection and available balance.",
@@ -144,7 +150,8 @@ export async function run(c: Config, io: IO) {
   }
   check();
   const real = kind === "real";
-  let floor: number[] | undefined;
+  let floor: number[] | undefined = real ? undefined : c.demoFloor;
+  let doubleFloor: number[] | undefined;
   if (real) {
     report("Checking real prices for review…");
     const { basket: b } = await price(desk, symbol, mode, c.stake);
@@ -154,6 +161,12 @@ export async function run(c: Config, io: IO) {
     floor = b.legs.map((l) => l.gross);
     if (Math.min(...floor) <= cost)
       return "A winning leg would not cover the round. No orders.";
+    if (double) {
+      const doubled = (await price(desk, symbol, mode, amounts[0] * 2)).basket;
+      check();
+      if (tooLow(doubled)) return guardMessage;
+      doubleFloor = doubled.legs.map((l) => l.gross);
+    }
     const message = [
       "REAL MONEY · " + account + " · " + symbol,
       (rounds === 1
@@ -170,7 +183,7 @@ export async function run(c: Config, io: IO) {
         cash(amounts[1]) +
         " = " +
         cash(cost) +
-        " at risk each round. Minimum gross payouts " +
+        " base risk. Minimum gross payouts " +
         floor.map((v) => cash(v)).join(" and ") +
         ".",
       ...(twin
@@ -182,32 +195,53 @@ export async function run(c: Config, io: IO) {
               " lose both stakes on a shared tick. No proven advantage.",
           ]
         : []),
+      ...(double
+        ? [
+            "MARTINGALE ON. After one loss, the next pair risks " +
+              cash(2 * cost) +
+              " (" +
+              cash(cost) +
+              " per side) without another prompt. Two losses cost " +
+              cash(3 * cost) +
+              " and stop the run. A double win may not recover the loss. Minimum doubled payouts " +
+              doubleFloor!.map((v) => cash(v)).join(" and ") +
+              ".",
+          ]
+        : []),
       "Maximum total spend " +
-        cash(rounds * cost) +
+        cash((rounds + (double ? Math.floor(rounds / 2) : 0)) * cost) +
         ". Loss limit " +
         cash(sl) +
         ". Profit target " +
         cash(tp) +
         ".",
-      "Uniform model mean per round " +
+      "Uniform model mean at base stake " +
         cash(b.sum / 10, 3) +
         ". Separate orders can fail or settle on different ticks.",
       "Only continue if you can afford this loss. Confirm this real-money run?",
     ].join("\n\n");
     if (!io.approve(message)) return "Real run cancelled. No orders.";
   }
-  let net = 0;
+  let net = 0,
+    boosted = false;
   const used = new Set<number>();
   for (let n = 1; n <= rounds; n++) {
-    if (net - cost < -sl)
+    const risk = boosted ? 2 * cost : cost;
+    if (net - risk < -sl)
       return "Stop loss protected. Another full round would exceed the limit.";
-    check();
-    report("Checking both prices · round " + n);
-    const { basket: b, q } = await price(desk, symbol, mode, c.stake);
-    io.priced?.(b);
-    check();
+    check(risk);
+    report("Checking " + cash(risk) + " pair · round " + n);
+    const { basket: b, q } = await price(
+      desk,
+      symbol,
+      mode,
+      boosted ? amounts[0] * 2 : c.stake,
+    );
+    if (!boosted) io.priced?.(b);
+    check(risk);
     if (tooLow(b)) return guardMessage;
-    if (b.legs.some((l, i) => l.gross <= cost || l.gross < (floor?.[i] ?? 0)))
+    const minimum = boosted ? doubleFloor : floor;
+    if (b.legs.some((l, i) => l.gross <= risk || l.gross < (minimum?.[i] ?? 0)))
       return "Payout fell below the required amount. Stopped before buying.";
     const time = new Date().toISOString();
     const legs: Leg[] = [{}, {}];
@@ -216,7 +250,7 @@ export async function run(c: Config, io: IO) {
       " · " +
       symbol +
       " · " +
-      cash(cost) +
+      cash(risk) +
       " · " +
       legs
         .map(
@@ -227,7 +261,7 @@ export async function run(c: Config, io: IO) {
             (l.net === undefined ? "" : " " + cash(l.net)),
         )
         .join(" / ");
-    report("Buying both contracts · round " + n);
+    report("Buying " + cash(risk) + " pair · round " + n);
     save(receipt());
     // Dispatch together, never retry a buy. Follow every confirmed ID even on partial fills.
     let storageError = false;
@@ -270,6 +304,7 @@ export async function run(c: Config, io: IO) {
       : null;
     const exits = timing(legs);
     io.append({
+      cost: risk,
       time,
       symbol,
       mode,
@@ -297,11 +332,18 @@ export async function run(c: Config, io: IO) {
       );
     if (twin && legs.every((l) => l.net! > 0))
       return "Unexpected double win. Check both exits.";
+    if (boosted && total < 0)
+      return "Two consecutive losses. Martingale stopped.";
+    boosted = double && total < 0;
     if (net >= tp) return "Take profit reached.";
     if (net <= -sl) return "Stop loss reached.";
     if (!io.active()) return "Stopped after settlement.";
     if (n < rounds) {
-      report("Round settled. Waiting for the next pair…");
+      report(
+        boosted
+          ? "Loss settled. Checking doubled stake next…"
+          : "Round settled. Waiting for the next pair…",
+      );
       await io.sleep(1200);
     }
   }
