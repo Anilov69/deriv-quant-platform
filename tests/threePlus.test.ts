@@ -39,7 +39,7 @@ function make(real = false) {
     exit_spot: 1.24,
   }));
   const save = vi.fn();
-  const approve = vi.fn(() => true);
+  const approve = vi.fn((_message: string) => true);
   const io: IO = {
     desk: { accountId: "A", live: true, buy, quoteBundle, contractSnapshot },
     active: () => true,
@@ -225,4 +225,72 @@ it("honors the exact requested round count", async () => {
   const { io, c, buy } = make();
   expect(await run({ ...c, rounds: 2 }, io)).toMatch(/Round limit/);
   expect(buy).toHaveBeenCalledTimes(4);
+});
+
+it.each([2, 3, 4])("Twin Cover settles both tails for width %i", async (m) => {
+  const { io, c, quotes, quoteBundle, contractSnapshot, rows, buy } = make();
+  const b = model(m, 50);
+  expect(b.hits).toBe(2 * m);
+  expect(b.net.map((n) => n > 0)).toEqual(
+    Array.from({ length: 10 }, (_, d) => d < m || d > 9 - m),
+  );
+  quotes.forEach((q, i) => {
+    q.ask = 0.5;
+    q.payout = b.legs[i].gross / 100;
+  });
+  contractSnapshot.mockImplementation(async (id) => ({
+    contract_id: id,
+    is_sold: 1,
+    profit: id % 2 ? quotes[0].payout - 0.5 : -0.5,
+    exit_spot_time: 110,
+    exit_spot: 1.1,
+  }));
+  await run({ ...c, mode: m, stake: 50, rounds: 1 }, io);
+  expect(
+    quoteBundle.mock.calls[0][0].map((q) => [q.contract, q.barrier, q.stake]),
+  ).toEqual([
+    ["DIGITUNDER", String(m), 0.5],
+    ["DIGITOVER", String(9 - m), 0.5],
+  ]);
+  expect(rows[0].net).toBe(b.net[0]);
+  expect(buy).toHaveBeenCalledTimes(2);
+});
+it("Twin Cover only authorizes real runs with the correct pair and amount", async () => {
+  const { io, c, quotes, approve, buy } = make(true);
+  quotes.forEach((q) => {
+    q.ask = 0.35;
+    q.payout = 1.1;
+  });
+  approve.mockReturnValue(false);
+  await run({ ...c, mode: 3, stake: 35 }, io);
+  expect(approve.mock.calls[0][0]).toContain("Under 3 $0.35 + Over 6 $0.35");
+  expect(buy).not.toHaveBeenCalled();
+});
+it("Twin Cover rejects poor pricing and invalid stakes", async () => {
+  const { io, c, quotes, buy } = make();
+  quotes.forEach((q) => {
+    q.ask = 0.35;
+    q.payout = 1.04;
+  });
+  expect(await run({ ...c, mode: 3 }, io)).toMatch(/Skipped/);
+  for (const stake of [34, 35.5, 10001, NaN])
+    await expect(run({ ...c, mode: 3, stake }, io)).rejects.toThrow();
+  expect(buy).not.toHaveBeenCalled();
+});
+it("Twin Cover reserves both stakes before each auto round", async () => {
+  const { io, c, quotes, buy, contractSnapshot, rows } = make();
+  quotes.forEach((q) => {
+    q.ask = 0.35;
+    q.payout = 1.1;
+  });
+  contractSnapshot.mockImplementation(async (id) => ({
+    contract_id: id,
+    is_sold: 1,
+    profit: -0.35,
+    exit_spot_time: 110,
+    exit_spot: 1.14,
+  }));
+  expect(await run({ ...c, mode: 3, sl: 155 }, io)).toMatch(/protected/);
+  expect(buy).toHaveBeenCalledTimes(4);
+  expect(rows.map((r) => r.net)).toEqual([-70, -70]);
 });

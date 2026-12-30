@@ -50,7 +50,7 @@ interface Notice {
   text: string;
 }
 
-type Route = "recover" | "three" | "genesis" | "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
+type Route = "twin" | "recover" | "three" | "genesis" | "home" | "gap" | "mesh" | "straddle" | "paroli" | "squeeze" | "quant" | "phoenix" | "chrono" | "scissors" | "apex" | "boss" | "combinatorial" | "target" | "certificate" | "multiplier14" | "op7x9k";
 
 /** GitHub Pages has no server-side routing, so the page lives in the hash. */
 function readRoute(): Route {
@@ -69,6 +69,7 @@ function readRoute(): Route {
   if (path === "omega-singularity") return "boss";
   if (path === "combinatorial-mesh") return "combinatorial";
   if (path === "certificate") return "certificate";
+  if (path === "twin-cover") return "twin";
   if (path === "touch-recover") return "recover";
   if (path === "over-8-under-3" || path === "three-plus-one") return "three";
   if (path === "genesis") return "genesis";
@@ -292,9 +293,9 @@ export default function App(): ReactElement {
         setNotice({ tone: "bad", text: "Stop Touch & Recover and wait for pending orders first." });
         return;
       }
-      if (next !== "three" && threeBusy.current) {
-        window.history.replaceState(null, "", "#/over-8-under-3");
-        setNotice({ tone: "bad", text: "Stop Over 8 + Under 3 and wait for both contracts to settle first." });
+      if (next !== routeRef.current && threeBusy.current) {
+        window.history.replaceState(null, "", routeRef.current === "twin" ? "#/twin-cover" : "#/over-8-under-3");
+        setNotice({ tone: "bad", text: "Stop the pair and wait for both contracts to settle first." });
         return;
       }
       if (next !== "target" && targetBusy.current) {
@@ -480,7 +481,7 @@ export default function App(): ReactElement {
     }
     const session = sessionRef.current;
     if (!session || !next || next === accountId) return;
-    if (routeRef.current === "recover" || routeRef.current === "three" || routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli" || routeRef.current === "quant") setBalance(null);
+    if (routeRef.current === "recover" || routeRef.current === "twin" || routeRef.current === "three" || routeRef.current === "certificate" || routeRef.current === "target" || routeRef.current === "paroli" || routeRef.current === "quant") setBalance(null);
     setAccountId(next);
     void session
       .switchTo(next)
@@ -794,10 +795,11 @@ export default function App(): ReactElement {
           <a href="#/genesis" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "genesis" ? "bg-violet-400/15 text-violet-200" : "text-violet-300")}>17 · Genesis</a>
           <a href="#/over-8-under-3" className={"col-span-2 rounded px-1 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "three" ? "bg-teal-400/15 text-teal-200" : "text-teal-300")}>18 · Over 8 + Under 3</a>
           <a href="#/touch-recover" className={"col-span-4 rounded px-2 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "recover" ? "bg-sky-400/15 text-sky-100" : "text-sky-300")}>19 · Touch &amp; Recover</a>
+          <a href="#/twin-cover" className={"col-span-4 rounded px-2 py-1 text-center text-[10px] font-semibold sm:text-xs " + (route === "twin" ? "bg-amber-400/15 text-amber-100" : "text-amber-300")}>20 · Twin Cover</a>
         </nav>
         <div className="flex items-center gap-3 text-xs">
           <span className={"rounded-full border px-3 py-1 " + (live ? "border-accent/40 text-accent" : status === "error" ? "border-danger/40 text-danger" : "border-line text-muted")}>
-            {status === "live" ? (route === "recover" || route === "three" || route === "target" || route === "paroli" || route === "quant" || route === "genesis" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
+            {status === "live" ? (route === "recover" || route === "twin" || route === "three" || route === "target" || route === "paroli" || route === "quant" || route === "genesis" ? "CONNECTED" : "LIVE") : status.toUpperCase()}
           </span>
           <span className="hidden text-muted sm:inline">{detail}</span>
           {balance !== null ? (
@@ -1064,8 +1066,8 @@ export default function App(): ReactElement {
           onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}
           account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
           balance={balance} currency={currency} switchAccount={switchAccount} busy={recoverBusy} />
-      ) : route === "three" ? (
-        <ThreePlusPage key={accountId} session={live ? sessionRef.current : null}
+      ) : route === "three" || route === "twin" ? (
+        <ThreePlusPage twin={route === "twin"} key={route + accountId} session={live ? sessionRef.current : null}
           onConnect={() => {setAuthOpen(true); window.scrollTo({top:0,behavior:"smooth"});}}
           account={accounts.find(a => a.id === accountId)} accounts={accounts} symbols={symbols}
           balance={balance} currency={currency} switchAccount={switchAccount} busy={threeBusy} />

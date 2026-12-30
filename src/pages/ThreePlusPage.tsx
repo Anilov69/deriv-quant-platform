@@ -3,6 +3,7 @@ import type { Account, DerivSession, SymbolInfo } from "@/deriv";
 import { hundredths, type Basket } from "@/utils/genesis";
 import { run, price, cash, model, type Row } from "@/utils/threePlus";
 type Props = {
+  twin?: boolean;
   account?: Account;
   accounts: Account[];
   symbols: SymbolInfo[];
@@ -30,7 +31,7 @@ function read(key: string) {
   }
 }
 export default function ThreePlusPage(props: Props) {
-  const { account, accounts, session, symbols, currency, busy } = props;
+  const { twin, account, accounts, session, symbols, currency, busy } = props;
   const latest = useRef(props);
   latest.current = props;
   const real = account?.kind === "real";
@@ -43,9 +44,17 @@ export default function ThreePlusPage(props: Props) {
     markets.find((m) => m.symbol === "R_100")?.symbol ??
     markets[0]?.symbol ??
     "";
-  const [mode, setMode] = useState(0);
-  const [stop, setStop] = useState("3.12"),
-    [take, setTake] = useState("2.00"),
+  const [mode, setMode] = useState(twin ? 3 : 0);
+  const [amount, setAmount] = useState("0.35");
+  const stake = hundredths(amount);
+  const badStake = twin && (stake < 35 || stake > 10000);
+  const lo = twin ? mode : 3,
+    hi = twin ? 9 - mode : 8;
+  const label = (m: number, i: number) =>
+    i ? "Over " + (twin ? 9 - m : 8) : "Under " + (twin ? m : 3);
+
+  const [stop, setStop] = useState(twin ? "2.10" : "3.12"),
+    [take, setTake] = useState(twin ? "1.00" : "2.00"),
     [limit, setLimit] = useState(real ? "1" : "5");
   const [action, setAction] = useState("");
   const [message, say] = useState("");
@@ -74,12 +83,13 @@ export default function ThreePlusPage(props: Props) {
     quote.session === session
       ? quote
       : null;
-  const b = priced?.basket ?? model(mode);
+  const b = priced?.basket ?? model(mode, badStake ? 35 : stake);
   const sl = hundredths(stop),
     tp = hundredths(take),
     rounds = Number(limit);
-  const invalid =
-    sl < b.cost
+  const invalid = badStake
+    ? "Enter $0.35 to $100 per side. Preview uses $0.35."
+    : sl < b.cost
       ? "Stop loss must cover at least " + cash(b.cost) + "."
       : tp < 1
         ? "Set a positive profit target."
@@ -125,7 +135,9 @@ export default function ThreePlusPage(props: Props) {
       );
     await navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
       if (!lock)
-        throw Error("Another tab is already trading 3 + 1 on this account.");
+        throw Error(
+          "Another tab is already trading a digit pair on this account.",
+        );
       await task();
     });
   }
@@ -153,7 +165,7 @@ export default function ThreePlusPage(props: Props) {
     try {
       if (which === "quote") {
         setQuote(null);
-        const result = await price(session, symbol, mode);
+        const result = await price(session, symbol, mode, stake);
         if (valid()) {
           show(result.basket);
           say("Prices checked. No orders placed.");
@@ -183,6 +195,7 @@ export default function ThreePlusPage(props: Props) {
           {
             symbol,
             mode,
+            stake,
             sl,
             tp,
             rounds: which === "once" ? 1 : rounds,
@@ -228,10 +241,10 @@ export default function ThreePlusPage(props: Props) {
       <header className="flex justify-between items-center gap-2">
         <div>
           <div className="text-xs tracking-widest text-teal-300 font-semibold">
-            18 / 3 + 1 · ONE TICK
+            {twin ? "20 / ONE TICK" : "18 / 3 + 1 · ONE TICK"}
           </div>
           <h2 className="text-xl sm:text-2xl font-semibold">
-            Over 8 + Under 3
+            {twin ? "Twin Cover" : "Over 8 + Under 3"}
           </h2>
         </div>
         <strong
@@ -298,29 +311,77 @@ export default function ThreePlusPage(props: Props) {
               Connect Deriv
             </button>
           )}
-          <div className="grid grid-cols-2 gap-2">
-            {["Standard", "Aggressive"].map((name, i) => (
-              <button
-                key={name}
-                disabled={locked}
-                className={
-                  button +
-                  (mode === i
-                    ? " border-violet-300 bg-violet-400/10 text-violet-200"
-                    : "")
-                }
-                aria-pressed={mode === i}
-                onClick={() => {
-                  setMode(i);
-                  setQuote(null);
-                  say("");
-                }}
-              >
-                {name}
-                <span className="block">{cash(model(i).cost)}</span>
-              </button>
-            ))}
-          </div>
+          {twin ? (
+            <div className="space-y-3">
+              <p className="text-sm text-slate-300">
+                Choose how many digits to cover. Wider coverage usually pays
+                less per win. Both orders use the same fixed stake.
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                {[2, 3, 4].map((m) => (
+                  <button
+                    key={m}
+                    disabled={locked}
+                    aria-pressed={mode === m}
+                    className={
+                      button +
+                      (mode === m
+                        ? " border-amber-300 bg-amber-400/10 text-amber-200"
+                        : "")
+                    }
+                    onClick={() => {
+                      setMode(m);
+                      setQuote(null);
+                      say("");
+                    }}
+                  >
+                    {2 * m} / 10
+                    <span className="block mt-1 text-xs">
+                      {m === 2 ? "Narrow" : m === 3 ? "Balanced" : "Wide"}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <label className={"block " + note}>
+                Stake per side $
+                <input
+                  className={field}
+                  value={amount}
+                  inputMode="decimal"
+                  disabled={locked}
+                  onChange={(e) => {
+                    setAmount(e.target.value);
+                    setQuote(null);
+                    say("");
+                  }}
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              {["Standard", "Aggressive"].map((name, i) => (
+                <button
+                  key={name}
+                  disabled={locked}
+                  className={
+                    button +
+                    (mode === i
+                      ? " border-violet-300 bg-violet-400/10 text-violet-200"
+                      : "")
+                  }
+                  aria-pressed={mode === i}
+                  onClick={() => {
+                    setMode(i);
+                    setQuote(null);
+                    say("");
+                  }}
+                >
+                  {name}
+                  <span className="block">{cash(model(i).cost)}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="rounded-xl border border-line p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
               <strong>Net per pair</strong>
@@ -331,9 +392,9 @@ export default function ThreePlusPage(props: Props) {
             <div className="grid grid-cols-3 gap-1 text-center text-xs">
               {(
                 [
-                  ["Under 3", "0 1 2", 0],
-                  ["Neither", "3–8", 3],
-                  ["Over 8", "9", 9],
+                  [label(mode, 0), "0–" + (lo - 1), 0],
+                  ["Neither", lo + "–" + hi, lo],
+                  [label(mode, 1), hi === 8 ? "9" : hi + 1 + "–9", 9],
                 ] as const
               ).map(([label, digits, digit]) => (
                 <div key={label} className="rounded-lg bg-ink py-2">
@@ -347,11 +408,46 @@ export default function ThreePlusPage(props: Props) {
               ))}
             </div>
             <p className={note}>
-              Under 3 {cash(b.legs[0].cost)} + Over 8 {cash(b.legs[1].cost)}. On
-              a shared tick, digits 3 through 8 lose both stakes. Separate
-              orders can settle on different ticks.
+              {label(mode, 0)} {cash(b.legs[0].cost)} + {label(mode, 1)}{" "}
+              {cash(b.legs[1].cost)}. On a shared tick, digits {lo} through {hi}{" "}
+              lose both stakes. Separate orders can settle on different ticks.
             </p>
           </div>
+          {twin && (
+            <div className="rounded-xl p-3 bg-amber-400/5 border border-amber-400/25 space-y-2">
+              <div className="flex justify-between text-sm">
+                <strong>Break-even win rate</strong>
+                <strong className="text-amber-200">
+                  {(
+                    (200 * b.cost) /
+                    (b.legs[0].gross + b.legs[1].gross)
+                  ).toFixed(1)}
+                  %
+                </strong>
+              </div>
+              <p className={note}>
+                Assuming equally likely digits and a shared exit, {b.hits * 10}%
+                of outcomes profit.{" "}
+                {b.hits === 2 * mode
+                  ? "One loss takes " +
+                    Math.ceil(b.cost / b.minWin) +
+                    " wins at the smaller payout to recover."
+                  : "Payout too low. Orders blocked."}
+              </p>
+              <p className={note}>
+                Auto checks prices every round and stops if the estimated loss
+                exceeds 10% of stake under equal odds. No stake increases or
+                digit predictions.
+              </p>
+              <button
+                className={button + " w-full"}
+                disabled={locked || !ready || badStake}
+                onClick={() => begin("quote")}
+              >
+                Check prices only
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-3 gap-2">
             <label className={note}>
               Stop loss $
@@ -405,9 +501,11 @@ export default function ThreePlusPage(props: Props) {
               {b.sum < 0
                 ? "Expected loss under equal digit odds."
                 : "Uniform digit estimate only."}{" "}
-              {b.minWin < b.loss || b.hits < 4
-                ? "The original win target is not met."
-                : ""}
+              {twin
+                ? "Model return " + ((b.sum * 10) / b.cost).toFixed(2) + "%."
+                : b.minWin < b.loss || b.hits < 4
+                  ? "The original win target is not met."
+                  : ""}
             </p>
           </div>
           {real && (
@@ -482,13 +580,15 @@ export default function ThreePlusPage(props: Props) {
           <section className={panel}>
             <div className="flex items-center justify-between">
               <h3 className="font-semibold">Digit outcomes</h3>
-              <button
-                className={button + " text-xs"}
-                disabled={locked || !ready}
-                onClick={() => begin("quote")}
-              >
-                Check prices
-              </button>
+              {!twin && (
+                <button
+                  className={button + " text-xs"}
+                  disabled={locked || !ready || !!badStake}
+                  onClick={() => begin("quote")}
+                >
+                  Check prices
+                </button>
+              )}
             </div>
             <p className={note}>
               {priced
@@ -499,7 +599,7 @@ export default function ThreePlusPage(props: Props) {
             {b.legs.map((l, i) => (
               <div key={l.code} className="flex justify-between text-sm">
                 <span>
-                  {i ? "Over 8" : "Under 3"} · {cash(l.cost)}
+                  {label(mode, i)} · {cash(l.cost)}
                 </span>
                 <strong>{cash(l.gross)} gross</strong>
               </div>
@@ -547,13 +647,17 @@ export default function ThreePlusPage(props: Props) {
                     </strong>
                   </div>
                   <p>
-                    {r.timing} · {r.mode ? "Aggressive" : "Standard"} · mean{" "}
-                    {cash(r.mean, 3)}
+                    {r.timing} ·{" "}
+                    {twin
+                      ? 2 * r.mode + " / 10"
+                      : r.mode
+                        ? "Aggressive"
+                        : "Standard"}{" "}
+                    · mean {cash(r.mean, 3)}
                   </p>
                   {r.legs.map((l, j) => (
                     <div key={j} className="text-slate-400">
-                      {j ? "Over 8" : "Under 3"} ·{" "}
-                      {l.id ? "#" + l.id : "Unconfirmed"} ·{" "}
+                      {label(r.mode, j)} · {l.id ? "#" + l.id : "Unconfirmed"} ·{" "}
                       {l.net === undefined ? "Check statement" : cash(l.net)}
                       {l.epoch
                         ? " · " + new Date(l.epoch * 1000).toLocaleTimeString()

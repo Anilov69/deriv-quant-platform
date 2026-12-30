@@ -8,12 +8,27 @@ export const sizes = [
   [66, 38],
 ] as const;
 export const codes = ["U3", "O8"] as const;
-export function model(mode: number) {
+// Twin Cover uses equal stakes on two disjoint tails of the digit range.
+export function pair(mode: number, stake = 35) {
+  if (mode === 0 || mode === 1) return { amounts: sizes[mode], labels: codes };
+  if (
+    ![2, 3, 4].includes(mode) ||
+    !Number.isSafeInteger(stake) ||
+    stake < 35 ||
+    stake > 10000
+  )
+    throw Error("Use $0.35 to $100 per side.");
+  return { amounts: [stake, stake], labels: ["U" + mode, "O" + (9 - mode)] };
+}
+export function model(mode: number, stake = 35) {
+  const { amounts, labels } = pair(mode, stake);
   return evaluate(
-    sizes[mode].map((cost, i) => ({
-      code: codes[i],
+    amounts.map((cost, i) => ({
+      code: labels[i],
       cost,
-      gross: Math.floor((cost * 950) / (i ? 100 : 300)),
+      gross: Math.floor(
+        (cost * 950) / (mode >= 2 ? mode * 100 : i ? 100 : 300),
+      ),
     })),
   );
 }
@@ -21,12 +36,12 @@ type Desk = Pick<
   DerivSession,
   "accountId" | "live" | "quoteBundle" | "buy" | "contractSnapshot"
 >;
-export async function price(d: Desk, symbol: string, mode: number) {
-  const a = sizes[mode];
+export async function price(d: Desk, symbol: string, mode: number, stake = 35) {
+  const { amounts: a, labels } = pair(mode, stake);
   if (!a || !symbol || !d.live) throw Error("Connect to a digit market.");
   const start = Date.now();
   const q = await d.quoteBundle(
-    a.map((cost, i) => proposal(codes[i], symbol, cost)),
+    a.map((cost, i) => proposal(labels[i], symbol, cost)),
   );
   if (Date.now() - start > 3000 || q.length !== 2 || q[0].id === q[1].id)
     throw Error("Stale or incomplete quotes. Check prices again.");
@@ -36,12 +51,13 @@ export async function price(d: Desk, symbol: string, mode: number) {
         gross = cents(payout);
       if (!id || cost !== a[i] || gross <= cost || gross > cost * 12)
         throw Error("Invalid quote. Check the stake and payout.");
-      return { code: codes[i], cost, gross };
+      return { code: labels[i], cost, gross };
     }),
   );
   return { basket, q };
 }
 export type Config = {
+  stake?: number;
   mode: number;
   symbol: string;
   account: string;
@@ -86,7 +102,7 @@ export async function run(c: Config, io: IO) {
   if (
     !account ||
     !symbol ||
-    !sizes[mode] ||
+    ![0, 1, 2, 3, 4].includes(mode) ||
     !["demo", "real"].includes(kind) ||
     ![sl, tp, rounds].every(Number.isSafeInteger) ||
     tp < 1 ||
@@ -94,7 +110,13 @@ export async function run(c: Config, io: IO) {
     rounds > 20
   )
     throw Error("Check limits and account.");
-  const cost = model(mode).cost;
+  const { amounts, labels } = pair(mode, c.stake);
+  const cost = amounts[0] + amounts[1];
+  const twin = mode >= 2;
+  const tooLow = (b: ReturnType<typeof model>) =>
+    twin && (b.hits !== 2 * mode || b.sum < -cost);
+  const guardMessage =
+    "Skipped. Both sides must cover the pair and the equal-digit expected loss must be at most 10%.";
   if (sl < cost) throw Error("Stop loss must cover one round.");
   function connected() {
     const a = io.guard();
@@ -125,9 +147,10 @@ export async function run(c: Config, io: IO) {
   let floor: number[] | undefined;
   if (real) {
     report("Checking real prices for review…");
-    const { basket: b } = await price(desk, symbol, mode);
+    const { basket: b } = await price(desk, symbol, mode, c.stake);
     io.priced?.(b);
     check();
+    if (tooLow(b)) return guardMessage;
     floor = b.legs.map((l) => l.gross);
     if (Math.min(...floor) <= cost)
       return "A winning leg would not cover the round. No orders.";
@@ -137,13 +160,28 @@ export async function run(c: Config, io: IO) {
         ? "One round"
         : "Auto Trade · up to " + rounds + " rounds") +
         " · two orders per round",
-      "Under 3 " +
-        cash(sizes[mode][0]) +
-        " + Over 8 " +
-        cash(sizes[mode][1]) +
+      "Under " +
+        labels[0].slice(1) +
+        " " +
+        cash(amounts[0]) +
+        " + Over " +
+        labels[1].slice(1) +
+        " " +
+        cash(amounts[1]) +
         " = " +
         cash(cost) +
-        " at risk each round.",
+        " at risk each round. Minimum gross payouts " +
+        floor.map((v) => cash(v)).join(" and ") +
+        ".",
+      ...(twin
+        ? [
+            "Twin Cover. Digits " +
+              mode +
+              " through " +
+              (9 - mode) +
+              " lose both stakes on a shared tick. No proven advantage.",
+          ]
+        : []),
       "Maximum total spend " +
         cash(rounds * cost) +
         ". Loss limit " +
@@ -165,9 +203,10 @@ export async function run(c: Config, io: IO) {
       return "Stop loss protected. Another full round would exceed the limit.";
     check();
     report("Checking both prices · round " + n);
-    const { basket: b, q } = await price(desk, symbol, mode);
+    const { basket: b, q } = await price(desk, symbol, mode, c.stake);
     io.priced?.(b);
     check();
+    if (tooLow(b)) return guardMessage;
     if (b.legs.some((l, i) => l.gross <= cost || l.gross < (floor?.[i] ?? 0)))
       return "Payout fell below the required amount. Stopped before buying.";
     const time = new Date().toISOString();
@@ -182,7 +221,7 @@ export async function run(c: Config, io: IO) {
       legs
         .map(
           (l, i) =>
-            codes[i] +
+            labels[i] +
             " " +
             (l.id ? "#" + l.id : "unconfirmed") +
             (l.net === undefined ? "" : " " + cash(l.net)),
@@ -251,8 +290,13 @@ export async function run(c: Config, io: IO) {
       )
     )
       return "Settlement differed from quotes. Check the statement.";
-    if (real && exits !== "Matching exits")
-      return exits + ". Real run stopped for review.";
+    if ((twin || real) && exits !== "Matching exits")
+      return (
+        exits +
+        (real ? ". Real run stopped for review." : ". Run stopped for review.")
+      );
+    if (twin && legs.every((l) => l.net! > 0))
+      return "Unexpected double win. Check both exits.";
     if (net >= tp) return "Take profit reached.";
     if (net <= -sl) return "Stop loss reached.";
     if (!io.active()) return "Stopped after settlement.";
